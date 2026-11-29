@@ -6,9 +6,6 @@
 @layer base {
   html {
     touch-action: manipulation;
-    overscroll-behavior: none;
-    -webkit-text-size-adjust: 100%;
-    -webkit-tap-highlight-color: transparent;
   }
 
   body {
@@ -17,7 +14,6 @@
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     overflow-wrap: anywhere;
-    overscroll-behavior: none;
   }
 
   code,
@@ -57,6 +53,11 @@
 }
 
 @media (hover: none) and (pointer: coarse) {
+  html,
+  body {
+    overscroll-behavior: none;
+  }
+
   /* iOS Safari/PWA auto-zooms any form control with computed font-size < 16px. */
   input,
   textarea,
