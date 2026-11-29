@@ -225,6 +225,16 @@ mod tests {
             html.contains(r#"rel="icon" type="image/png" sizes="192x192" href="/icon-192.png""#),
             "index.html must link /icon-192.png as favicon"
         );
+        assert!(
+            html.contains(
+                "width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+            ),
+            "index.html viewport must lock scale and enable viewport-fit=cover for iOS"
+        );
+        assert!(
+            html.contains(r#"name="apple-mobile-web-app-capable" content="yes""#),
+            "index.html must declare apple-mobile-web-app-capable"
+        );
 
         let manifest_asset =
             WebAssets::get("manifest.webmanifest").expect("manifest.webmanifest embedded");

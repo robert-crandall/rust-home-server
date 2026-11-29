@@ -1,6 +1,7 @@
 import { render } from "@solidjs/web";
 import { flush } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import themeScript from "../public/theme.js?raw";
 import { App } from "./App";
 import type { ApiToken, User } from "./lib/api/client";
 
@@ -747,5 +748,97 @@ describe("Rust Home Server SPA foundation", () => {
       expect(host2.querySelector(".user-avatar")).toBeNull();
       expect(host2.querySelector(".user-avatar-fallback")?.textContent).toBe("AR");
     });
+  });
+
+  it("blocks WebKit pinch-zoom gesture events on coarse-pointer devices and cleans up on unmount", async () => {
+    let coarse = true;
+    const originalMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        matches: query === "(pointer: coarse)" ? coarse : false,
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      })),
+    });
+
+    try {
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      dispose = render(() => <App />, host);
+
+      await waitFor(() => {
+        expect(host.querySelector("h1")?.textContent).toBe("Sign in");
+      });
+
+      const startCoarse = new Event("gesturestart", { cancelable: true });
+      const changeCoarse = new Event("gesturechange", { cancelable: true });
+      document.dispatchEvent(startCoarse);
+      document.dispatchEvent(changeCoarse);
+      expect(startCoarse.defaultPrevented).toBe(true);
+      expect(changeCoarse.defaultPrevented).toBe(true);
+
+      coarse = false;
+      const startFine = new Event("gesturestart", { cancelable: true });
+      document.dispatchEvent(startFine);
+      expect(startFine.defaultPrevented).toBe(false);
+
+      coarse = true;
+      dispose();
+      dispose = undefined;
+      host.remove();
+
+      const startAfterUnmount = new Event("gesturestart", { cancelable: true });
+      document.dispatchEvent(startAfterUnmount);
+      expect(startAfterUnmount.defaultPrevented).toBe(false);
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        value: originalMatchMedia,
+      });
+    }
+  });
+
+  it("syncs theme-color meta tags in theme.js when switching between system, light, and dark", () => {
+    const originalAppTheme = window.appTheme;
+    const lightMeta = document.createElement("meta");
+    lightMeta.name = "theme-color";
+    lightMeta.content = "#ffffff";
+    lightMeta.media = "(prefers-color-scheme: light)";
+    lightMeta.dataset.themeColor = "light";
+
+    const darkMeta = document.createElement("meta");
+    darkMeta.name = "theme-color";
+    darkMeta.content = "#161d17";
+    darkMeta.media = "(prefers-color-scheme: dark)";
+    darkMeta.dataset.themeColor = "dark";
+
+    document.head.append(lightMeta, darkMeta);
+    try {
+      localStorage.setItem("theme", "dark");
+      new Function(themeScript)();
+
+      expect(document.documentElement.dataset.theme).toBe("dark");
+      expect(lightMeta.getAttribute("media")).toBe("not all");
+      expect(darkMeta.getAttribute("media")).toBe("all");
+
+      window.appTheme?.set("light");
+      expect(lightMeta.getAttribute("media")).toBe("all");
+      expect(darkMeta.getAttribute("media")).toBe("not all");
+
+      window.appTheme?.set("system");
+      expect(lightMeta.getAttribute("media")).toBe("(prefers-color-scheme: light)");
+      expect(darkMeta.getAttribute("media")).toBe("(prefers-color-scheme: dark)");
+    } finally {
+      localStorage.removeItem("theme");
+      lightMeta.remove();
+      darkMeta.remove();
+      window.appTheme = originalAppTheme;
+    }
   });
 });
