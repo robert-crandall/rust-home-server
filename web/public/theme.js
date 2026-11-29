@@ -8,12 +8,27 @@
   ];
   let preference = "system";
 
+  function syncThemeColor() {
+    const metas = document.querySelectorAll(
+      'meta[name="theme-color"][data-theme-color]',
+    );
+    for (const meta of metas) {
+      const scheme = meta.getAttribute("data-theme-color");
+      if (preference === "system") {
+        meta.setAttribute("media", `(prefers-color-scheme: ${scheme})`);
+      } else {
+        meta.setAttribute("media", scheme === preference ? "all" : "not all");
+      }
+    }
+  }
+
   function apply() {
     if (preference === "system") {
       document.documentElement.removeAttribute("data-theme");
     } else {
       document.documentElement.dataset.theme = preference;
     }
+    syncThemeColor();
   }
 
   try {

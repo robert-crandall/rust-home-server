@@ -4,12 +4,20 @@
 @source not "./**/*.test.tsx";
 
 @layer base {
+  html {
+    touch-action: manipulation;
+    overscroll-behavior: none;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+  }
+
   body {
     background-color: var(--color-base-200);
     color: var(--color-base-content);
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     overflow-wrap: anywhere;
+    overscroll-behavior: none;
   }
 
   code,
@@ -45,5 +53,25 @@
 
   .collapse:has(summary:focus-visible) {
     outline-color: var(--color-focus);
+  }
+}
+
+@media (hover: none) and (pointer: coarse) {
+  /* iOS Safari/PWA auto-zooms any form control with computed font-size < 16px. */
+  input,
+  textarea,
+  select,
+  .input,
+  .textarea,
+  .select {
+    font-size: 16px;
+  }
+
+  button,
+  .btn,
+  summary {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
   }
 }

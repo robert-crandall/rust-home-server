@@ -35,8 +35,8 @@ export function AppShell(props: { user: User }) {
   };
 
   return (
-    <div class="min-h-screen flex flex-col">
-      <header class="navbar bg-base-100 border-b border-base-300 px-0 min-h-0">
+    <div class="min-h-dvh flex flex-col">
+      <header class="navbar sticky top-0 z-30 bg-base-100 border-b border-base-300 min-h-0 pt-[calc(0.5rem+env(safe-area-inset-top))] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
         <div class="mx-auto w-full max-w-4xl px-5 py-3 flex flex-wrap items-center justify-between gap-4">
           <button
             type="button"
@@ -96,7 +96,7 @@ export function AppShell(props: { user: User }) {
         </div>
       </header>
 
-      <main class="mx-auto w-full max-w-4xl px-5 pt-8 pb-14 flex flex-col gap-6">
+      <main class="mx-auto w-full max-w-4xl pt-8 pb-[calc(3.5rem+env(safe-area-inset-bottom))] pl-[calc(1.25rem+env(safe-area-inset-left))] pr-[calc(1.25rem+env(safe-area-inset-right))] flex flex-col gap-6">
         <Show when={logoutError()}>
           {(msg) => (
             <div class="alert alert-error alert-soft text-sm" role="alert">

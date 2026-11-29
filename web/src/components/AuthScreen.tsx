@@ -46,7 +46,7 @@ export function AuthScreen() {
   const isRegister = () => mode() === "register" && auth.registrationOpen();
 
   return (
-    <main class="min-h-screen flex flex-col items-center justify-center p-6">
+    <main class="min-h-dvh flex flex-col items-center justify-center pt-[calc(1.5rem+env(safe-area-inset-top))] pr-[calc(1.5rem+env(safe-area-inset-right))] pb-[calc(1.5rem+env(safe-area-inset-bottom))] pl-[calc(1.5rem+env(safe-area-inset-left))]">
       <section
         class="card card-border bg-base-100 shadow-sm w-full max-w-sm"
         aria-labelledby="auth-heading"
