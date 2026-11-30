@@ -29,3 +29,7 @@ Each user registers or signs in with their own email and password (`users`), ses
 - Unsafe cookie-authenticated methods must pass `security_middleware`: `Sec-Fetch-Site: cross-site` is rejected immediately, and any present `Origin` header must match the request `Host`.
 - Personal access tokens (`Authorization: Bearer pat_<uuid>_<secret>`) hash secrets with SHA-256 and compare digests in constant time (`subtle::ConstantTimeEq`). When an `Authorization` header is present, session cookies are ignored so a malformed or revoked bearer token never silently succeeds via ambient browser state.
 - `/api/tokens` management endpoints require `SessionUser` (cookie session only), preventing a leaked bearer token from minting replacement tokens.
+
+### 4. Commit-First Mutations & Compensating Undo
+
+`AppShell` mounts `ToastProvider` and `UndoToast` (`web/src/components/UndoToast.tsx`) so feature views can offer undo without delaying writes behind client timers. Mutations commit to the server first and display the 6.5-second undo toast only after `2xx` confirmation, so closing a tab or installed PWA never drops an action. Clicking **Undo** issues a compensating API call (such as `POST /api/<resource>/{id}/restore` against a `deleted_at` soft-delete or a `PATCH` guarded by `expectedUpdatedAt`), matching the pattern proven in `todo-rust` while keeping credential revocations (`DELETE /api/tokens/{id}`) immediate and non-undoable.

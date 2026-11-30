@@ -424,6 +424,12 @@ describe("Rust Home Server SPA foundation", () => {
     await waitFor(() => {
       expect(host.querySelector(".token-name")).toBeNull();
     });
+    expect(
+      Array.from(host.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Undo",
+      ),
+    ).toBeUndefined();
+    expect(host.querySelector(".toast")).toBeNull();
 
     const signOutBtn = Array.from(host.querySelectorAll("button")).find(
       (btn) => btn.textContent === "Sign out",
