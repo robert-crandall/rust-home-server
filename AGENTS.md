@@ -49,6 +49,14 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
 - **DaisyUI 5 + semantic theme tokens**: Configure DaisyUI 5 themes (`light` and `dark`, with `themes: false` so stock themes do not shadow custom tokens) and semantic `@theme` tokens in `web/src/themes.css`, and keep only minimal `@layer base` / `@layer utilities` recipes in `web/src/app.css` (override DaisyUI component default variables inside `@layer utilities { @layer daisyui.l1.l2.l3 { ... } }` so modifiers and utilities still win). Use DaisyUI component classes and semantic Tailwind utilities (`bg-base-100`, `text-muted`, etc.); never hardcode hex palettes or `dark:` color patches inside components.
 - **Zero-FOUC theme switching**: `web/public/theme.js` owns `window.appTheme` (`system`, `light`, `dark`); UI controls call `window.appTheme` instead of duplicating `localStorage` logic.
 
+## Commit-First Mutations & Compensating Undo
+
+- **Commit first, never delay submission**: Send every mutation to the HTTP API immediately and call `useToast().showToast(message, undo)` (from `web/src/components/UndoToast.tsx`, already wired into `AppShell`) only after a confirmed `2xx` response. Never hold a write in a client-side `setTimeout` behind an undo toast - closing a browser tab or installed PWA must never drop a user action. Toast expiry, dismissal, or replacement removes the UI undo affordance only; it never commits or rolls back state.
+- **Soft-delete + restore for destructive actions**: Model user-recoverable deletes with a nullable `deleted_at TIMESTAMPTZ` column (excluded with `WHERE deleted_at IS NULL` in active queries) and a compensating `POST /api/<resource>/{id}/restore` endpoint.
+- **Optimistic concurrency on undo**: Capture the confirmed mutation response's `updatedAt` string verbatim (never re-format through `new Date(...).toISOString()`, which truncates PostgreSQL microseconds) and send it as `expectedUpdatedAt` on compensating undo requests so Undo returns `409 Conflict` instead of overwriting concurrent edits from another tab or MCP.
+- **Compensating callback contract**: `openapi-fetch` resolves rather than throws on non-`2xx` responses, so inspect `error` inside the `undo` callback and return `false` or throw `new Error(error.error)` on failure; on `2xx`, reconcile or reload local UI state before returning.
+- **Irreversible security actions**: Keep credential and session revocations (such as personal access token revocation in `SettingsView` and sign-out) immediate and non-undoable.
+
 ## Commands
 
 - `make init MODULE=github.com/you/app NAME="My App" ICON=path/to/icon.png` - rename all template references and generate new PWA icons (`web/public/icon-192.png`, `web/public/icon-512.png`) from a square PNG (`>= 512x512`, distinct from the default template icon).

@@ -3,8 +3,17 @@ import type { User } from "../lib/api/client";
 import { useAuth } from "../lib/auth";
 import { SettingsView } from "./SettingsView";
 import { ThemePicker } from "./ThemePicker";
+import { ToastProvider } from "./UndoToast";
 
 export function AppShell(props: { user: User }) {
+  return (
+    <ToastProvider>
+      <AppShellContent user={props.user} />
+    </ToastProvider>
+  );
+}
+
+function AppShellContent(props: { user: User }) {
   const auth = useAuth();
   const [view, setView] = createSignal<"home" | "settings">("home");
   const [logoutError, setLogoutError] = createSignal<string | null>(null);
