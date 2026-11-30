@@ -97,7 +97,7 @@ describe("UndoToast", () => {
     expect(undo).not.toHaveBeenCalled();
   });
 
-  it("pauses auto-dismiss while focus or hover is inside the toast and resumes after", () => {
+  it("pauses auto-dismiss while focus or hover is inside the toast and resumes after both clear", async () => {
     vi.useFakeTimers();
     const { host, api } = mountHarness();
     const undo = vi.fn(async () => true);
@@ -105,14 +105,19 @@ describe("UndoToast", () => {
     api.showToast("Archived item", undo);
     flush();
 
+    const toastCard = host.querySelector(".alert") as HTMLElement;
     const undoBtn = findButton(host, "Undo")!;
+    const dismissBtn = findButton(host, "Dismiss notification")!;
+
+    // Overlapping focus + hover keeps toast paused until both clear.
+    undoBtn.focus();
     undoBtn.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    toastCard.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
     vi.advanceTimersByTime(20_000);
     flush();
     expect(findButton(host, "Undo")).toBeDefined();
 
     // Moving focus between buttons inside the toast stays paused.
-    const dismissBtn = findButton(host, "Dismiss notification")!;
     undoBtn.dispatchEvent(
       new FocusEvent("focusout", { bubbles: true, relatedTarget: dismissBtn }),
     );
@@ -120,10 +125,16 @@ describe("UndoToast", () => {
     flush();
     expect(findButton(host, "Undo")).toBeDefined();
 
-    // Moving focus outside resumes the auto-dismiss timer.
+    // Leaving focus while still hovered keeps toast paused.
     dismissBtn.dispatchEvent(
       new FocusEvent("focusout", { bubbles: true, relatedTarget: null }),
     );
+    vi.advanceTimersByTime(20_000);
+    flush();
+    expect(findButton(host, "Undo")).toBeDefined();
+
+    // Leaving hover now resumes the 6500ms timer.
+    toastCard.dispatchEvent(new MouseEvent("mouseleave", { bubbles: false }));
     vi.advanceTimersByTime(6499);
     flush();
     expect(findButton(host, "Undo")).toBeDefined();
@@ -132,6 +143,37 @@ describe("UndoToast", () => {
     flush();
     expect(host.querySelector(".toast")).toBeNull();
     expect(undo).not.toHaveBeenCalled();
+
+    // Replacing an undoable toast while Undo is focused unpauses when Undo unmounts.
+    api.showToast("Archived item", undo);
+    flush();
+    const undoBtn2 = findButton(host, "Undo")!;
+    undoBtn2.focus();
+    undoBtn2.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    api.showToast("Saved changes");
+    await flushMicrotasks();
+
+    vi.advanceTimersByTime(6500);
+    flush();
+    expect(host.querySelector(".toast")).toBeNull();
+  });
+
+  it("re-announces consecutive identical toast messages through the live region", () => {
+    vi.useFakeTimers();
+    const { host, api } = mountHarness();
+    const liveRegion = host.querySelector('[role="status"]');
+
+    api.showToast("Deleted item");
+    flush();
+    expect(liveRegion?.textContent).toBe("Deleted item");
+
+    api.showToast("Deleted item");
+    flush();
+    expect(liveRegion?.textContent).toBe("");
+
+    vi.advanceTimersByTime(0);
+    flush();
+    expect(liveRegion?.textContent).toBe("Deleted item");
   });
 
   it("dismisses explicitly without invoking undo", () => {

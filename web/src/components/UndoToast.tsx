@@ -22,10 +22,12 @@ interface ActiveToast {
 
 interface InternalToastStore extends ToastStore {
   toast: Accessor<ActiveToast | null>;
+  announcement: Accessor<string>;
   undoError: Accessor<string | null>;
   runUndo: () => Promise<void>;
   dismissUndoError: () => void;
   setPause: (kind: "hover" | "focus", active: boolean) => void;
+  setToastEl: (el: HTMLDivElement | undefined) => void;
 }
 
 const DEFAULT_TOAST_DURATION_MS = 6500;
@@ -34,19 +36,30 @@ const ToastContext = createContext<InternalToastStore>();
 
 export function ToastProvider(props: { children: JSX.Element }) {
   const [toast, setToast] = createSignal<ActiveToast | null>(null);
+  const [announcement, setAnnouncement] = createSignal("");
   const [undoError, setUndoError] = createSignal<string | null>(null);
 
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let announceTimer: ReturnType<typeof setTimeout> | null = null;
   let activeUndo: UndoCallback | undefined;
+  let toastEl: HTMLDivElement | undefined;
   let toastOpen = false;
   let pausedByHover = false;
   let pausedByFocus = false;
   let disposed = false;
+  let lastAnnouncement = "";
 
   function clearTimer() {
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
+    }
+  }
+
+  function clearAnnounceTimer() {
+    if (announceTimer !== null) {
+      clearTimeout(announceTimer);
+      announceTimer = null;
     }
   }
 
@@ -58,11 +71,16 @@ export function ToastProvider(props: { children: JSX.Element }) {
 
   function dismissToast() {
     clearTimer();
+    clearAnnounceTimer();
     toastOpen = false;
     pausedByHover = false;
     pausedByFocus = false;
     activeUndo = undefined;
-    if (!disposed) setToast(null);
+    lastAnnouncement = "";
+    if (!disposed) {
+      setToast(null);
+      setAnnouncement("");
+    }
   }
 
   function dismissUndoError() {
@@ -76,11 +94,37 @@ export function ToastProvider(props: { children: JSX.Element }) {
     else scheduleDismiss();
   }
 
+  function setToastEl(el: HTMLDivElement | undefined) {
+    toastEl = el;
+  }
+
   function showToast(message: string, undo?: UndoCallback) {
     if (disposed) return;
+    clearAnnounceTimer();
     toastOpen = true;
     activeUndo = undo;
     setToast({ message, hasUndo: Boolean(undo) });
+    if (message === lastAnnouncement) {
+      setAnnouncement("");
+      announceTimer = setTimeout(() => {
+        announceTimer = null;
+        if (!disposed && toastOpen) setAnnouncement(message);
+      }, 0);
+    } else {
+      lastAnnouncement = message;
+      setAnnouncement(message);
+    }
+    if (pausedByFocus) {
+      queueMicrotask(() => {
+        if (!disposed && toastOpen && pausedByFocus) {
+          const active =
+            typeof document !== "undefined" ? document.activeElement : null;
+          if (!toastEl || !active || !toastEl.contains(active)) {
+            setPause("focus", false);
+          }
+        }
+      });
+    }
     scheduleDismiss();
   }
 
@@ -107,6 +151,7 @@ export function ToastProvider(props: { children: JSX.Element }) {
 
   onSettled(() => () => {
     disposed = true;
+    toastEl = undefined;
     dismissToast();
   });
 
@@ -114,10 +159,12 @@ export function ToastProvider(props: { children: JSX.Element }) {
     showToast,
     dismissToast,
     toast,
+    announcement,
     undoError,
     runUndo,
     dismissUndoError,
     setPause,
+    setToastEl,
   };
 
   return <ToastContext value={store}>{props.children}</ToastContext>;
@@ -133,7 +180,7 @@ export function UndoToast() {
   return (
     <>
       <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">
-        {store.toast()?.message ?? ""}
+        {store.announcement()}
       </div>
       <Show when={Boolean(store.toast() || store.undoError())}>
         <div class="toast toast-center toast-bottom z-40 pointer-events-none bottom-[calc(1rem+env(safe-area-inset-bottom))] max-w-[calc(100vw-2rem-env(safe-area-inset-left)-env(safe-area-inset-right))]">
@@ -161,6 +208,7 @@ export function UndoToast() {
           <Show when={store.toast()}>
             {(item) => (
               <div
+                ref={(el) => store.setToastEl(el)}
                 class="alert bg-neutral text-neutral-content border-neutral shadow-lg pointer-events-auto"
                 onMouseEnter={() => store.setPause("hover", true)}
                 onMouseLeave={() => store.setPause("hover", false)}
