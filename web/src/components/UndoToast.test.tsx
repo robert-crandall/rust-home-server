@@ -65,30 +65,72 @@ describe("UndoToast", () => {
     );
   }
 
-  it("renders status-only and undoable toasts and auto-dismisses at 6500ms without calling undo", () => {
+  it("keeps an empty polite live region mounted and auto-dismisses at 6500ms without calling undo", () => {
     vi.useFakeTimers();
     const { host, api } = mountHarness();
 
-    expect(host.querySelector('[role="status"]')).toBeNull();
+    const liveRegion = host.querySelector('[role="status"]');
+    expect(liveRegion).not.toBeNull();
+    expect(liveRegion?.textContent).toBe("");
+    expect(host.querySelector(".toast")).toBeNull();
 
     api.showToast("Saved settings");
     flush();
-    expect(host.querySelector('[role="status"]')?.textContent).toContain("Saved settings");
+    expect(liveRegion?.textContent).toBe("Saved settings");
+    expect(host.querySelector(".toast")?.textContent).toContain("Saved settings");
     expect(findButton(host, "Undo")).toBeUndefined();
 
     const undo = vi.fn(async () => true);
     api.showToast("Archived item", undo);
     flush();
-    expect(host.querySelector('[role="status"]')?.textContent).toContain("Archived item");
+    expect(liveRegion?.textContent).toBe("Archived item");
     expect(findButton(host, "Undo")).toBeDefined();
 
     vi.advanceTimersByTime(6499);
     flush();
-    expect(host.querySelector('[role="status"]')).not.toBeNull();
+    expect(host.querySelector(".toast")).not.toBeNull();
 
     vi.advanceTimersByTime(1);
     flush();
-    expect(host.querySelector('[role="status"]')).toBeNull();
+    expect(host.querySelector(".toast")).toBeNull();
+    expect(liveRegion?.textContent).toBe("");
+    expect(undo).not.toHaveBeenCalled();
+  });
+
+  it("pauses auto-dismiss while focus or hover is inside the toast and resumes after", () => {
+    vi.useFakeTimers();
+    const { host, api } = mountHarness();
+    const undo = vi.fn(async () => true);
+
+    api.showToast("Archived item", undo);
+    flush();
+
+    const undoBtn = findButton(host, "Undo")!;
+    undoBtn.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    vi.advanceTimersByTime(20_000);
+    flush();
+    expect(findButton(host, "Undo")).toBeDefined();
+
+    // Moving focus between buttons inside the toast stays paused.
+    const dismissBtn = findButton(host, "Dismiss notification")!;
+    undoBtn.dispatchEvent(
+      new FocusEvent("focusout", { bubbles: true, relatedTarget: dismissBtn }),
+    );
+    vi.advanceTimersByTime(20_000);
+    flush();
+    expect(findButton(host, "Undo")).toBeDefined();
+
+    // Moving focus outside resumes the auto-dismiss timer.
+    dismissBtn.dispatchEvent(
+      new FocusEvent("focusout", { bubbles: true, relatedTarget: null }),
+    );
+    vi.advanceTimersByTime(6499);
+    flush();
+    expect(findButton(host, "Undo")).toBeDefined();
+
+    vi.advanceTimersByTime(1);
+    flush();
+    expect(host.querySelector(".toast")).toBeNull();
     expect(undo).not.toHaveBeenCalled();
   });
 
@@ -102,7 +144,7 @@ describe("UndoToast", () => {
 
     findButton(host, "Dismiss notification")!.click();
     flush();
-    expect(host.querySelector('[role="status"]')).toBeNull();
+    expect(host.querySelector(".toast")).toBeNull();
 
     vi.advanceTimersByTime(10_000);
     flush();
@@ -126,14 +168,14 @@ describe("UndoToast", () => {
 
     vi.advanceTimersByTime(2000);
     flush();
-    expect(host.querySelector('[role="status"]')?.textContent).toContain("Second action");
+    expect(host.querySelector(".toast")?.textContent).toContain("Second action");
 
     findButton(host, "Undo")!.click();
     await flushMicrotasks();
 
     expect(firstUndo).not.toHaveBeenCalled();
     expect(secondUndo).toHaveBeenCalledTimes(1);
-    expect(host.querySelector('[role="status"]')).toBeNull();
+    expect(host.querySelector(".toast")).toBeNull();
   });
 
   it("dismisses immediately on Undo and prevents double-invocation before flush", async () => {
@@ -150,7 +192,7 @@ describe("UndoToast", () => {
     undoBtn.click();
     flush();
 
-    expect(host.querySelector('[role="status"]')).toBeNull();
+    expect(host.querySelector(".toast")).toBeNull();
     expect(undo).toHaveBeenCalledTimes(1);
 
     deferred.resolve(true);
@@ -179,16 +221,15 @@ describe("UndoToast", () => {
     expect(host.querySelector('[role="alert"]')?.textContent).toContain(
       "Could not undo: Modified elsewhere (409)",
     );
-    expect(host.querySelector('[role="status"]')?.textContent).toContain(
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(
       "Deleted second item",
     );
+    expect(findButton(host, "Undo")).toBeDefined();
 
     findButton(host, "Dismiss undo error")!.click();
     flush();
     expect(host.querySelector('[role="alert"]')).toBeNull();
-    expect(host.querySelector('[role="status"]')?.textContent).toContain(
-      "Deleted second item",
-    );
+    expect(findButton(host, "Undo")).toBeDefined();
 
     findButton(host, "Undo")!.click();
     await flushMicrotasks();
@@ -222,7 +263,7 @@ describe("UndoToast", () => {
     deferred.reject(new Error("network failed after logout"));
     await flushMicrotasks();
     expect(host.querySelector('[role="alert"]')).toBeNull();
-    expect(host.querySelector('[role="status"]')).toBeNull();
+    expect(host.querySelector(".toast")).toBeNull();
   });
 
   it("throws when useToast is called outside ToastProvider", () => {
