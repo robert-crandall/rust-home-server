@@ -5,7 +5,6 @@ import {
   onSettled,
   Show,
   useContext,
-  type Accessor,
 } from "solid-js";
 
 export type UndoCallback = () => boolean | void | Promise<boolean | void>;
@@ -20,19 +19,9 @@ interface ActiveToast {
   hasUndo: boolean;
 }
 
-interface InternalToastStore extends ToastStore {
-  toast: Accessor<ActiveToast | null>;
-  announcement: Accessor<string>;
-  undoError: Accessor<string | null>;
-  runUndo: () => Promise<void>;
-  dismissUndoError: () => void;
-  setPause: (kind: "hover" | "focus", active: boolean) => void;
-  setToastEl: (el: HTMLDivElement | undefined) => void;
-}
-
 const DEFAULT_TOAST_DURATION_MS = 6500;
 
-const ToastContext = createContext<InternalToastStore>();
+const ToastContext = createContext<ToastStore>();
 
 export function ToastProvider(props: { children: JSX.Element }) {
   const [toast, setToast] = createSignal<ActiveToast | null>(null);
@@ -94,10 +83,6 @@ export function ToastProvider(props: { children: JSX.Element }) {
     else scheduleDismiss();
   }
 
-  function setToastEl(el: HTMLDivElement | undefined) {
-    toastEl = el;
-  }
-
   function showToast(message: string, undo?: UndoCallback) {
     if (disposed) return;
     clearAnnounceTimer();
@@ -155,36 +140,20 @@ export function ToastProvider(props: { children: JSX.Element }) {
     dismissToast();
   });
 
-  const store: InternalToastStore = {
+  const store: ToastStore = {
     showToast,
     dismissToast,
-    toast,
-    announcement,
-    undoError,
-    runUndo,
-    dismissUndoError,
-    setPause,
-    setToastEl,
   };
 
-  return <ToastContext value={store}>{props.children}</ToastContext>;
-}
-
-export function useToast(): ToastStore {
-  return useContext(ToastContext);
-}
-
-export function UndoToast() {
-  const store = useContext(ToastContext);
-
   return (
-    <>
+    <ToastContext value={store}>
+      {props.children}
       <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">
-        {store.announcement()}
+        {announcement()}
       </div>
-      <Show when={Boolean(store.toast() || store.undoError())}>
+      <Show when={Boolean(toast() || undoError())}>
         <div class="toast toast-center toast-bottom z-40 pointer-events-none bottom-[calc(1rem+env(safe-area-inset-bottom))] max-w-[calc(100vw-2rem-env(safe-area-inset-left)-env(safe-area-inset-right))]">
-          <Show when={store.undoError()}>
+          <Show when={undoError()}>
             {(err) => (
               <div
                 class="alert alert-error shadow-lg pointer-events-auto"
@@ -196,7 +165,7 @@ export function UndoToast() {
                     type="button"
                     class="btn btn-ghost btn-sm btn-square text-error-content hover:bg-error-content/15"
                     aria-label="Dismiss undo error"
-                    onClick={() => store.dismissUndoError()}
+                    onClick={() => dismissUndoError()}
                   >
                     ×
                   </button>
@@ -205,18 +174,18 @@ export function UndoToast() {
             )}
           </Show>
 
-          <Show when={store.toast()}>
+          <Show when={toast()}>
             {(item) => (
               <div
-                ref={(el) => store.setToastEl(el)}
+                ref={toastEl}
                 class="alert bg-neutral text-neutral-content border-neutral shadow-lg pointer-events-auto"
-                onMouseEnter={() => store.setPause("hover", true)}
-                onMouseLeave={() => store.setPause("hover", false)}
-                onFocusIn={() => store.setPause("focus", true)}
+                onMouseEnter={() => setPause("hover", true)}
+                onMouseLeave={() => setPause("hover", false)}
+                onFocusIn={() => setPause("focus", true)}
                 onFocusOut={(e) => {
                   const next = e.relatedTarget as Node | null;
                   if (!next || !e.currentTarget.contains(next)) {
-                    store.setPause("focus", false);
+                    setPause("focus", false);
                   }
                 }}
               >
@@ -226,7 +195,7 @@ export function UndoToast() {
                     <button
                       type="button"
                       class="btn btn-primary btn-sm"
-                      onClick={() => void store.runUndo()}
+                      onClick={() => void runUndo()}
                     >
                       Undo
                     </button>
@@ -235,7 +204,7 @@ export function UndoToast() {
                     type="button"
                     class="btn btn-ghost btn-sm btn-square text-neutral-content hover:bg-neutral-content/15"
                     aria-label="Dismiss notification"
-                    onClick={() => store.dismissToast()}
+                    onClick={() => dismissToast()}
                   >
                     ×
                   </button>
@@ -245,6 +214,10 @@ export function UndoToast() {
           </Show>
         </div>
       </Show>
-    </>
+    </ToastContext>
   );
+}
+
+export function useToast(): ToastStore {
+  return useContext(ToastContext);
 }

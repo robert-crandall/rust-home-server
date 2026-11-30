@@ -3,7 +3,6 @@ import { flush } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ToastProvider,
-  UndoToast,
   useToast,
   type ToastStore,
 } from "./UndoToast";
@@ -47,7 +46,6 @@ describe("UndoToast", () => {
       () => (
         <ToastProvider>
           <Probe />
-          <UndoToast />
         </ToastProvider>
       ),
       host,

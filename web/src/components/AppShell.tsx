@@ -3,13 +3,12 @@ import type { User } from "../lib/api/client";
 import { useAuth } from "../lib/auth";
 import { SettingsView } from "./SettingsView";
 import { ThemePicker } from "./ThemePicker";
-import { ToastProvider, UndoToast } from "./UndoToast";
+import { ToastProvider } from "./UndoToast";
 
 export function AppShell(props: { user: User }) {
   return (
     <ToastProvider>
       <AppShellContent user={props.user} />
-      <UndoToast />
     </ToastProvider>
   );
 }
