@@ -424,6 +424,15 @@ describe("Rust Home Server SPA foundation", () => {
     await waitFor(() => {
       expect(host.querySelector(".token-name")).toBeNull();
     });
+    expect(
+      host.querySelector('[role="status"][aria-live="polite"]'),
+    ).not.toBeNull();
+    expect(
+      Array.from(host.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Undo",
+      ),
+    ).toBeUndefined();
+    expect(host.querySelector(".toast")).toBeNull();
 
     const signOutBtn = Array.from(host.querySelectorAll("button")).find(
       (btn) => btn.textContent === "Sign out",
@@ -433,6 +442,7 @@ describe("Rust Home Server SPA foundation", () => {
     await waitFor(() => {
       expect(host.querySelector("h1")?.textContent).toBe("Sign in");
     });
+    expect(host.querySelector('[role="status"][aria-live="polite"]')).toBeNull();
   });
 
   it("handles network failures on sign-in, token load, and sign-out without corrupting UI state", async () => {
