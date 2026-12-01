@@ -303,4 +303,48 @@ describe("service worker core handlers", () => {
       }
     }
   });
+
+  it("observes an already-installing worker when register() resolves", async () => {
+    const stateListeners: Array<() => void> = [];
+    const installingWorker = {
+      state: "installing",
+      postMessage: vi.fn(),
+      addEventListener(event: string, cb: () => void) {
+        if (event === "statechange") stateListeners.push(cb);
+      },
+    } as unknown as ServiceWorker;
+    const swContainer = {
+      controller: {},
+      register: vi.fn(async () => ({
+        waiting: null,
+        installing: installingWorker,
+        addEventListener: vi.fn(),
+        update: vi.fn(async () => {}),
+      })),
+      addEventListener: vi.fn(),
+    };
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+
+    try {
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: swContainer,
+      });
+
+      const { isSwUpdateReady } = await import("./store");
+      registerServiceWorker({ force: true, onReload: vi.fn() });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(isSwUpdateReady()).toBe(false);
+
+      (installingWorker as unknown as { state: string }).state = "installed";
+      for (const cb of stateListeners) cb();
+      expect(isSwUpdateReady()).toBe(true);
+    } finally {
+      if (originalSw) {
+        Object.defineProperty(navigator, "serviceWorker", originalSw);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      }
+    }
+  });
 });

@@ -203,7 +203,7 @@ export function OfflineProvider(props: {
         },
         onItemSynced: (item, response) => {
           for (const cb of syncedListeners) {
-            cb(item, response);
+            cb(item, response.clone());
           }
         },
         onItemDiscarded: (item) => {
@@ -261,7 +261,7 @@ export function OfflineProvider(props: {
             if (gen === activeGeneration) applySnapshot(snap);
           },
           onItemSynced: (item, response) => {
-            for (const cb of syncedListeners) cb(item, response);
+            for (const cb of syncedListeners) cb(item, response.clone());
           },
           onItemDiscarded: (item) => {
             for (const cb of discardedListeners) cb(item);

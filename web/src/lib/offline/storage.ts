@@ -454,6 +454,9 @@ class IdbOfflineStorage implements OfflineStorage {
 }
 
 export async function openOfflineStorage(userId: string): Promise<OfflineStorage> {
+  if ((memoryBuckets.get(userId)?.outbox.size ?? 0) > 0) {
+    return new MemoryOfflineStorage(userId, true);
+  }
   if (typeof indexedDB === "undefined") {
     return new MemoryOfflineStorage(userId, true);
   }

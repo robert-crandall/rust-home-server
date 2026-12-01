@@ -43,18 +43,28 @@ export function registerServiceWorker(options?: {
     navigator.serviceWorker
       .register("/sw.js", { updateViaCache: "none" })
       .then((registration) => {
-        if (registration.waiting) {
-          announceWaiting(registration.waiting);
-        }
-
-        registration.addEventListener("updatefound", () => {
-          const installing = registration.installing;
-          if (!installing) return;
+        let observedInstalling: ServiceWorker | null = null;
+        const watchInstalling = (installing: ServiceWorker | null | undefined) => {
+          if (!installing || installing === observedInstalling) return;
+          observedInstalling = installing;
+          if (installing.state === "installed") {
+            announceWaiting(registration.waiting ?? installing);
+            return;
+          }
           installing.addEventListener("statechange", () => {
             if (installing.state === "installed") {
               announceWaiting(registration.waiting ?? installing);
             }
           });
+        };
+
+        if (registration.waiting) {
+          announceWaiting(registration.waiting);
+        }
+        watchInstalling(registration.installing);
+
+        registration.addEventListener("updatefound", () => {
+          watchInstalling(registration.installing);
         });
 
         const checkUpdate = () => {

@@ -817,6 +817,83 @@ describe("offline ordered lane outbox", () => {
       vi.useRealTimers();
     }
   });
+
+  it("buffers 2xx response bodies before deleting outbox items and retries with same key if body read fails", async () => {
+    const storage = new MemoryOfflineStorage("user-2xx-body-fail", false);
+    const seenKeys: string[] = [];
+    let attempt = 0;
+    const syncedBodies: unknown[] = [];
+
+    const outbox = new OfflineOutbox(storage, {
+      onItemSynced: (_item, resp) => {
+        void resp.json().then((d) => syncedBodies.push(d));
+      },
+      fetchImpl: async (_input, init) => {
+        attempt += 1;
+        seenKeys.push(new Headers(init?.headers).get("Idempotency-Key") ?? "");
+        if (attempt === 1) {
+          return {
+            ok: true,
+            status: 201,
+            statusText: "Created",
+            headers: new Headers({ "Content-Type": "application/json" }),
+            body: { cancel: vi.fn(async () => {}) },
+            arrayBuffer: () => Promise.reject(new TypeError("network stream dropped")),
+          } as unknown as Response;
+        }
+        return jsonResp({ id: "task-9", updatedAt: "2026-11-30T00:00:00Z" }, 201);
+      },
+    });
+    await outbox.init();
+
+    const item = await outbox.enqueue({ method: "POST", path: "/api/tasks", label: "Create" });
+    await outbox.flush();
+
+    // First attempt failed reading 2xx body -> item retained with same key for idempotent replay.
+    expect(outbox.getSnapshot().items).toHaveLength(1);
+    expect(outbox.getSnapshot().items[0].status).toBe("pending");
+    expect(outbox.getSnapshot().items[0].idempotencyKey).toBe(item.idempotencyKey);
+
+    await storage.updateOutboxIf(
+      item.id,
+      () => true,
+      (cur) => ({ ...cur, nextRetryAt: undefined }),
+    );
+    await outbox.flush();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(seenKeys).toEqual([item.idempotencyKey, item.idempotencyKey]);
+    expect(outbox.getSnapshot().items).toEqual([]);
+    expect(syncedBodies).toEqual([{ id: "task-9", updatedAt: "2026-11-30T00:00:00Z" }]);
+    outbox.destroy();
+  });
+
+  it("keeps using MemoryOfflineStorage on openOfflineStorage while unsynced memory writes exist", async () => {
+    const mem = new MemoryOfflineStorage("user-mem-reopen", true);
+    await mem.appendOutbox({
+      id: "mem-keep-1",
+      lane: "global",
+      method: "POST",
+      path: "/api/items",
+      label: "Pending in memory",
+      idempotencyKey: "k-mem-keep-1",
+      status: "pending",
+      attempts: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const reopened = await openOfflineStorage("user-mem-reopen");
+    expect(reopened.degraded).toBe(true);
+    expect((await reopened.listOutbox()).map((i) => i.id)).toEqual(["mem-keep-1"]);
+
+    // Once drained, reopening switches back to IndexedDB cleanly.
+    await reopened.deleteOutbox("mem-keep-1");
+    reopened.close();
+    const idbReopened = await openOfflineStorage("user-mem-reopen");
+    expect(idbReopened.degraded).toBe(false);
+    idbReopened.close();
+  });
 });
 
 describe("IndexedDB storage & Cloudflare Access error normalization", () => {

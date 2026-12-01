@@ -440,4 +440,40 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
     expect(confirmSpy).toHaveBeenCalledTimes(1);
     expect(clickEv.defaultPrevented).toBe(true);
   });
+
+  it("clones synced responses so multiple onItemSynced subscribers can each read JSON", async () => {
+    const { OfflineProvider, useOffline } = await import("../lib/offline/store");
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResp({ saved: 42 }, 201));
+
+    const resultsA: unknown[] = [];
+    const resultsB: unknown[] = [];
+    let enqueueFn!: ReturnType<typeof useOffline>["enqueue"];
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(
+      () => (
+        <OfflineProvider userId="clone-user" verified={true}>
+          {(() => {
+            const offline = useOffline();
+            enqueueFn = offline.enqueue;
+            offline.onItemSynced((_item, resp) => {
+              void resp.json().then((data) => resultsA.push(data));
+            });
+            offline.onItemSynced((_item, resp) => {
+              void resp.json().then((data) => resultsB.push(data));
+            });
+            return null;
+          })()}
+        </OfflineProvider>
+      ),
+      host,
+    );
+
+    await enqueueFn({ method: "POST", path: "/api/items", label: "Create" });
+    await waitFor(() => {
+      expect(resultsA).toEqual([{ saved: 42 }]);
+      expect(resultsB).toEqual([{ saved: 42 }]);
+    });
+  });
 });

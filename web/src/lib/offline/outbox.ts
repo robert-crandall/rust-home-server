@@ -68,6 +68,40 @@ function computeBackoffMs(attempts: number, retryAfter: string | null): number {
   return Math.min(MAX_BACKOFF_MS, exp + jitter);
 }
 
+async function bufferResponse(response: Response, signal: AbortSignal): Promise<Response> {
+  if (signal.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+  if (response.status === 204 || response.status === 205 || response.status === 304) {
+    return new Response(null, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  }
+  let onAbort: (() => void) | undefined;
+  try {
+    const bufPromise = response.arrayBuffer();
+    bufPromise.catch(() => {});
+    const buf = await Promise.race([
+      bufPromise,
+      new Promise<never>((_, reject) => {
+        onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+    return new Response(buf, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 async function readErrorMessage(response: Response, signal: AbortSignal): Promise<string> {
   if (signal.aborted) {
     throw new DOMException("Aborted", "AbortError");
@@ -634,12 +668,12 @@ export class OfflineOutbox {
           }
 
           if (response.ok) {
-            clearTimeout(timeoutId);
-            this.callbacks.onNetworkOnline?.();
             const committedUncached =
               response.headers.get("idempotency-committed-uncached") === "true";
 
             if (committedUncached) {
+              clearTimeout(timeoutId);
+              this.callbacks.onNetworkOnline?.();
               if (this.callbacks.onReconcileUncached) {
                 try {
                   await this.callbacks.onReconcileUncached(
@@ -692,6 +726,18 @@ export class OfflineOutbox {
               continue;
             }
 
+            let bufferedResponse: Response;
+            try {
+              bufferedResponse = await bufferResponse(response, controller.signal);
+            } catch {
+              void response.body?.cancel().catch(() => {});
+              if (this.destroyed) break;
+              await deferRetry(claimed);
+              break;
+            }
+            clearTimeout(timeoutId);
+            if (this.destroyed) break;
+            this.callbacks.onNetworkOnline?.();
             this.bumpMutationSeq();
             await this.storage.deleteOutbox(id);
             if (this.destroyed) break;
@@ -699,7 +745,7 @@ export class OfflineOutbox {
             this.lastSyncedAt = Date.now();
             this.emit();
             this.broadcast();
-            this.callbacks.onItemSynced?.(cloneSerializable(claimed), response);
+            this.callbacks.onItemSynced?.(cloneSerializable(claimed), bufferedResponse);
             continue;
           }
 
