@@ -73,18 +73,21 @@ export function isSwUpdateReady(): boolean {
   return swUpdatePending;
 }
 
+export function confirmDiscardInMemoryOutbox(action = "Continuing"): boolean {
+  const inMemoryCount = getMemoryOutboxCount();
+  if (inMemoryCount <= 0) return true;
+  return (
+    typeof window !== "undefined" &&
+    typeof window.confirm === "function" &&
+    window.confirm(
+      `${action} will discard ${inMemoryCount} unsynced ${inMemoryCount === 1 ? "change" : "changes"} held only in temporary memory. Continue?`,
+    )
+  );
+}
+
 export function triggerSwUpdate(): boolean {
   if (!swApplyUpdateFn) return false;
-  const inMemoryCount = getMemoryOutboxCount();
-  if (inMemoryCount > 0) {
-    const confirmed =
-      typeof window !== "undefined" &&
-      typeof window.confirm === "function" &&
-      window.confirm(
-        `Reloading now will discard ${inMemoryCount} unsynced ${inMemoryCount === 1 ? "change" : "changes"} held only in temporary memory. Continue?`,
-      );
-    if (!confirmed) return false;
-  }
+  if (!confirmDiscardInMemoryOutbox("Reloading now")) return false;
   swApplyUpdateFn();
   return true;
 }

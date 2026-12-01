@@ -300,9 +300,10 @@ export class OfflineOutbox {
     const updated = await this.withOutboxLock(() =>
       this.storage.updateOutboxIf(
         id,
-        (cur) => cur.status === "conflict" || cur.status === "failed",
+        (cur) =>
+          !cur.indeterminate && (cur.status === "conflict" || cur.status === "failed"),
         (cur) => {
-          // Only mint a fresh idempotency key after a permanent 4xx rejection;
+          // Only mint a fresh idempotency key after a confirmed permanent 4xx rejection;
           // retryable failures (5xx/408/425/429) may still be running or committed.
           const isPermanentClientError =
             cur.httpStatus !== undefined &&
@@ -319,6 +320,7 @@ export class OfflineOutbox {
             status: "pending",
             error: undefined,
             httpStatus: undefined,
+            indeterminate: undefined,
             syncLeaseUntil: undefined,
             nextRetryAt: undefined,
             attempts: 0,
@@ -340,8 +342,24 @@ export class OfflineOutbox {
     if (this.destroyed) return;
     const existing = this.items.find((i) => i.id === id);
     if (!existing) return;
-    await this.withOutboxLock(() => this.storage.deleteOutbox(id));
+    if (existing.status === "syncing") {
+      await this.reloadFromStorage();
+      return;
+    }
+    const deleted = await this.withOutboxLock(() =>
+      this.storage.deleteOutboxIf(
+        id,
+        (cur) =>
+          cur.status !== "syncing" &&
+          cur.status === existing.status &&
+          cur.idempotencyKey === existing.idempotencyKey,
+      ),
+    );
     if (this.destroyed) return;
+    if (!deleted) {
+      await this.reloadFromStorage();
+      return;
+    }
     this.bumpMutationSeq();
     this.items = this.items.filter((i) => i.id !== id);
     this.emit();
@@ -765,15 +783,23 @@ export class OfflineOutbox {
           }
           if (this.destroyed) break;
           this.callbacks.onNetworkOnline?.();
+          const isIndeterminate =
+            response.headers.get("idempotency-outcome") === "indeterminate";
+          if (isIndeterminate) {
+            this.bumpMutationSeq();
+            await this.storage.clearCache();
+            if (this.destroyed) break;
+          }
           const failedItem = await this.storage.updateOutboxIf(
             id,
             (cur) => cur.status === "syncing",
             (cur) => ({
               ...cur,
-              status: response.status === 409 ? "conflict" : "failed",
+              status: response.status === 409 && !isIndeterminate ? "conflict" : "failed",
               syncLeaseUntil: undefined,
               nextRetryAt: undefined,
               httpStatus: response.status,
+              indeterminate: isIndeterminate || undefined,
               error: errMessage,
               updatedAt: Date.now(),
             }),
@@ -795,10 +821,14 @@ export class OfflineOutbox {
     } finally {
       this.syncing = false;
       if (!this.destroyed) {
-        if (nextRetryDelayMs !== null) {
-          this.scheduleRetry(nextRetryDelayMs);
-        } else if (earliestWakeAt !== null) {
-          this.scheduleRetry(Math.max(50, earliestWakeAt - Date.now()));
+        const wakeDelayMs =
+          earliestWakeAt !== null ? Math.max(50, earliestWakeAt - Date.now()) : null;
+        const scheduleDelayMs =
+          nextRetryDelayMs !== null && wakeDelayMs !== null
+            ? Math.min(nextRetryDelayMs, wakeDelayMs)
+            : (nextRetryDelayMs ?? wakeDelayMs);
+        if (scheduleDelayMs !== null) {
+          this.scheduleRetry(scheduleDelayMs);
         }
         this.emit();
       }

@@ -20,6 +20,7 @@ export interface OutboxItem {
   attempts: number;
   error?: string;
   httpStatus?: number;
+  indeterminate?: boolean;
   syncLeaseUntil?: number;
   nextRetryAt?: number;
   createdAt: number;
@@ -42,6 +43,10 @@ export interface OfflineStorage {
     updater: (current: OutboxItem) => OutboxItem,
   ): Promise<OutboxItem | null>;
   deleteOutbox(id: string): Promise<void>;
+  deleteOutboxIf(
+    id: string,
+    predicate: (current: OutboxItem) => boolean,
+  ): Promise<boolean>;
   clearOutbox(): Promise<void>;
   close(): void;
 }
@@ -175,6 +180,17 @@ export class MemoryOfflineStorage implements OfflineStorage {
 
   async deleteOutbox(id: string): Promise<void> {
     getMemoryBucket(this.userId).outbox.delete(id);
+  }
+
+  async deleteOutboxIf(
+    id: string,
+    predicate: (current: OutboxItem) => boolean,
+  ): Promise<boolean> {
+    const bucket = getMemoryBucket(this.userId).outbox;
+    const current = bucket.get(id);
+    if (!current || !predicate(current)) return false;
+    bucket.delete(id);
+    return true;
   }
 
   async clearOutbox(): Promise<void> {
@@ -398,6 +414,31 @@ class IdbOfflineStorage implements OfflineStorage {
   async deleteOutbox(id: string): Promise<void> {
     const db = await this.ensureDb();
     await runTx(db, STORE_OUTBOX, "readwrite", (s) => s.delete(id));
+  }
+
+  async deleteOutboxIf(
+    id: string,
+    predicate: (current: OutboxItem) => boolean,
+  ): Promise<boolean> {
+    const db = await this.ensureDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_OUTBOX, "readwrite");
+      const store = tx.objectStore(STORE_OUTBOX);
+      const getReq = store.get(id);
+      let deleted = false;
+      getReq.onsuccess = () => {
+        const current = getReq.result as OutboxItem | undefined;
+        if (current && predicate(current)) {
+          store.delete(id);
+          deleted = true;
+        }
+      };
+      getReq.onerror = () =>
+        reject(getReq.error ?? new Error("IndexedDB outbox read failed"));
+      tx.oncomplete = () => resolve(deleted);
+      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB transaction failed"));
+      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+    });
   }
 
   async clearOutbox(): Promise<void> {

@@ -659,6 +659,7 @@ describe("offline ordered lane outbox", () => {
       appendOutbox: base.appendOutbox.bind(base),
       putOutbox: base.putOutbox.bind(base),
       deleteOutbox: base.deleteOutbox.bind(base),
+      deleteOutboxIf: base.deleteOutboxIf.bind(base),
       clearOutbox: base.clearOutbox.bind(base),
       close: base.close.bind(base),
       async updateOutboxIf(id, predicate, updater) {
@@ -687,6 +688,134 @@ describe("offline ordered lane outbox", () => {
     expect(persisted[0].status).toBe("pending");
     expect(persisted[0].nextRetryAt).toBeGreaterThan(Date.now());
     outbox.destroy();
+  });
+
+  it("refuses fresh-key retry on indeterminate 409 outcomes and clears cached reads", async () => {
+    const storage = new MemoryOfflineStorage("user-indeterminate", false);
+    await storage.putCache({ key: "/api/items", data: { stale: true }, cachedAt: Date.now() });
+    const fetchMock = vi.fn(async () =>
+      jsonResp(
+        { error: "previous request had an indeterminate outcome" },
+        409,
+        { "idempotency-outcome": "indeterminate" },
+      ),
+    );
+    const outbox = new OfflineOutbox(storage, { fetchImpl: fetchMock });
+    await outbox.init();
+
+    const item = await outbox.enqueue({ method: "POST", path: "/api/items", label: "Create" });
+    await outbox.flush();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(await storage.getCache("/api/items")).toBeNull();
+    const snap = outbox.getSnapshot();
+    expect(snap.items[0].status).toBe("failed");
+    expect(snap.items[0].indeterminate).toBe(true);
+
+    // Clicking Retry MUST NOT rotate the idempotency key or resubmit.
+    await outbox.retryItem(item.id);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(outbox.getSnapshot().items[0].idempotencyKey).toBe(item.idempotencyKey);
+    outbox.destroy();
+  });
+
+  it("compares persisted status and idempotency key before discarding so stale tabs cannot delete retried work", async () => {
+    const storageA = new MemoryOfflineStorage("user-discard-race", false);
+    const storageB = new MemoryOfflineStorage("user-discard-race", false);
+    let resolveRetry!: (resp: Response) => void;
+    let attempt = 0;
+
+    const tabA = new OfflineOutbox(storageA, {
+      fetchImpl: async () => {
+        attempt += 1;
+        if (attempt === 1) return jsonResp({ error: "conflict" }, 409);
+        return new Promise<Response>((resolve) => (resolveRetry = resolve));
+      },
+    });
+    const onDiscardedB = vi.fn();
+    const tabB = new OfflineOutbox(storageB, { onItemDiscarded: onDiscardedB });
+    await tabA.init();
+    await tabB.init();
+
+    const item = await tabA.enqueue({ lane: "task:1", method: "PATCH", path: "/api/tasks/1", label: "Edit" });
+    await tabA.flush();
+    await tabB.reloadFromStorage();
+    expect(tabB.getSnapshot().items[0].status).toBe("conflict");
+
+    // Tab B still holds its stale conflict snapshot when storage is updated by another tab
+    // (e.g. retried to pending with a rotated idempotencyKey before BroadcastChannel arrives).
+    await storageA.updateOutboxIf(
+      item.id,
+      () => true,
+      (cur) => ({ ...cur, status: "pending", idempotencyKey: "rotated-key-from-tab-a" }),
+    );
+    await tabB.discardItem(item.id);
+    expect(onDiscardedB).not.toHaveBeenCalled();
+    expect(await storageA.listOutbox()).toHaveLength(1);
+    expect((await storageA.listOutbox())[0].idempotencyKey).toBe("rotated-key-from-tab-a");
+
+    // Restore conflict and let Tab A actively retry into syncing; Tab B still cannot discard syncing work.
+    await storageA.updateOutboxIf(
+      item.id,
+      () => true,
+      (cur) => ({ ...cur, status: "conflict" }),
+    );
+    const retryPromise = tabA.retryItem(item.id);
+    await new Promise((r) => setTimeout(r, 15));
+
+    await tabB.discardItem(item.id);
+    expect(onDiscardedB).not.toHaveBeenCalled();
+    expect(await storageA.listOutbox()).toHaveLength(1);
+    expect((await storageA.listOutbox())[0].status).toBe("syncing");
+
+    resolveRetry(jsonResp({ ok: true }, 200));
+    await retryPromise;
+    expect(await storageA.listOutbox()).toEqual([]);
+
+    tabA.destroy();
+    tabB.destroy();
+  });
+
+  it("schedules the earliest lane retry deadline when another lane gets a longer Retry-After", async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = new MemoryOfflineStorage("user-earliest-wake", false);
+      const calls: string[] = [];
+      let laneACalls = 0;
+
+      const outbox = new OfflineOutbox(storage, {
+        fetchImpl: async (input) => {
+          const path = new URL(String(input), "http://localhost").pathname;
+          calls.push(path);
+          if (path === "/api/lane-a") {
+            laneACalls += 1;
+            if (laneACalls === 1) {
+              return jsonResp({ error: "retry soon" }, 503, { "Retry-After": "2" });
+            }
+            return jsonResp({ ok: true }, 200);
+          }
+          return jsonResp({ error: "retry later" }, 503, { "Retry-After": "300" });
+        },
+      });
+      await outbox.init();
+
+      await outbox.enqueue({ lane: "lane-a", method: "POST", path: "/api/lane-a", label: "Lane A" });
+      await outbox.flush();
+      expect(calls).toEqual(["/api/lane-a"]);
+
+      // Enqueue lane B while lane A is in a 2s cooldown; lane B gets 300s Retry-After.
+      await outbox.enqueue({ lane: "lane-b", method: "POST", path: "/api/lane-b", label: "Lane B" });
+      await outbox.flush();
+      expect(calls).toEqual(["/api/lane-a", "/api/lane-b"]);
+
+      // Advancing 2.1s must wake lane A even though lane B's Retry-After is 300s.
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(calls).toEqual(["/api/lane-a", "/api/lane-b", "/api/lane-a"]);
+      expect(outbox.getSnapshot().items.map((i) => i.lane)).toEqual(["lane-b"]);
+      outbox.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -14,12 +14,14 @@ use crate::routes::{ApiError, AppState};
 pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 pub const IDEMPOTENCY_REPLAYED_HEADER: &str = "idempotency-replayed";
 pub const IDEMPOTENCY_COMMITTED_UNCACHED_HEADER: &str = "idempotency-committed-uncached";
+pub const IDEMPOTENCY_OUTCOME_HEADER: &str = "idempotency-outcome";
 pub const EXPECTED_USER_ID_HEADER: &str = "x-expected-user-id";
 pub const USER_MISMATCH_HEADER: &str = "x-user-mismatch";
 const MAX_KEY_LEN: usize = 128;
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 const UNCACHED_CONTENT_TYPE_MARKER: &str = "application/x-idempotency-uncached";
+const INDETERMINATE_CONTENT_TYPE_MARKER: &str = "application/x-idempotency-indeterminate";
 const HANDLER_EXECUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
 
 #[derive(sqlx::FromRow)]
@@ -102,29 +104,36 @@ fn in_progress_response() -> Response {
 
 const INDETERMINATE_OUTCOME_ERROR: &str = "previous request with this Idempotency-Key had an indeterminate outcome; refresh and verify state before retrying";
 
-fn indeterminate_response() -> Response {
-    (
+fn indeterminate_response(replayed: bool) -> Response {
+    let mut resp = (
         StatusCode::CONFLICT,
         axum::Json(crate::routes::ErrorBody {
             error: INDETERMINATE_OUTCOME_ERROR.to_string(),
         }),
     )
-        .into_response()
+        .into_response();
+    resp.headers_mut().insert(
+        HeaderName::from_static(IDEMPOTENCY_OUTCOME_HEADER),
+        HeaderValue::from_static("indeterminate"),
+    );
+    if replayed {
+        resp.headers_mut().insert(
+            HeaderName::from_static(IDEMPOTENCY_REPLAYED_HEADER),
+            HeaderValue::from_static("true"),
+        );
+    }
+    resp
 }
 
 async fn store_indeterminate_fenced(pool: &PgPool, user_id: Uuid, key: &str, claim_token: Uuid) {
-    let body = serde_json::to_vec(&crate::routes::ErrorBody {
-        error: INDETERMINATE_OUTCOME_ERROR.to_string(),
-    })
-    .unwrap_or_default();
     let _ = store_response_fenced(
         pool,
         user_id,
         key,
         claim_token,
         StatusCode::CONFLICT.as_u16() as i16,
-        Some("application/json"),
-        &body,
+        Some(INDETERMINATE_CONTENT_TYPE_MARKER),
+        &[],
     )
     .await;
 }
@@ -359,10 +368,13 @@ pub async fn idempotency_middleware(
 
         let Some(code_raw) = row.status_code else {
             if row.is_stale_in_flight {
-                return indeterminate_response();
+                return indeterminate_response(false);
             }
             return in_progress_response();
         };
+        if row.content_type.as_deref() == Some(INDETERMINATE_CONTENT_TYPE_MARKER) {
+            return indeterminate_response(true);
+        }
         let status = StatusCode::from_u16(code_raw as u16).unwrap_or(StatusCode::OK);
         if row.content_type.as_deref() == Some(UNCACHED_CONTENT_TYPE_MARKER) {
             let mut resp = (status, Body::empty()).into_response();

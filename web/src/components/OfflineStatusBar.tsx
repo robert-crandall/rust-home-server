@@ -1,6 +1,6 @@
 import { For, Show } from "solid-js";
 import { useAuth } from "../lib/auth";
-import { useOffline } from "../lib/offline/store";
+import { confirmDiscardInMemoryOutbox, useOffline } from "../lib/offline/store";
 
 export function OfflineStatusBar() {
   const auth = useAuth();
@@ -86,7 +86,15 @@ export function OfflineStatusBar() {
 
           <div class="flex flex-wrap items-center gap-2">
             <Show when={needsReauth()}>
-              <a href="/api/auth/reauth" class="btn btn-primary btn-xs">
+              <a
+                href="/api/auth/reauth"
+                class="btn btn-primary btn-xs"
+                onClick={(e) => {
+                  if (!confirmDiscardInMemoryOutbox("Signing in again")) {
+                    e.preventDefault();
+                  }
+                }}
+              >
                 Sign in again
               </a>
             </Show>
@@ -138,13 +146,15 @@ export function OfflineStatusBar() {
                       </span>
                     </div>
                     <div class="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        class="btn btn-outline btn-xs"
-                        onClick={() => void offline.retryItem(item.id)}
-                      >
-                        Retry
-                      </button>
+                      <Show when={!item.indeterminate}>
+                        <button
+                          type="button"
+                          class="btn btn-outline btn-xs"
+                          onClick={() => void offline.retryItem(item.id)}
+                        >
+                          Retry
+                        </button>
+                      </Show>
                       <button
                         type="button"
                         class="btn btn-ghost btn-xs text-error"

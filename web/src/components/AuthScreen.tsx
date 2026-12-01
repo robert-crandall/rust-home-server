@@ -1,6 +1,7 @@
 import { createSignal, onSettled, Show } from "solid-js";
 import { useAuth } from "../lib/auth";
 import {
+  confirmDiscardInMemoryOutbox,
   isSwUpdateReady,
   subscribeSwUpdate,
   triggerSwUpdate,
@@ -104,6 +105,11 @@ export function AuthScreen() {
             <a
               href={auth.cfAccessExpired() ? "/api/auth/reauth" : "/cdn-cgi/access/login"}
               class="btn btn-primary w-full"
+              onClick={(e) => {
+                if (!confirmDiscardInMemoryOutbox("Signing in again")) {
+                  e.preventDefault();
+                }
+              }}
             >
               Sign in with Cloudflare Access
             </a>

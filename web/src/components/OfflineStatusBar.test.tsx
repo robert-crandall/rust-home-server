@@ -389,4 +389,55 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       expect(itemPosts).toEqual(["idem-revalidate"]);
     });
   });
+
+  it("guards Sign in again navigation when unsynced changes live only in memory storage", async () => {
+    localStorage.setItem(
+      "rust-home-server:auth:v1",
+      JSON.stringify({
+        user: DEMO_USER,
+        registrationOpen: false,
+        cloudflareAccessEnabled: true,
+      }),
+    );
+
+    const { MemoryOfflineStorage } = await import("../lib/offline/storage");
+    const mem = new MemoryOfflineStorage(DEMO_USER.id, true);
+    await mem.appendOutbox({
+      id: "mem-reauth-1",
+      lane: "global",
+      method: "POST",
+      path: "/api/items",
+      label: "In memory",
+      idempotencyKey: "k-reauth-1",
+      status: "pending",
+      attempts: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      type: "opaqueredirect",
+      status: 0,
+      ok: false,
+      headers: new Headers(),
+      text: async () => "",
+    } as unknown as Response);
+
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    let reauthLink: HTMLAnchorElement | null = null;
+    await waitFor(() => {
+      reauthLink = host.querySelector('a[href="/api/auth/reauth"]');
+      expect(reauthLink).not.toBeNull();
+    });
+
+    const clickEv = new MouseEvent("click", { bubbles: true, cancelable: true });
+    reauthLink!.dispatchEvent(clickEv);
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(clickEv.defaultPrevented).toBe(true);
+  });
 });

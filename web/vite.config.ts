@@ -44,9 +44,13 @@ function offlineServiceWorkerPlugin(): Plugin {
       }
 
       precacheEntries.sort((a, b) => a.url.localeCompare(b.url));
+      const precacheIntegrity: Record<string, string> = {};
       for (const item of precacheEntries) {
         hash.update(`\0${item.url}\0`);
         hash.update(item.bytes);
+        precacheIntegrity[item.url] = createHash("sha256")
+          .update(item.bytes)
+          .digest("hex");
       }
 
       const buildHash = hash.digest("hex").slice(0, 16);
@@ -63,12 +67,14 @@ function offlineServiceWorkerPlugin(): Plugin {
         `(() => {`,
         `const BUILD_HASH = ${JSON.stringify(buildHash)};`,
         `const PRECACHE_URLS = ${JSON.stringify(precacheUrls)};`,
+        `const PRECACHE_INTEGRITY = ${JSON.stringify(precacheIntegrity)};`,
         `const CACHE_PREFIX = "rust-home-server-shell-";`,
         classicCore,
         `const handlers = createServiceWorkerHandlers({`,
         `  cachePrefix: CACHE_PREFIX,`,
         `  buildHash: BUILD_HASH,`,
         `  precacheUrls: PRECACHE_URLS,`,
+        `  precacheIntegrity: PRECACHE_INTEGRITY,`,
         `  origin: self.location.origin,`,
         `});`,
         `self.addEventListener("install", (event) => {`,

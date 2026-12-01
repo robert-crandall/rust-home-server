@@ -88,6 +88,24 @@ describe("service worker core handlers", () => {
         });
       }),
     ).rejects.toThrow(/Unexpected HTML response/);
+
+    // Reject if an asset's bytes do not match its build integrity hash and clean up the partial cache.
+    const { cachesApi: mismatchCaches, stores: mismatchStores } = createFakeCaches();
+    const verifiedHandlers = createServiceWorkerHandlers({
+      ...config,
+      precacheUrls: ["/index.html", "/assets/index-1.js"],
+      precacheIntegrity: {
+        "/index.html": "0".repeat(64),
+      },
+    });
+    await expect(
+      verifiedHandlers.handleInstall(mismatchCaches, async (input) => {
+        const url = String(input);
+        const ct = url === "/index.html" ? "text/html" : "application/javascript";
+        return new Response(`body:${url}`, { status: 200, headers: { "Content-Type": ct } });
+      }),
+    ).rejects.toThrow(/Precache integrity mismatch/);
+    expect(mismatchStores.has("rust-home-server-shell-abc123")).toBe(false);
   });
 
   it("prunes only old prefix caches on activate and claims clients", async () => {

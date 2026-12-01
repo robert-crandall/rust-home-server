@@ -2486,6 +2486,13 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
         .await
         .unwrap();
     assert_eq!(stale_replay.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stale_replay
+            .headers()
+            .get("idempotency-outcome")
+            .and_then(|v| v.to_str().ok()),
+        Some("indeterminate")
+    );
     assert_eq!(calls.load(Ordering::SeqCst), calls_before_stale);
 
     let key_panic = "mut-key-panic";
@@ -2508,6 +2515,13 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
         .await
         .unwrap();
     assert_eq!(panic_replay.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        panic_replay
+            .headers()
+            .get("idempotency-outcome")
+            .and_then(|v| v.to_str().ok()),
+        Some("indeterminate")
+    );
     assert_eq!(calls.load(Ordering::SeqCst), calls_before_panic + 1);
 
     // 10. GET /api/auth/reauth redirects back to / without following redirects.

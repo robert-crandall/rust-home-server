@@ -8,7 +8,15 @@ export interface SwConfig {
   cachePrefix: string;
   buildHash: string;
   precacheUrls: string[];
+  precacheIntegrity?: Record<string, string>;
   origin: string;
+}
+
+async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join(
+    "",
+  );
 }
 
 export interface SwCacheLike {
@@ -50,24 +58,36 @@ export function createServiceWorkerHandlers(config: SwConfig) {
     fetchFn: SwFetchFn,
   ): Promise<void> {
     const cache = await cachesApi.open(cacheName);
-    for (const url of config.precacheUrls) {
-      const response = await fetchFn(url, {
-        cache: "reload",
-        credentials: "same-origin",
-        redirect: "error",
-      });
-      if (!response.ok) {
-        throw new Error(`Precache failed for ${url}: HTTP ${response.status}`);
+    try {
+      for (const url of config.precacheUrls) {
+        const response = await fetchFn(url, {
+          cache: "reload",
+          credentials: "same-origin",
+          redirect: "error",
+        });
+        if (!response.ok) {
+          throw new Error(`Precache failed for ${url}: HTTP ${response.status}`);
+        }
+        const isHtmlTarget = url === "/" || url === "/index.html";
+        const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+        if (!isHtmlTarget && contentType.includes("text/html")) {
+          throw new Error(`Unexpected HTML response while precaching ${url}`);
+        }
+        const expectedHash = config.precacheIntegrity?.[url];
+        if (expectedHash) {
+          const actualHash = await sha256Hex(await response.clone().arrayBuffer());
+          if (actualHash !== expectedHash) {
+            throw new Error(`Precache integrity mismatch for ${url}`);
+          }
+        }
+        await cache.put(url, response.clone());
+        if (url === "/index.html") {
+          await cache.put("/", response);
+        }
       }
-      const isHtmlTarget = url === "/" || url === "/index.html";
-      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-      if (!isHtmlTarget && contentType.includes("text/html")) {
-        throw new Error(`Unexpected HTML response while precaching ${url}`);
-      }
-      await cache.put(url, response.clone());
-      if (url === "/index.html") {
-        await cache.put("/", response);
-      }
+    } catch (err) {
+      await cachesApi.delete(cacheName);
+      throw err;
     }
   }
 
