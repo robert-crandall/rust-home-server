@@ -1,0 +1,260 @@
+import { render } from "@solidjs/web";
+import { flush } from "solid-js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "../App";
+import type { User } from "../lib/api/client";
+import { MemoryOfflineStorage } from "../lib/offline/storage";
+import { notifySwUpdateReady } from "../lib/offline/store";
+
+const DEMO_USER: User = {
+  id: "00000000-0000-0000-0000-0000000000aa",
+  email: "robert@example.com",
+  name: "Robert",
+  createdAt: "2026-04-20T00:00:00Z",
+};
+
+function jsonResp(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+async function waitFor(assertion: () => void, timeoutMs = 1500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    flush();
+    try {
+      assertion();
+      return;
+    } catch (err) {
+      lastError = err;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+  throw lastError;
+}
+
+describe("Offline AuthProvider & OfflineStatusBar", () => {
+  let dispose: (() => void) | undefined;
+
+  beforeEach(() => {
+    window.appTheme = {
+      choices: [
+        { value: "system", label: "System" },
+        { value: "light", label: "Light" },
+        { value: "dark", label: "Dark" },
+      ],
+      get: () => "system",
+      set: () => {},
+    };
+  });
+
+  afterEach(() => {
+    dispose?.();
+    dispose = undefined;
+    vi.restoreAllMocks();
+  });
+
+  it("keeps signed-in user in AppShell on cold offline launch without flashing AuthScreen", async () => {
+    localStorage.setItem(
+      "rust-home-server:auth:v1",
+      JSON.stringify({
+        user: DEMO_USER,
+        registrationOpen: false,
+        cloudflareAccessEnabled: false,
+      }),
+    );
+
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("Failed to fetch"));
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+    flush();
+
+    // Hydrated synchronously from snapshot before any network response settles.
+    expect(host.querySelector("h1")?.textContent).toBe("Ready for Rust Home Server");
+
+    await waitFor(() => {
+      expect(host.querySelector("h1")?.textContent).toBe("Ready for Rust Home Server");
+    });
+  });
+
+  it("clears auth and read cache on real 401 while preserving queued outbox items", async () => {
+    localStorage.setItem(
+      "rust-home-server:auth:v1",
+      JSON.stringify({
+        user: DEMO_USER,
+        registrationOpen: false,
+        cloudflareAccessEnabled: false,
+      }),
+    );
+
+    const storage = new MemoryOfflineStorage(DEMO_USER.id, false);
+    await storage.putCache({ key: "/api/demo", data: { secret: 1 }, cachedAt: Date.now() });
+    await storage.putOutbox({
+      id: "ob-1",
+      seq: 1,
+      lane: "global",
+      method: "POST",
+      path: "/api/items",
+      body: { title: "Do not lose me" },
+      label: "Create item",
+      idempotencyKey: "idem-1",
+      status: "pending",
+      attempts: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/api/app") {
+        return jsonResp({ registrationOpen: false, cloudflareAccessEnabled: false });
+      }
+      return jsonResp({ error: "authentication required" }, 401);
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    await waitFor(() => {
+      expect(host.querySelector("h1")?.textContent).toBe("Sign in");
+    });
+
+    expect(localStorage.getItem("rust-home-server:auth:v1")).toBeNull();
+    expect(await storage.getCache("/api/demo")).toBeNull();
+    expect(await storage.listOutbox()).toHaveLength(1);
+  });
+
+  it("surfaces Cloudflare Access expiry without kicking user out or deleting outbox", async () => {
+    localStorage.setItem(
+      "rust-home-server:auth:v1",
+      JSON.stringify({
+        user: DEMO_USER,
+        registrationOpen: false,
+        cloudflareAccessEnabled: true,
+      }),
+    );
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      return {
+        type: "opaqueredirect",
+        status: 0,
+        ok: false,
+        headers: new Headers(),
+        text: async () => "",
+      } as unknown as Response;
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    await waitFor(() => {
+      const section = host.querySelector('section[aria-label="Sync status"]');
+      expect(section?.textContent).toContain("Session expired");
+      expect(section?.querySelector('a[href="/cdn-cgi/access/login"]')).not.toBeNull();
+    });
+    expect(host.querySelector("h1")?.textContent).toBe("Ready for Rust Home Server");
+  });
+
+  it("renders conflict disclosure with Retry/Discard, confirms logout with unsynced items, and shows SW update button", async () => {
+    localStorage.setItem(
+      "rust-home-server:auth:v1",
+      JSON.stringify({
+        user: DEMO_USER,
+        registrationOpen: false,
+        cloudflareAccessEnabled: false,
+      }),
+    );
+
+    const storage = new MemoryOfflineStorage(DEMO_USER.id, false);
+    await storage.putOutbox({
+      id: "ob-conflict",
+      seq: 1,
+      lane: "task:1",
+      method: "PATCH",
+      path: "/api/tasks/1",
+      body: { title: "Updated" },
+      label: "Rename task",
+      idempotencyKey: "idem-c1",
+      status: "conflict",
+      httpStatus: 409,
+      error: "task was updated elsewhere",
+      attempts: 1,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    const applyUpdate = vi.fn();
+    let logoutCalled = false;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === "/api/app") {
+        return jsonResp({ registrationOpen: false, cloudflareAccessEnabled: false });
+      }
+      if (url.pathname === "/api/auth/me") {
+        return jsonResp(DEMO_USER);
+      }
+      if (url.pathname === "/api/auth/logout") {
+        logoutCalled = true;
+        return jsonResp({ logoutUrl: null });
+      }
+      return jsonResp({ ok: true });
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    await waitFor(() => {
+      const section = host.querySelector('section[aria-label="Sync status"]');
+      expect(section?.textContent).toContain("1 change needs attention");
+      expect(section?.textContent).toContain("Rename task");
+      expect(section?.textContent).toContain("task was updated elsewhere");
+    });
+
+    // Clicking Sign out with unsynced changes shows confirmation instead of signing out immediately.
+    const signOutBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Sign out",
+    )!;
+    signOutBtn.click();
+    await waitFor(() => {
+      expect(host.textContent).toContain("1 unsynced change on this device");
+    });
+    expect(logoutCalled).toBe(false);
+
+    // Cancel dismisses confirmation.
+    const cancelBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Cancel",
+    )!;
+    cancelBtn.click();
+    flush();
+
+    // Discard removes the conflicted item and hides the bar (once online & synced).
+    const discardBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Discard",
+    )!;
+    discardBtn.click();
+    await waitFor(() => {
+      expect(host.querySelector('section[aria-label="Sync status"]')).toBeNull();
+    });
+
+    // SW update notification surfaces Reload button.
+    notifySwUpdateReady(applyUpdate);
+    await waitFor(() => {
+      const reloadBtn = Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Reload",
+      );
+      expect(reloadBtn).toBeDefined();
+      reloadBtn!.click();
+    });
+    expect(applyUpdate).toHaveBeenCalledTimes(1);
+  });
+});

@@ -218,6 +218,10 @@ pub fn openapi_spec() -> utoipa::openapi::OpenApi {
 pub fn build_router(state: AppState) -> Router {
     let (router, _) = build_openapi_router().split_for_parts();
     router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::idempotency::idempotency_middleware,
+        ))
         .layer(middleware::from_fn(security_middleware))
         .with_state(state)
 }

@@ -1,11 +1,104 @@
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import solid from "@solidjs/vite-plugin";
 import tailwindcss from "@tailwindcss/vite";
+import { transformWithOxc, type Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 
 const apiTarget = process.env.VITE_API_ORIGIN ?? "http://127.0.0.1:8080";
 
+function offlineServiceWorkerPlugin(): Plugin {
+  return {
+    name: "rust-home-server-offline-sw",
+    apply: "build",
+    enforce: "post",
+    async generateBundle(_options, bundle) {
+      const publicDir = resolve(import.meta.dirname, "public");
+      const swCorePath = resolve(import.meta.dirname, "src/lib/offline/sw-core.ts");
+      const swCoreTs = readFileSync(swCorePath, "utf8");
+
+      const hash = createHash("sha256");
+      hash.update("sw-core.ts\0");
+      hash.update(swCoreTs);
+
+      const precacheEntries: Array<{ url: string; bytes: Uint8Array }> = [];
+
+      for (const [fileName, output] of Object.entries(bundle)) {
+        if (fileName === "sw.js" || fileName.endsWith(".map")) continue;
+        const content =
+          output.type === "chunk"
+            ? Buffer.from(output.code, "utf8")
+            : typeof output.source === "string"
+              ? Buffer.from(output.source, "utf8")
+              : Buffer.from(output.source);
+        precacheEntries.push({ url: `/${fileName}`, bytes: content });
+      }
+
+      for (const entry of readdirSync(publicDir, { withFileTypes: true })) {
+        if (!entry.isFile() || entry.name.startsWith(".") || entry.name === "sw.js") {
+          continue;
+        }
+        const bytes = readFileSync(resolve(publicDir, entry.name));
+        precacheEntries.push({ url: `/${entry.name}`, bytes });
+      }
+
+      precacheEntries.sort((a, b) => a.url.localeCompare(b.url));
+      for (const item of precacheEntries) {
+        hash.update(`\0${item.url}\0`);
+        hash.update(item.bytes);
+      }
+
+      const buildHash = hash.digest("hex").slice(0, 16);
+      const precacheUrls = precacheEntries.map((item) => item.url);
+
+      const transformed = await transformWithOxc(swCoreTs, swCorePath, {
+        lang: "ts",
+        target: "es2022",
+      });
+      const classicCore = transformed.code.replace(/^\s*export\s+/gm, "");
+
+      const swSource = [
+        `"use strict";`,
+        `(() => {`,
+        `const BUILD_HASH = ${JSON.stringify(buildHash)};`,
+        `const PRECACHE_URLS = ${JSON.stringify(precacheUrls)};`,
+        `const CACHE_PREFIX = "rust-home-server-shell-";`,
+        classicCore,
+        `const handlers = createServiceWorkerHandlers({`,
+        `  cachePrefix: CACHE_PREFIX,`,
+        `  buildHash: BUILD_HASH,`,
+        `  precacheUrls: PRECACHE_URLS,`,
+        `  origin: self.location.origin,`,
+        `});`,
+        `self.addEventListener("install", (event) => {`,
+        `  event.waitUntil(handlers.handleInstall(self.caches, self.fetch.bind(self)));`,
+        `});`,
+        `self.addEventListener("activate", (event) => {`,
+        `  event.waitUntil(handlers.handleActivate(self.caches, self.clients));`,
+        `});`,
+        `self.addEventListener("fetch", (event) => {`,
+        `  const responsePromise = handlers.resolveFetch(event.request, self.caches, self.fetch.bind(self));`,
+        `  if (responsePromise) event.respondWith(responsePromise);`,
+        `});`,
+        `self.addEventListener("message", (event) => {`,
+        `  handlers.handleMessage(event.data, () => self.skipWaiting());`,
+        `});`,
+        `})();`,
+        ``,
+      ].join("\n");
+
+      this.emitFile({
+        type: "asset",
+        fileName: "sw.js",
+        source: swSource,
+      });
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [tailwindcss(), solid()],
+  plugins: [tailwindcss(), solid(), offlineServiceWorkerPlugin()],
   build: {
     outDir: "build",
     emptyOutDir: true,
