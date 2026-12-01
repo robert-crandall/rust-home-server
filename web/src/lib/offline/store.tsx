@@ -68,6 +68,8 @@ export function resetSwUpdateStateForTests(): void {
 
 export function OfflineProvider(props: {
   userId: string;
+  verified: boolean;
+  cfAccessExpired?: boolean;
   onUnauthorized?: () => void;
   onCloudflareAccessExpired?: () => void;
   children: JSX.Element;
@@ -95,6 +97,8 @@ export function OfflineProvider(props: {
   let initPromise: Promise<void> | null = null;
   let syncingTimer: ReturnType<typeof setTimeout> | null = null;
   let activeGeneration = 0;
+  let isVerified = props.verified;
+  let isCfAccessExpired = Boolean(props.cfAccessExpired);
 
   const syncedListeners = new Set<(item: OutboxItem, response: Response) => void>();
   const discardedListeners = new Set<(item: OutboxItem) => void>();
@@ -193,7 +197,7 @@ export function OfflineProvider(props: {
       applySnapshot(snap);
       setReady(true);
 
-      if (snap.pendingCount > 0) {
+      if (snap.pendingCount > 0 && isVerified && !isCfAccessExpired) {
         void outbox.flush();
       }
     })();
@@ -206,6 +210,20 @@ export function OfflineProvider(props: {
     },
   );
 
+  createEffect(
+    () => ({ verified: props.verified, cfExpired: Boolean(props.cfAccessExpired) }),
+    (state) => {
+      isVerified = state.verified;
+      isCfAccessExpired = state.cfExpired;
+      if (state.verified && !state.cfExpired && outboxInstance) {
+        outboxInstance.resumeAfterAuth(false);
+        if (outboxInstance.getSnapshot().pendingCount > 0) {
+          void outboxInstance.flush();
+        }
+      }
+    },
+  );
+
   onSettled(() => {
     swUpdateListener = () => setSwUpdateReady(true);
     if (swUpdatePending) {
@@ -214,19 +232,21 @@ export function OfflineProvider(props: {
 
     const onOnline = () => {
       setOnline(true);
-      outboxInstance?.resumeAfterAuth();
-      void outboxInstance?.flush();
+      if (isVerified && !isCfAccessExpired) {
+        outboxInstance?.resumeAfterAuth();
+        void outboxInstance?.flush();
+      }
     };
     const onOffline = () => {
       setOnline(false);
     };
     const onVisibility = () => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "visible" && isVerified && !isCfAccessExpired) {
         void outboxInstance?.flush();
       }
     };
     const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) {
+      if (event.persisted && isVerified && !isCfAccessExpired) {
         void outboxInstance?.flush();
       }
     };
@@ -273,10 +293,14 @@ export function OfflineProvider(props: {
     markOnline: () => setOnline(true),
     enqueue: async (input) => {
       const outbox = await ensureOutbox();
-      return outbox.enqueueAndFlush(input);
+      if (isVerified && !isCfAccessExpired) {
+        return outbox.enqueueAndFlush(input);
+      }
+      return outbox.enqueue(input);
     },
     flush: async () => {
       const outbox = await ensureOutbox();
+      if (!isVerified || isCfAccessExpired) return;
       await outbox.flush();
     },
     retryItem: async (id) => {

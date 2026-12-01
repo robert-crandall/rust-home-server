@@ -3,16 +3,39 @@ import type { components, paths } from "./schema";
 
 const baseUrl = typeof window !== "undefined" ? window.location.origin : "";
 
+const CF_ACCESS_REDIRECT_HEADER = "x-cf-access-redirect";
+
 /**
  * Shared typed API client generated from docs/openapi.json.
  * Same-origin session cookies accompany browser requests automatically.
- * `redirect: "manual"` lets callers distinguish a Cloudflare Access login
- * redirect (`response.type === "opaqueredirect"`) from an offline network error.
+ * `redirect: "manual"` plus response normalization converts Cloudflare Access
+ * login redirects (`opaqueredirect`) into a non-empty error body so callers
+ * checking `if (error)` never mistake an expired Access session for success.
  */
 export const api = createClient<paths>({
   baseUrl,
   redirect: "manual",
   fetch: (request) => globalThis.fetch(request),
+});
+
+api.use({
+  onResponse({ response }) {
+    if (isCloudflareAccessRedirect(response)) {
+      return new Response(
+        JSON.stringify({
+          error: "Session expired behind Cloudflare Access. Sign in again to continue.",
+        }),
+        {
+          status: 503,
+          headers: {
+            "Content-Type": "application/json",
+            [CF_ACCESS_REDIRECT_HEADER]: "1",
+          },
+        },
+      );
+    }
+    return response;
+  },
 });
 
 export type ApiFailureKind =
@@ -26,6 +49,7 @@ export function isCloudflareAccessRedirect(response: Response | undefined): bool
   if (!response) return false;
   return (
     response.type === "opaqueredirect" ||
+    response.headers.get(CF_ACCESS_REDIRECT_HEADER) === "1" ||
     (response.status >= 300 && response.status < 400)
   );
 }

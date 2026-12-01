@@ -20,6 +20,7 @@ export interface OutboxItem {
   attempts: number;
   error?: string;
   httpStatus?: number;
+  syncLeaseUntil?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -32,6 +33,7 @@ export interface OfflineStorage {
   deleteCache(key: string): Promise<void>;
   clearCache(): Promise<void>;
   listOutbox(): Promise<OutboxItem[]>;
+  appendOutbox(item: Omit<OutboxItem, "seq">): Promise<OutboxItem>;
   putOutbox(item: OutboxItem): Promise<void>;
   deleteOutbox(id: string): Promise<void>;
   clearOutbox(): Promise<void>;
@@ -127,6 +129,17 @@ export class MemoryOfflineStorage implements OfflineStorage {
     );
     items.sort((a, b) => a.seq - b.seq || a.createdAt - b.createdAt);
     return items;
+  }
+
+  async appendOutbox(item: Omit<OutboxItem, "seq">): Promise<OutboxItem> {
+    const bucket = getMemoryBucket(this.userId).outbox;
+    let maxSeq = 0;
+    for (const existing of bucket.values()) {
+      if (existing.seq > maxSeq) maxSeq = existing.seq;
+    }
+    const assigned = cloneSerializable({ ...item, seq: maxSeq + 1 });
+    bucket.set(assigned.id, assigned);
+    return cloneSerializable(assigned);
   }
 
   async putOutbox(item: OutboxItem): Promise<void> {
@@ -290,6 +303,30 @@ class IdbOfflineStorage implements OfflineStorage {
     return items;
   }
 
+  async appendOutbox(item: Omit<OutboxItem, "seq">): Promise<OutboxItem> {
+    const db = await this.ensureDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_OUTBOX, "readwrite");
+      const store = tx.objectStore(STORE_OUTBOX);
+      const listReq = store.getAll();
+      let assigned: OutboxItem;
+      listReq.onsuccess = () => {
+        const existing = (listReq.result as OutboxItem[]) ?? [];
+        let maxSeq = 0;
+        for (const row of existing) {
+          if (row.seq > maxSeq) maxSeq = row.seq;
+        }
+        assigned = cloneSerializable({ ...item, seq: maxSeq + 1 });
+        store.put(assigned);
+      };
+      listReq.onerror = () =>
+        reject(listReq.error ?? new Error("IndexedDB outbox read failed"));
+      tx.oncomplete = () => resolve(cloneSerializable(assigned));
+      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB transaction failed"));
+      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+    });
+  }
+
   async putOutbox(item: OutboxItem): Promise<void> {
     const clean = cloneSerializable(item);
     const db = await this.ensureDb();
@@ -314,7 +351,7 @@ class IdbOfflineStorage implements OfflineStorage {
 
 export async function openOfflineStorage(userId: string): Promise<OfflineStorage> {
   if (typeof indexedDB === "undefined") {
-    return new MemoryOfflineStorage(userId, false);
+    return new MemoryOfflineStorage(userId, true);
   }
   try {
     const db = await openIdb(userId);

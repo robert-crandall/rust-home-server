@@ -13,6 +13,8 @@ export function AppShell(props: { user: User }) {
   return (
     <OfflineProvider
       userId={props.user.id}
+      verified={auth.verified()}
+      cfAccessExpired={auth.cfAccessExpired()}
       onUnauthorized={() => auth.markUnauthorized()}
       onCloudflareAccessExpired={() => auth.markCfAccessExpired()}
     >
@@ -121,6 +123,7 @@ function AppShellContent(props: { user: User }) {
             <button
               type="button"
               class="btn btn-outline btn-sm"
+              disabled={!offline.ready()}
               onClick={handleLogoutClick}
             >
               Sign out

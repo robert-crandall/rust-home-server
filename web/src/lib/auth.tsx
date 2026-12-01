@@ -25,8 +25,8 @@ interface AuthSnapshot {
 }
 
 function readAuthSnapshot(): AuthSnapshot | null {
-  if (typeof localStorage === "undefined") return null;
   try {
+    if (typeof localStorage === "undefined") return null;
     const raw = localStorage.getItem(AUTH_SNAPSHOT_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<AuthSnapshot>;
@@ -49,8 +49,8 @@ function readAuthSnapshot(): AuthSnapshot | null {
 }
 
 function writeAuthSnapshot(snapshot: AuthSnapshot): void {
-  if (typeof localStorage === "undefined") return;
   try {
+    if (typeof localStorage === "undefined") return;
     localStorage.setItem(AUTH_SNAPSHOT_KEY, JSON.stringify(snapshot));
   } catch {
     // Best-effort persistence.
@@ -58,8 +58,8 @@ function writeAuthSnapshot(snapshot: AuthSnapshot): void {
 }
 
 function clearAuthSnapshot(): void {
-  if (typeof localStorage === "undefined") return;
   try {
+    if (typeof localStorage === "undefined") return;
     localStorage.removeItem(AUTH_SNAPSHOT_KEY);
   } catch {
     // Ignore restricted storage.
@@ -77,6 +77,7 @@ function requestPersistentStorage(): void {
 
 export interface AuthStore {
   ready: Accessor<boolean>;
+  verified: Accessor<boolean>;
   user: Accessor<User | null>;
   registrationOpen: Accessor<boolean>;
   cloudflareAccessEnabled: Accessor<boolean>;
@@ -94,6 +95,7 @@ const AuthContext = createContext<AuthStore>();
 export function AuthProvider(props: { children: JSX.Element }) {
   const initialSnapshot = readAuthSnapshot();
   const [ready, setReady] = createSignal(initialSnapshot !== null);
+  const [verified, setVerified] = createSignal(false);
   const [user, setUserSignal] = createSignal<User | null>(
     initialSnapshot?.user ?? null,
   );
@@ -109,6 +111,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   let currentRegistrationOpen = initialSnapshot?.registrationOpen ?? false;
   let currentCloudflareAccessEnabled =
     initialSnapshot?.cloudflareAccessEnabled ?? false;
+  let authGeneration = 0;
   let authChannel: BroadcastChannel | null = null;
 
   function persistIfSignedIn() {
@@ -120,7 +123,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
     });
   }
 
-  function applyUser(next: User | null) {
+  function applyUser(next: User | null, isServerVerified = false) {
     const prevId = currentUser?.id ?? null;
     if (prevId && next && prevId !== next.id) {
       // User switched on a shared device: drop previous read cache only so
@@ -129,6 +132,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
     }
     currentUser = next;
     setUserSignal(next);
+    setVerified(Boolean(next && isServerVerified));
     if (next) {
       setCfAccessExpired(false);
       persistIfSignedIn();
@@ -153,6 +157,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   }
 
   function handleUnauthorized(fromBroadcast = false) {
+    authGeneration += 1;
     const prevId = currentUser?.id ?? null;
     clearAuthSnapshot();
     if (prevId) {
@@ -162,6 +167,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
     }
     currentUser = null;
     setUserSignal(null);
+    setVerified(false);
     setCfAccessExpired(false);
     if (!fromBroadcast) {
       broadcastAuthEvent("unauthorized", prevId);
@@ -169,6 +175,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   }
 
   function markCfAccessExpired() {
+    setVerified(false);
     setCfAccessExpired(true);
   }
 
@@ -177,13 +184,20 @@ export function AuthProvider(props: { children: JSX.Element }) {
   }
 
   async function refreshBootstrap() {
+    const gen = authGeneration;
     const [appRes, meRes] = await Promise.allSettled([
       api.GET("/api/app"),
       api.GET("/api/auth/me"),
     ]);
 
+    if (gen !== authGeneration) {
+      setReady(true);
+      return;
+    }
+
     if (appRes.status === "fulfilled") {
       if (isCloudflareAccessRedirect(appRes.value.response)) {
+        setVerified(false);
         setCfAccessExpired(true);
       } else if (appRes.value.data) {
         applyAppFlags(
@@ -196,9 +210,10 @@ export function AuthProvider(props: { children: JSX.Element }) {
     if (meRes.status === "fulfilled") {
       const { data, response } = meRes.value;
       if (isCloudflareAccessRedirect(response)) {
+        setVerified(false);
         setCfAccessExpired(true);
       } else if (data) {
-        applyUser(data);
+        applyUser(data, true);
       } else if (response?.status === 401) {
         handleUnauthorized(false);
       }
@@ -265,7 +280,8 @@ export function AuthProvider(props: { children: JSX.Element }) {
       if (error || !data) {
         return { error: error?.error ?? "Unable to sign in." };
       }
-      applyUser(data);
+      authGeneration += 1;
+      applyUser(data, true);
       return {};
     } catch {
       return { error: "Could not reach the server to sign in." };
@@ -289,7 +305,8 @@ export function AuthProvider(props: { children: JSX.Element }) {
     } catch {
       return { error: "Could not reach the server to create your account." };
     }
-    applyUser(created);
+    authGeneration += 1;
+    applyUser(created, true);
     try {
       const appRes = await api.GET("/api/app");
       if (appRes.data) {
@@ -316,12 +333,14 @@ export function AuthProvider(props: { children: JSX.Element }) {
     } catch {
       return { error: "Could not reach the server to sign out." };
     }
+    authGeneration += 1;
     clearAuthSnapshot();
     if (signingOutUserId) {
       await deleteUserOfflineDatabase(signingOutUserId);
     }
     currentUser = null;
     setUserSignal(null);
+    setVerified(false);
     setCfAccessExpired(false);
     broadcastAuthEvent("logout", signingOutUserId);
     if (logoutUrl) {
@@ -344,6 +363,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
 
   const store: AuthStore = {
     ready,
+    verified,
     user,
     registrationOpen,
     cloudflareAccessEnabled,

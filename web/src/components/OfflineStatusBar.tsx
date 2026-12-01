@@ -66,7 +66,9 @@ export function OfflineStatusBar() {
             alertTone(),
           ]}
         >
-          <span>{summaryText()}</span>
+          <span role="status" aria-live="polite" aria-atomic="true">
+            {summaryText()}
+          </span>
 
           <div class="flex flex-wrap items-center gap-2">
             <Show when={needsReauth()}>

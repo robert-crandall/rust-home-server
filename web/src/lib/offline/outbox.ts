@@ -38,17 +38,19 @@ export interface OutboxCallbacks {
 }
 
 const MAX_BACKOFF_MS = 60_000;
+const MAX_RETRY_AFTER_MS = 600_000;
 const BASE_BACKOFF_MS = 1_000;
+const SYNC_LEASE_MS = 15_000;
 
 function parseRetryAfterMs(header: string | null): number | null {
   if (!header) return null;
   const seconds = Number(header.trim());
   if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(MAX_BACKOFF_MS, Math.round(seconds * 1000));
+    return Math.min(MAX_RETRY_AFTER_MS, Math.round(seconds * 1000));
   }
   const dateMs = Date.parse(header);
   if (Number.isFinite(dateMs)) {
-    return Math.min(MAX_BACKOFF_MS, Math.max(0, dateMs - Date.now()));
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, dateMs - Date.now()));
   }
   return null;
 }
@@ -80,12 +82,13 @@ export class OfflineOutbox {
   private storage: OfflineStorage;
   private callbacks: OutboxCallbacks;
   private items: OutboxItem[] = [];
-  private nextSeq = 1;
   private mutationSeq = 0;
   private syncing = false;
   private authPaused: AuthPauseReason = null;
   private lastSyncedAt: number | null = null;
   private activeFlush: Promise<void> | null = null;
+  private flushAgain = false;
+  private abortController: AbortController | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private channel: BroadcastChannel | null = null;
   private destroyed = false;
@@ -178,32 +181,36 @@ export class OfflineOutbox {
 
   async reloadFromStorage(recoverStuckSyncing = false): Promise<void> {
     const loaded = await this.storage.listOutbox();
-    let maxSeq = 0;
+    if (this.destroyed) return;
+    const now = Date.now();
     for (const item of loaded) {
-      if (item.seq > maxSeq) maxSeq = item.seq;
-      if (recoverStuckSyncing && item.status === "syncing") {
+      const leaseExpired =
+        item.syncLeaseUntil === undefined || item.syncLeaseUntil <= now;
+      if (item.status === "syncing" && (recoverStuckSyncing || leaseExpired)) {
         item.status = "pending";
+        item.syncLeaseUntil = undefined;
         await this.storage.putOutbox(item);
+        if (this.destroyed) return;
       }
     }
-    this.nextSeq = Math.max(this.nextSeq, maxSeq + 1);
     this.items = loaded;
     this.emit();
   }
 
-  resumeAfterAuth(): void {
+  resumeAfterAuth(flushNow = true): void {
     if (this.authPaused !== null) {
       this.authPaused = null;
       this.emit();
-      void this.flush();
+      if (flushNow) {
+        void this.flush();
+      }
     }
   }
 
   async enqueue(input: EnqueueMutationInput): Promise<OutboxItem> {
     const now = Date.now();
-    const item: OutboxItem = {
+    const item = await this.storage.appendOutbox({
       id: generateIdempotencyKey(),
-      seq: this.nextSeq++,
       lane: input.lane ?? "global",
       method: input.method,
       path: input.path,
@@ -214,11 +221,13 @@ export class OfflineOutbox {
       attempts: 0,
       createdAt: now,
       updatedAt: now,
-    };
+    });
 
-    await this.storage.putOutbox(item);
+    if (this.destroyed) return cloneSerializable(item);
     this.bumpMutationSeq();
-    this.items = [...this.items, item];
+    this.items = [...this.items, item].sort(
+      (a, b) => a.seq - b.seq || a.createdAt - b.createdAt,
+    );
     this.emit();
     this.broadcast();
     return cloneSerializable(item);
@@ -277,7 +286,10 @@ export class OfflineOutbox {
 
   async flush(): Promise<void> {
     if (this.destroyed || this.authPaused) return;
-    if (this.activeFlush) return this.activeFlush;
+    if (this.activeFlush) {
+      this.flushAgain = true;
+      return this.activeFlush;
+    }
 
     const run = async () => {
       const execute = async () => {
@@ -295,6 +307,19 @@ export class OfflineOutbox {
 
     this.activeFlush = run().finally(() => {
       this.activeFlush = null;
+      if (
+        this.flushAgain &&
+        !this.destroyed &&
+        !this.authPaused &&
+        this.retryTimer === null
+      ) {
+        this.flushAgain = false;
+        if (this.items.some((i) => i.status === "pending")) {
+          void this.flush();
+        }
+      } else {
+        this.flushAgain = false;
+      }
     });
     return this.activeFlush;
   }
@@ -303,6 +328,7 @@ export class OfflineOutbox {
     if (this.destroyed || this.authPaused) return;
     this.clearRetryTimer();
     await this.reloadFromStorage(false);
+    if (this.destroyed || this.authPaused) return;
 
     const hasRunnable = this.items.some((i) => i.status === "pending");
     if (!hasRunnable) return;
@@ -311,8 +337,17 @@ export class OfflineOutbox {
     this.emit();
 
     const blockedLanes = new Set<string>();
+    const now = Date.now();
     for (const item of this.items) {
-      if (item.status === "conflict" || item.status === "failed") {
+      const activeSyncInAnotherTab =
+        item.status === "syncing" &&
+        item.syncLeaseUntil !== undefined &&
+        item.syncLeaseUntil > now;
+      if (
+        item.status === "conflict" ||
+        item.status === "failed" ||
+        activeSyncInAnotherTab
+      ) {
         blockedLanes.add(item.lane);
       }
     }
@@ -323,7 +358,6 @@ export class OfflineOutbox {
     const origin = typeof window !== "undefined" ? window.location.origin : "";
 
     try {
-      // Iterate over a snapshot of IDs in order so storage mutations stay deterministic.
       const orderedIds = this.items.map((i) => i.id);
 
       for (const id of orderedIds) {
@@ -335,16 +369,22 @@ export class OfflineOutbox {
         const syncingItem: OutboxItem = {
           ...current,
           status: "syncing",
+          syncLeaseUntil: Date.now() + SYNC_LEASE_MS,
           updatedAt: Date.now(),
         };
         this.items = this.items.map((i) => (i.id === id ? syncingItem : i));
         await this.storage.putOutbox(syncingItem);
+        if (this.destroyed) break;
         this.emit();
+
+        const controller = new AbortController();
+        this.abortController = controller;
 
         let response: Response;
         try {
           const headers: Record<string, string> = {
             "Idempotency-Key": syncingItem.idempotencyKey,
+            "X-Expected-User-Id": this.storage.userId,
           };
           let bodyPayload: string | undefined;
           if (syncingItem.body !== undefined) {
@@ -360,29 +400,41 @@ export class OfflineOutbox {
             body: bodyPayload,
             credentials: "same-origin",
             redirect: "manual",
+            signal: controller.signal,
           });
         } catch {
+          if (this.destroyed) break;
           const pendingAgain: OutboxItem = {
             ...syncingItem,
             status: "pending",
+            syncLeaseUntil: undefined,
             attempts: syncingItem.attempts + 1,
             updatedAt: Date.now(),
           };
           this.items = this.items.map((i) => (i.id === id ? pendingAgain : i));
           await this.storage.putOutbox(pendingAgain);
+          if (this.destroyed) break;
           this.callbacks.onNetworkOffline?.();
           this.scheduleRetry(computeBackoffMs(pendingAgain.attempts, null));
           break;
+        } finally {
+          if (this.abortController === controller) {
+            this.abortController = null;
+          }
         }
+
+        if (this.destroyed) break;
 
         if (isCloudflareAccessRedirect(response)) {
           const pausedItem: OutboxItem = {
             ...syncingItem,
             status: "pending",
+            syncLeaseUntil: undefined,
             updatedAt: Date.now(),
           };
           this.items = this.items.map((i) => (i.id === id ? pausedItem : i));
           await this.storage.putOutbox(pausedItem);
+          if (this.destroyed) break;
           this.authPaused = "cf_access";
           this.callbacks.onCloudflareAccessExpired?.();
           break;
@@ -392,10 +444,12 @@ export class OfflineOutbox {
           const pausedItem: OutboxItem = {
             ...syncingItem,
             status: "pending",
+            syncLeaseUntil: undefined,
             updatedAt: Date.now(),
           };
           this.items = this.items.map((i) => (i.id === id ? pausedItem : i));
           await this.storage.putOutbox(pausedItem);
+          if (this.destroyed) break;
           this.authPaused = "unauthorized";
           this.callbacks.onUnauthorized?.();
           break;
@@ -404,6 +458,7 @@ export class OfflineOutbox {
         if (response.ok) {
           this.callbacks.onNetworkOnline?.();
           await this.storage.deleteOutbox(id);
+          if (this.destroyed) break;
           this.items = this.items.filter((i) => i.id !== id);
           this.lastSyncedAt = Date.now();
           this.emit();
@@ -421,11 +476,13 @@ export class OfflineOutbox {
           const retryItem: OutboxItem = {
             ...syncingItem,
             status: "pending",
+            syncLeaseUntil: undefined,
             attempts: syncingItem.attempts + 1,
             updatedAt: Date.now(),
           };
           this.items = this.items.map((i) => (i.id === id ? retryItem : i));
           await this.storage.putOutbox(retryItem);
+          if (this.destroyed) break;
           this.scheduleRetry(
             computeBackoffMs(retryItem.attempts, response.headers.get("retry-after")),
           );
@@ -435,27 +492,35 @@ export class OfflineOutbox {
         // Permanent 4xx (including 409 Conflict): block only this resource lane.
         this.callbacks.onNetworkOnline?.();
         const errMessage = await readErrorMessage(response);
+        if (this.destroyed) break;
         const failedItem: OutboxItem = {
           ...syncingItem,
           status: response.status === 409 ? "conflict" : "failed",
+          syncLeaseUntil: undefined,
           httpStatus: response.status,
           error: errMessage,
           updatedAt: Date.now(),
         };
         this.items = this.items.map((i) => (i.id === id ? failedItem : i));
         await this.storage.putOutbox(failedItem);
+        if (this.destroyed) break;
         blockedLanes.add(failedItem.lane);
         this.emit();
         this.broadcast();
       }
     } finally {
       this.syncing = false;
-      this.emit();
+      if (!this.destroyed) {
+        this.emit();
+      }
     }
   }
 
   destroy(): void {
     this.destroyed = true;
+    this.flushAgain = false;
+    this.abortController?.abort();
+    this.abortController = null;
     this.clearRetryTimer();
     this.channel?.close();
     this.channel = null;

@@ -4,6 +4,7 @@
 CREATE TABLE idempotency_keys (
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     key TEXT NOT NULL,
+    claim_token UUID NOT NULL,
     method TEXT NOT NULL,
     path TEXT NOT NULL,
     request_hash BYTEA NOT NULL,

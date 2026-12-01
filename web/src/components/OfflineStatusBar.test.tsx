@@ -3,7 +3,7 @@ import { flush } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import type { User } from "../lib/api/client";
-import { MemoryOfflineStorage } from "../lib/offline/storage";
+import { openOfflineStorage } from "../lib/offline/storage";
 import { notifySwUpdateReady } from "../lib/offline/store";
 
 const DEMO_USER: User = {
@@ -92,7 +92,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       }),
     );
 
-    const storage = new MemoryOfflineStorage(DEMO_USER.id, false);
+    const storage = await openOfflineStorage(DEMO_USER.id);
     await storage.putCache({ key: "/api/demo", data: { secret: 1 }, cachedAt: Date.now() });
     await storage.putOutbox({
       id: "ob-1",
@@ -172,7 +172,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       }),
     );
 
-    const storage = new MemoryOfflineStorage(DEMO_USER.id, false);
+    const storage = await openOfflineStorage(DEMO_USER.id);
     await storage.putOutbox({
       id: "ob-conflict",
       seq: 1,

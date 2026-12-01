@@ -1,11 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
+import { api, isCloudflareAccessRedirect } from "../api/client";
 import {
   buildCacheKey,
+  deleteUserOfflineDatabase,
   generateIdempotencyKey,
   MemoryOfflineStorage,
   OfflineOutbox,
   OfflineReadCache,
+  openOfflineStorage,
 } from "./index";
+import { injectNextCacheQuotaError } from "./test-idb";
 
 function jsonResp(body: unknown, status = 200, headers?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -285,5 +289,113 @@ describe("offline ordered lane outbox", () => {
     expect(outbox.getSnapshot().items[0].status).toBe("pending");
     expect(outbox.getSnapshot().items[0].attempts).toBe(1);
     outbox.destroy();
+  });
+
+  it("flushes mutations enqueued while another flush is in flight and aborts on destroy", async () => {
+    const storage = new MemoryOfflineStorage("user-1", false);
+    const seenPaths: string[] = [];
+    let releaseFirst!: () => void;
+
+    const outbox = new OfflineOutbox(storage, {
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input), "http://localhost");
+        seenPaths.push(url.pathname);
+        if (url.pathname === "/api/first") {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        if (init?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        return jsonResp({ ok: true }, 200);
+      },
+    });
+    await outbox.init();
+
+    await outbox.enqueue({ method: "POST", path: "/api/first", label: "First" });
+    const firstFlush = outbox.flush();
+    // Wait until /api/first is in flight, then enqueue /api/second during the active flush.
+    await new Promise((r) => setTimeout(r, 10));
+    await outbox.enqueueAndFlush({ method: "POST", path: "/api/second", label: "Second" });
+    releaseFirst();
+    await firstFlush;
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(seenPaths).toEqual(["/api/first", "/api/second"]);
+    expect(outbox.getSnapshot().items).toEqual([]);
+    outbox.destroy();
+  });
+});
+
+describe("IndexedDB storage & Cloudflare Access error normalization", () => {
+  it("persists across reopen, evicts only read_cache on QuotaExceededError, and falls back degraded when IDB is absent", async () => {
+    const s1 = await openOfflineStorage("idb-user");
+    expect(s1.degraded).toBe(false);
+    await s1.putCache({ key: "/api/k1", data: { v: 1 }, cachedAt: 100 });
+    const added = await s1.appendOutbox({
+      id: "ob-keep",
+      lane: "global",
+      method: "POST",
+      path: "/api/tasks",
+      label: "Keep",
+      idempotencyKey: "k-1",
+      status: "pending",
+      attempts: 0,
+      createdAt: 100,
+      updatedAt: 100,
+    });
+    expect(added.seq).toBe(1);
+
+    // QuotaExceededError clears read_cache and retries put, leaving outbox untouched.
+    injectNextCacheQuotaError();
+    await s1.putCache({ key: "/api/k2", data: { v: 2 }, cachedAt: 200 });
+    expect(await s1.getCache("/api/k1")).toBeNull();
+    expect((await s1.getCache<{ v: number }>("/api/k2"))?.data).toEqual({ v: 2 });
+    expect(await s1.listOutbox()).toHaveLength(1);
+    s1.close();
+
+    // Reopen sees persisted data; deleteUserOfflineDatabase wipes it.
+    const s2 = await openOfflineStorage("idb-user");
+    expect(await s2.listOutbox()).toHaveLength(1);
+    s2.close();
+    await deleteUserOfflineDatabase("idb-user");
+    const s3 = await openOfflineStorage("idb-user");
+    expect(await s3.listOutbox()).toEqual([]);
+    s3.close();
+
+    // Absent indexedDB marks fallback storage degraded.
+    const savedIdb = globalThis.indexedDB;
+    try {
+      Object.defineProperty(globalThis, "indexedDB", {
+        configurable: true,
+        writable: true,
+        value: undefined,
+      });
+      const fallback = await openOfflineStorage("no-idb-user");
+      expect(fallback.degraded).toBe(true);
+    } finally {
+      Object.defineProperty(globalThis, "indexedDB", {
+        configurable: true,
+        writable: true,
+        value: savedIdb,
+      });
+    }
+  });
+
+  it("normalizes Cloudflare Access opaqueredirect into a non-empty API error", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      type: "opaqueredirect",
+      status: 0,
+      ok: false,
+      headers: new Headers(),
+      text: async () => "",
+    } as unknown as Response);
+
+    const { error, response } = await api.DELETE("/api/tokens/{id}", {
+      params: { path: { id: "tok-1" } },
+    });
+    expect(Boolean(error)).toBe(true);
+    expect(error?.error).toContain("Cloudflare Access");
+    expect(isCloudflareAccessRedirect(response)).toBe(true);
+    vi.restoreAllMocks();
   });
 });

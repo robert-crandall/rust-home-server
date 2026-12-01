@@ -1,6 +1,6 @@
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{FromRequestParts, Request, State};
-use axum::http::header::{CONTENT_TYPE, HeaderName, RETRY_AFTER};
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, RETRY_AFTER};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -13,9 +13,11 @@ use crate::routes::{ApiError, AppState};
 
 pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 pub const IDEMPOTENCY_REPLAYED_HEADER: &str = "idempotency-replayed";
+pub const EXPECTED_USER_ID_HEADER: &str = "x-expected-user-id";
 const MAX_KEY_LEN: usize = 128;
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
+const COMMITTED_UNCACHED_SENTINEL: i16 = -1;
 
 #[derive(sqlx::FromRow)]
 struct IdempotencyRow {
@@ -94,16 +96,51 @@ fn in_progress_response() -> Response {
     resp
 }
 
-async fn release_claim(pool: &PgPool, user_id: Uuid, key: &str) {
+async fn release_claim(pool: &PgPool, user_id: Uuid, key: &str, claim_token: Uuid) {
     if let Err(err) = sqlx::query(
-        "DELETE FROM idempotency_keys WHERE user_id = $1 AND key = $2 AND status_code IS NULL",
+        "DELETE FROM idempotency_keys WHERE user_id = $1 AND key = $2 AND claim_token = $3 AND status_code IS NULL",
     )
     .bind(user_id)
     .bind(key)
+    .bind(claim_token)
     .execute(pool)
     .await
     {
         tracing::warn!(?err, "failed to release in-flight idempotency claim");
+    }
+}
+
+async fn store_response_fenced(
+    pool: &PgPool,
+    user_id: Uuid,
+    key: &str,
+    claim_token: Uuid,
+    status_code: i16,
+    content_type: Option<&str>,
+    response_body: &[u8],
+) -> bool {
+    let res = sqlx::query(
+        r#"
+        UPDATE idempotency_keys
+        SET status_code = $4, content_type = $5, response_body = $6
+        WHERE user_id = $1 AND key = $2 AND claim_token = $3 AND status_code IS NULL
+        "#,
+    )
+    .bind(user_id)
+    .bind(key)
+    .bind(claim_token)
+    .bind(status_code)
+    .bind(content_type)
+    .bind(response_body)
+    .execute(pool)
+    .await;
+
+    match res {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::warn!(?err, "failed to store idempotency response");
+            false
+        }
     }
 }
 
@@ -155,6 +192,16 @@ pub async fn idempotency_middleware(
         Err(err) => return err.into_response(),
     };
 
+    let expected_user_id = match req.headers().get(EXPECTED_USER_ID_HEADER) {
+        Some(value) => match value.to_str().ok().and_then(|s| Uuid::parse_str(s).ok()) {
+            Some(id) => Some(id),
+            None => {
+                return ApiError::bad_request("invalid X-Expected-User-Id header").into_response();
+            }
+        },
+        None => None,
+    };
+
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -167,6 +214,12 @@ pub async fn idempotency_middleware(
             Ok(auth) => auth,
             Err(err) => return err.into_response(),
         };
+
+    if let Some(expected) = expected_user_id
+        && expected != user.id
+    {
+        return ApiError::unauthorized("active session does not match queued user").into_response();
+    }
 
     let body_bytes: Bytes = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
         Ok(bytes) => bytes,
@@ -182,26 +235,29 @@ pub async fn idempotency_middleware(
     };
 
     let request_hash = compute_request_hash(&method, &path_and_query, &body_bytes);
+    let claim_token = Uuid::new_v4();
 
     let claimed: Option<bool> = match sqlx::query_scalar(
         r#"
-        INSERT INTO idempotency_keys (user_id, key, method, path, request_hash)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO idempotency_keys (user_id, key, claim_token, method, path, request_hash)
+        VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (user_id, key) DO UPDATE
-            SET method = EXCLUDED.method,
+            SET claim_token = EXCLUDED.claim_token,
+                method = EXCLUDED.method,
                 path = EXCLUDED.path,
                 request_hash = EXCLUDED.request_hash,
                 status_code = NULL,
                 content_type = NULL,
                 response_body = NULL,
                 created_at = now()
-            WHERE (idempotency_keys.status_code IS NULL AND idempotency_keys.created_at < now() - interval '60 seconds')
+            WHERE (idempotency_keys.status_code IS NULL AND idempotency_keys.created_at < now() - interval '5 minutes')
                OR (idempotency_keys.created_at < now() - interval '7 days')
         RETURNING TRUE
         "#,
     )
     .bind(user.id)
     .bind(&key)
+    .bind(claim_token)
     .bind(method.as_str())
     .bind(&path_and_query)
     .bind(&request_hash)
@@ -255,6 +311,15 @@ pub async fn idempotency_middleware(
         let Some(code_raw) = row.status_code else {
             return in_progress_response();
         };
+        if code_raw == COMMITTED_UNCACHED_SENTINEL {
+            return (
+                StatusCode::CONFLICT,
+                axum::Json(crate::routes::ErrorBody {
+                    error: "request already completed; refresh to view updated state".to_string(),
+                }),
+            )
+                .into_response();
+        }
         let status = StatusCode::from_u16(code_raw as u16).unwrap_or(StatusCode::OK);
         let mut resp = (status, row.response_body.unwrap_or_default()).into_response();
         if let Some(ct) = row.content_type
@@ -274,19 +339,28 @@ pub async fn idempotency_middleware(
     let status = response.status();
 
     if !should_cache_status(status) {
-        release_claim(&state.pool, user.id, &key).await;
+        release_claim(&state.pool, user.id, &key, claim_token).await;
         return response;
     }
 
     let (resp_parts, resp_body) = response.into_parts();
     if let Some(len) = resp_parts
         .headers
-        .get(axum::http::header::CONTENT_LENGTH)
+        .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok())
         && len > MAX_RESPONSE_BODY_BYTES
     {
-        release_claim(&state.pool, user.id, &key).await;
+        let _ = store_response_fenced(
+            &state.pool,
+            user.id,
+            &key,
+            claim_token,
+            COMMITTED_UNCACHED_SENTINEL,
+            None,
+            &[],
+        )
+        .await;
         return Response::from_parts(resp_parts, resp_body);
     }
 
@@ -301,32 +375,33 @@ pub async fn idempotency_middleware(
         Err(err) => {
             tracing::warn!(
                 ?err,
-                "idempotency response exceeded cache limit; releasing claim"
+                "idempotency response exceeded cache limit; recording committed sentinel"
             );
-            release_claim(&state.pool, user.id, &key).await;
-            return ApiError::internal("response too large to buffer for idempotency")
-                .into_response();
+            let _ = store_response_fenced(
+                &state.pool,
+                user.id,
+                &key,
+                claim_token,
+                COMMITTED_UNCACHED_SENTINEL,
+                None,
+                &[],
+            )
+            .await;
+            return (status, Body::empty()).into_response();
         }
     };
 
-    if let Err(err) = sqlx::query(
-        r#"
-        UPDATE idempotency_keys
-        SET status_code = $3, content_type = $4, response_body = $5
-        WHERE user_id = $1 AND key = $2 AND status_code IS NULL
-        "#,
+    if store_response_fenced(
+        &state.pool,
+        user.id,
+        &key,
+        claim_token,
+        status.as_u16() as i16,
+        content_type.as_deref(),
+        resp_bytes.as_ref(),
     )
-    .bind(user.id)
-    .bind(&key)
-    .bind(status.as_u16() as i16)
-    .bind(content_type)
-    .bind(resp_bytes.as_ref())
-    .execute(&state.pool)
     .await
     {
-        tracing::warn!(?err, "failed to store idempotency response");
-        release_claim(&state.pool, user.id, &key).await;
-    } else {
         prune_expired(&state.pool).await;
     }
 

@@ -5,6 +5,7 @@ import {
   type SwCacheLike,
   type SwCacheStorageLike,
 } from "./sw-core";
+import { registerServiceWorker } from "./sw-register";
 
 function createFakeCaches() {
   const stores = new Map<string, Map<string, Response>>();
@@ -152,5 +153,75 @@ describe("service worker core handlers", () => {
     expect(skip).not.toHaveBeenCalled();
     handlers.handleMessage({ type: "SKIP_WAITING" }, skip);
     expect(skip).toHaveBeenCalledTimes(1);
+  });
+
+  it("registers /sw.js with updateViaCache none and reloads once only after user confirms waiting update", async () => {
+    const listeners = new Map<string, Array<() => void>>();
+    const postMessage = vi.fn();
+    const reload = vi.fn();
+    const waitingWorker = { postMessage } as unknown as ServiceWorker;
+    const registerMock = vi.fn(async () => ({
+      waiting: waitingWorker,
+      installing: null,
+      addEventListener: vi.fn(),
+      update: vi.fn(async () => {}),
+    }));
+
+    const swContainer = {
+      controller: {},
+      register: registerMock,
+      addEventListener(event: string, cb: () => void) {
+        listeners.set(event, [...(listeners.get(event) ?? []), cb]);
+      },
+    };
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+    let capturedApply: (() => void) | undefined;
+
+    try {
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: swContainer,
+      });
+
+      registerServiceWorker({ force: true, onReload: reload });
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(registerMock).toHaveBeenCalledWith("/sw.js", { updateViaCache: "none" });
+      // Unexpected controllerchange before user confirmation does NOT auto-reload.
+      for (const cb of listeners.get("controllerchange") ?? []) cb();
+      expect(reload).not.toHaveBeenCalled();
+
+      // Simulate user clicking Reload via store applySwUpdate hook -> posts SKIP_WAITING.
+      // Read the registered callback by invoking the exported store helper via a minimal mount.
+      const { OfflineProvider, useOffline } = await import("./store");
+      const { render } = await import("@solidjs/web");
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const dispose = render(() => {
+        return OfflineProvider({
+          userId: "sw-user",
+          verified: true,
+          get children() {
+            const offline = useOffline();
+            capturedApply = offline.applySwUpdate;
+            return null;
+          },
+        });
+      }, host);
+      await new Promise((r) => setTimeout(r, 10));
+      capturedApply?.();
+      expect(postMessage).toHaveBeenCalledWith({ type: "SKIP_WAITING" });
+
+      for (const cb of listeners.get("controllerchange") ?? []) cb();
+      for (const cb of listeners.get("controllerchange") ?? []) cb();
+      expect(reload).toHaveBeenCalledTimes(1);
+      dispose();
+    } finally {
+      if (originalSw) {
+        Object.defineProperty(navigator, "serviceWorker", originalSw);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      }
+    }
   });
 });

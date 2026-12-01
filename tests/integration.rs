@@ -2396,5 +2396,18 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
             .unwrap();
     assert_eq!(csrf_rows, 0);
 
+    // 7. Mismatched X-Expected-User-Id rejects with 401 before executing handler or inserting a key.
+    let wrong_user_calls_before = calls.load(Ordering::SeqCst);
+    let wrong_user_resp = user_b
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", "mut-key-wrong-user")
+        .header("X-Expected-User-Id", first_json["userId"].as_str().unwrap())
+        .json(&json!({ "title": "Cross-user leak" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_user_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(calls.load(Ordering::SeqCst), wrong_user_calls_before);
+
     tdb.teardown().await;
 }

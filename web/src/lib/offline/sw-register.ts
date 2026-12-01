@@ -1,8 +1,11 @@
 import { notifySwUpdateReady } from "./store";
 
-export function registerServiceWorker(): void {
+export function registerServiceWorker(options?: {
+  force?: boolean;
+  onReload?: () => void;
+}): void {
   if (
-    !import.meta.env.PROD ||
+    (!import.meta.env.PROD && !options?.force) ||
     typeof window === "undefined" ||
     typeof navigator === "undefined" ||
     !("serviceWorker" in navigator)
@@ -12,6 +15,7 @@ export function registerServiceWorker(): void {
 
   let userRequestedReload = false;
   let reloading = false;
+  const triggerReload = options?.onReload ?? (() => window.location.reload());
 
   const announceWaiting = (worker: ServiceWorker | null | undefined) => {
     if (!worker || !navigator.serviceWorker.controller) return;
@@ -24,11 +28,11 @@ export function registerServiceWorker(): void {
   navigator.serviceWorker.addEventListener("controllerchange", () => {
     if (userRequestedReload && !reloading) {
       reloading = true;
-      window.location.reload();
+      triggerReload();
     }
   });
 
-  window.addEventListener("load", () => {
+  const doRegister = () => {
     navigator.serviceWorker
       .register("/sw.js", { updateViaCache: "none" })
       .then((registration) => {
@@ -59,5 +63,11 @@ export function registerServiceWorker(): void {
       .catch(() => {
         // Service worker registration is best-effort (e.g. plain-HTTP LAN or private mode).
       });
-  });
+  };
+
+  if (document.readyState === "complete") {
+    doRegister();
+  } else {
+    window.addEventListener("load", doRegister, { once: true });
+  }
 }

@@ -139,14 +139,20 @@ export class OfflineReadCache {
 
     if (freshResult.data !== undefined && !freshResult.error) {
       deliveredFresh = true;
-      const saved = await this.set(key, freshResult.data);
       if (isLatestRequest && !mutationAdvanced) {
+        const saved = await this.set(key, freshResult.data);
         onData(saved.data, { fromCache: false, cachedAt: saved.cachedAt });
+        return {
+          data: saved.data,
+          fromCache: false,
+          cachedAt: saved.cachedAt,
+          offline: false,
+        };
       }
       return {
-        data: saved.data,
+        data: freshResult.data,
         fromCache: false,
-        cachedAt: saved.cachedAt,
+        cachedAt: Date.now(),
         offline: false,
       };
     }
