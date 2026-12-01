@@ -19,7 +19,8 @@ pub const USER_MISMATCH_HEADER: &str = "x-user-mismatch";
 const MAX_KEY_LEN: usize = 128;
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
-const COMMITTED_UNCACHED_SENTINEL: i16 = -1;
+const UNCACHED_CONTENT_TYPE_MARKER: &str = "application/x-idempotency-uncached";
+const HANDLER_EXECUTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
 
 #[derive(sqlx::FromRow)]
 struct IdempotencyRow {
@@ -329,15 +330,9 @@ pub async fn idempotency_middleware(
         let Some(code_raw) = row.status_code else {
             return in_progress_response();
         };
-        if code_raw == COMMITTED_UNCACHED_SENTINEL {
-            let mut resp = (
-                StatusCode::OK,
-                axum::Json(serde_json::json!({
-                    "committed": true,
-                    "replayed": true
-                })),
-            )
-                .into_response();
+        let status = StatusCode::from_u16(code_raw as u16).unwrap_or(StatusCode::OK);
+        if row.content_type.as_deref() == Some(UNCACHED_CONTENT_TYPE_MARKER) {
+            let mut resp = (status, Body::empty()).into_response();
             resp.headers_mut().insert(
                 HeaderName::from_static(IDEMPOTENCY_REPLAYED_HEADER),
                 HeaderValue::from_static("true"),
@@ -348,7 +343,6 @@ pub async fn idempotency_middleware(
             );
             return resp;
         }
-        let status = StatusCode::from_u16(code_raw as u16).unwrap_or(StatusCode::OK);
         let mut resp = (status, row.response_body.unwrap_or_default()).into_response();
         if let Some(ct) = row.content_type
             && let Ok(val) = HeaderValue::from_str(&ct)
@@ -367,9 +361,21 @@ pub async fn idempotency_middleware(
     let user_id = user.id;
 
     // Detach execution after claiming the key so a client disconnect mid-flight cannot
-    // cancel the handler before storing the receipt or releasing the claim.
+    // cancel the handler before storing the receipt or releasing the claim, bounded
+    // strictly below the 5-minute stale-claim window so active work cannot overlap reclaim.
     let task = tokio::spawn(async move {
-        let response = next.run(rebuilt_req).await;
+        let Ok(response) =
+            tokio::time::timeout(HANDLER_EXECUTION_TIMEOUT, next.run(rebuilt_req)).await
+        else {
+            release_claim(&pool, user_id, &key, claim_token).await;
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                axum::Json(crate::routes::ErrorBody {
+                    error: "request timed out".to_string(),
+                }),
+            )
+                .into_response();
+        };
         let status = response.status();
 
         if !should_cache_status(status) {
@@ -396,8 +402,8 @@ pub async fn idempotency_middleware(
                 user_id,
                 &key,
                 claim_token,
-                COMMITTED_UNCACHED_SENTINEL,
-                None,
+                status.as_u16() as i16,
+                Some(UNCACHED_CONTENT_TYPE_MARKER),
                 &[],
             )
             .await;
@@ -415,15 +421,15 @@ pub async fn idempotency_middleware(
             Err(err) => {
                 tracing::warn!(
                     ?err,
-                    "idempotency response exceeded cache limit; recording committed sentinel"
+                    "idempotency response exceeded cache limit; recording uncached receipt"
                 );
                 let _ = store_response_fenced(
                     &pool,
                     user_id,
                     &key,
                     claim_token,
-                    COMMITTED_UNCACHED_SENTINEL,
-                    None,
+                    status.as_u16() as i16,
+                    Some(UNCACHED_CONTENT_TYPE_MARKER),
                     &[],
                 )
                 .await;

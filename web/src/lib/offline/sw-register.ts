@@ -21,6 +21,13 @@ export function registerServiceWorker(options?: {
     if (!worker || !navigator.serviceWorker.controller) return;
     notifySwUpdateReady(() => {
       userRequestedReload = true;
+      if (worker.state === "activated") {
+        if (!reloading) {
+          reloading = true;
+          triggerReload();
+        }
+        return;
+      }
       worker.postMessage({ type: "SKIP_WAITING" });
     });
   };

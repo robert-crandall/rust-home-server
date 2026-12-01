@@ -84,7 +84,9 @@ export class OfflineReadCache {
   }
 
   async clear(): Promise<void> {
-    this.requestSeqByKey.clear();
+    for (const [key, seq] of this.requestSeqByKey) {
+      this.requestSeqByKey.set(key, seq + 1);
+    }
     try {
       await this.storage.clearCache();
     } catch {

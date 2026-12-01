@@ -257,4 +257,66 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
     });
     expect(applyUpdate).toHaveBeenCalledTimes(1);
   });
+
+  it("gates outbox replay until /api/auth/me confirms the matching user", async () => {
+    localStorage.setItem(
+      "rust-home-server:auth:v1",
+      JSON.stringify({
+        user: DEMO_USER,
+        registrationOpen: false,
+        cloudflareAccessEnabled: false,
+      }),
+    );
+
+    const storage = await openOfflineStorage(DEMO_USER.id);
+    await storage.appendOutbox({
+      id: "ob-gated",
+      lane: "task:1",
+      method: "POST",
+      path: "/api/items",
+      body: { title: "Wait for verify" },
+      label: "Create item",
+      idempotencyKey: "idem-gated",
+      status: "pending",
+      attempts: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    storage.close();
+
+    let resolveMe!: (resp: Response) => void;
+    const itemPosts: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === "/api/app") {
+        return jsonResp({ registrationOpen: false, cloudflareAccessEnabled: false });
+      }
+      if (url.pathname === "/api/auth/me") {
+        return new Promise<Response>((resolve) => {
+          resolveMe = resolve;
+        });
+      }
+      if (url.pathname === "/api/items") {
+        itemPosts.push(req.headers.get("X-Expected-User-Id") ?? "");
+        return jsonResp({ ok: true }, 201);
+      }
+      return jsonResp({ ok: true });
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    // Wait a beat while /api/auth/me is unresolved: queued mutation MUST NOT fire yet.
+    await new Promise((r) => setTimeout(r, 40));
+    expect(itemPosts).toEqual([]);
+
+    // Once /api/auth/me confirms DEMO_USER, replay proceeds with X-Expected-User-Id.
+    resolveMe(jsonResp(DEMO_USER));
+    await waitFor(() => {
+      expect(itemPosts).toEqual([DEMO_USER.id]);
+    });
+  });
 });

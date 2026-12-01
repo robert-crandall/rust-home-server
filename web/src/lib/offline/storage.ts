@@ -21,6 +21,7 @@ export interface OutboxItem {
   error?: string;
   httpStatus?: number;
   syncLeaseUntil?: number;
+  nextRetryAt?: number;
   createdAt: number;
   updatedAt: number;
 }

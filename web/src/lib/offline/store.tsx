@@ -289,8 +289,9 @@ export function OfflineProvider(props: {
   });
 
   async function ensureOutbox(): Promise<OfflineOutbox> {
+    const gen = activeGeneration;
     if (initPromise) await initPromise;
-    if (!outboxInstance) {
+    if (gen !== activeGeneration || !outboxInstance) {
       throw new Error("Offline outbox is not initialized");
     }
     return outboxInstance;

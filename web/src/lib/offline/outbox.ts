@@ -278,18 +278,30 @@ export class OfflineOutbox {
       this.storage.updateOutboxIf(
         id,
         (cur) => cur.status === "conflict" || cur.status === "failed",
-        (cur) => ({
-          ...cur,
-          // Mint a fresh idempotency key only after atomically verifying the item is
-          // still conflicted/failed so a stale tab cannot resurrect completed work.
-          idempotencyKey: generateIdempotencyKey(),
-          status: "pending",
-          error: undefined,
-          httpStatus: undefined,
-          syncLeaseUntil: undefined,
-          attempts: 0,
-          updatedAt: Date.now(),
-        }),
+        (cur) => {
+          // Only mint a fresh idempotency key after a permanent 4xx rejection;
+          // retryable failures (5xx/408/425/429) may still be running or committed.
+          const isPermanentClientError =
+            cur.httpStatus !== undefined &&
+            cur.httpStatus >= 400 &&
+            cur.httpStatus < 500 &&
+            cur.httpStatus !== 408 &&
+            cur.httpStatus !== 425 &&
+            cur.httpStatus !== 429;
+          return {
+            ...cur,
+            idempotencyKey: isPermanentClientError
+              ? generateIdempotencyKey()
+              : cur.idempotencyKey,
+            status: "pending",
+            error: undefined,
+            httpStatus: undefined,
+            syncLeaseUntil: undefined,
+            nextRetryAt: undefined,
+            attempts: 0,
+            updatedAt: Date.now(),
+          };
+        },
       ),
     );
     if (this.destroyed) return;
@@ -359,22 +371,31 @@ export class OfflineOutbox {
 
     const now = Date.now();
     const blockedLanes = new Set<string>();
-    let earliestLeaseExpiry: number | null = null;
+    let earliestWakeAt: number | null = null;
+    const noteWakeAt = (ts: number) => {
+      earliestWakeAt = earliestWakeAt === null ? ts : Math.min(earliestWakeAt, ts);
+    };
+
     for (const item of this.items) {
       const activeSyncInAnotherTab =
         item.status === "syncing" &&
         item.syncLeaseUntil !== undefined &&
         item.syncLeaseUntil > now;
       if (activeSyncInAnotherTab && item.syncLeaseUntil !== undefined) {
-        earliestLeaseExpiry =
-          earliestLeaseExpiry === null
-            ? item.syncLeaseUntil
-            : Math.min(earliestLeaseExpiry, item.syncLeaseUntil);
+        noteWakeAt(item.syncLeaseUntil + 50);
+      }
+      const inBackoffCooldown =
+        item.status === "pending" &&
+        item.nextRetryAt !== undefined &&
+        item.nextRetryAt > now;
+      if (inBackoffCooldown && item.nextRetryAt !== undefined) {
+        noteWakeAt(item.nextRetryAt);
       }
       if (
         item.status === "conflict" ||
         item.status === "failed" ||
-        activeSyncInAnotherTab
+        activeSyncInAnotherTab ||
+        inBackoffCooldown
       ) {
         blockedLanes.add(item.lane);
       }
@@ -384,8 +405,8 @@ export class OfflineOutbox {
       (i) => i.status === "pending" && !blockedLanes.has(i.lane),
     );
     if (!hasRunnable) {
-      if (earliestLeaseExpiry !== null) {
-        this.scheduleRetry(Math.max(100, earliestLeaseExpiry - Date.now() + 50));
+      if (earliestWakeAt !== null) {
+        this.scheduleRetry(Math.max(50, earliestWakeAt - Date.now()));
       }
       return;
     }
@@ -398,6 +419,10 @@ export class OfflineOutbox {
       ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
     const origin = typeof window !== "undefined" ? window.location.origin : "";
     let nextRetryDelayMs: number | null = null;
+    const noteRetryDelay = (delayMs: number) => {
+      nextRetryDelayMs =
+        nextRetryDelayMs === null ? delayMs : Math.min(nextRetryDelayMs, delayMs);
+    };
 
     try {
       const orderedIds = this.items.map((i) => i.id);
@@ -416,11 +441,17 @@ export class OfflineOutbox {
             ...cur,
             status: "syncing",
             syncLeaseUntil: leaseUntil,
+            nextRetryAt: undefined,
             updatedAt: Date.now(),
           }),
         );
         if (this.destroyed) break;
-        if (!claimed) continue;
+        if (!claimed) {
+          // Another tab claimed or modified the lane head; block this lane to preserve FIFO.
+          blockedLanes.add(current.lane);
+          noteRetryDelay(1000);
+          continue;
+        }
 
         this.items = this.items.map((i) => (i.id === id ? claimed : i));
         this.emit();
@@ -454,6 +485,7 @@ export class OfflineOutbox {
         } catch {
           if (this.destroyed) break;
           const nextAttempts = claimed.attempts + 1;
+          const delay = computeBackoffMs(nextAttempts, null);
           const pendingAgain = await this.storage.updateOutboxIf(
             id,
             (cur) => cur.status === "syncing",
@@ -461,6 +493,7 @@ export class OfflineOutbox {
               ...cur,
               status: "pending",
               syncLeaseUntil: undefined,
+              nextRetryAt: Date.now() + delay,
               attempts: nextAttempts,
               updatedAt: Date.now(),
             }),
@@ -470,7 +503,7 @@ export class OfflineOutbox {
             this.items = this.items.map((i) => (i.id === id ? pendingAgain : i));
           }
           this.callbacks.onNetworkOffline?.();
-          nextRetryDelayMs = computeBackoffMs(nextAttempts, null);
+          noteRetryDelay(delay);
           break;
         } finally {
           clearTimeout(timeoutId);
@@ -571,6 +604,7 @@ export class OfflineOutbox {
                 ...cur,
                 status: "failed",
                 syncLeaseUntil: undefined,
+                nextRetryAt: undefined,
                 attempts: nextAttempts,
                 httpStatus: response.status,
                 error: errMessage,
@@ -587,6 +621,7 @@ export class OfflineOutbox {
             continue;
           }
 
+          const delay = computeBackoffMs(nextAttempts, response.headers.get("retry-after"));
           const retryItem = await this.storage.updateOutboxIf(
             id,
             (cur) => cur.status === "syncing",
@@ -594,6 +629,7 @@ export class OfflineOutbox {
               ...cur,
               status: "pending",
               syncLeaseUntil: undefined,
+              nextRetryAt: Date.now() + delay,
               attempts: nextAttempts,
               updatedAt: Date.now(),
             }),
@@ -602,14 +638,10 @@ export class OfflineOutbox {
           if (retryItem) {
             this.items = this.items.map((i) => (i.id === id ? retryItem : i));
           }
-          const delay = computeBackoffMs(nextAttempts, response.headers.get("retry-after"));
-          nextRetryDelayMs =
-            nextRetryDelayMs === null ? delay : Math.min(nextRetryDelayMs, delay);
+          noteRetryDelay(delay);
           if (response.status === 429) {
-            // Respect server-wide rate limiting by pausing remaining lanes.
             break;
           }
-          // Isolate 5xx/408/425 to this lane so one broken payload cannot stall other lanes.
           blockedLanes.add(claimed.lane);
           this.emit();
           continue;
@@ -626,6 +658,7 @@ export class OfflineOutbox {
             ...cur,
             status: response.status === 409 ? "conflict" : "failed",
             syncLeaseUntil: undefined,
+            nextRetryAt: undefined,
             httpStatus: response.status,
             error: errMessage,
             updatedAt: Date.now(),
@@ -644,8 +677,8 @@ export class OfflineOutbox {
       if (!this.destroyed) {
         if (nextRetryDelayMs !== null) {
           this.scheduleRetry(nextRetryDelayMs);
-        } else if (earliestLeaseExpiry !== null) {
-          this.scheduleRetry(Math.max(100, earliestLeaseExpiry - Date.now() + 50));
+        } else if (earliestWakeAt !== null) {
+          this.scheduleRetry(Math.max(50, earliestWakeAt - Date.now()));
         }
         this.emit();
       }
