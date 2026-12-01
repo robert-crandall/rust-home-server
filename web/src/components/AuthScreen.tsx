@@ -1,5 +1,11 @@
-import { createSignal, Show } from "solid-js";
+import { createSignal, onSettled, Show } from "solid-js";
 import { useAuth } from "../lib/auth";
+import {
+  confirmDiscardInMemoryOutbox,
+  isSwUpdateReady,
+  subscribeSwUpdate,
+  triggerSwUpdate,
+} from "../lib/offline/store";
 import { ThemePicker } from "./ThemePicker";
 
 export function AuthScreen() {
@@ -10,6 +16,13 @@ export function AuthScreen() {
   const [password, setPassword] = createSignal("");
   const [error, setError] = createSignal<string | null>(null);
   const [submitting, setSubmitting] = createSignal(false);
+  const [swUpdateReady, setSwUpdateReady] = createSignal(isSwUpdateReady());
+
+  onSettled(() => {
+    const unsub = subscribeSwUpdate(() => setSwUpdateReady(true));
+    if (isSwUpdateReady()) setSwUpdateReady(true);
+    return unsub;
+  });
 
   function switchMode(next: "login" | "register") {
     setMode(next);
@@ -75,8 +88,29 @@ export function AuthScreen() {
             )}
           </Show>
 
-          <Show when={auth.cloudflareAccessEnabled()}>
-            <a href="/cdn-cgi/access/login" class="btn btn-primary w-full">
+          <Show when={swUpdateReady()}>
+            <div class="alert alert-info alert-soft text-sm flex items-center justify-between gap-2 py-2">
+              <span>A newer version is ready.</span>
+              <button
+                type="button"
+                class="btn btn-primary btn-xs"
+                onClick={() => triggerSwUpdate()}
+              >
+                Reload
+              </button>
+            </div>
+          </Show>
+
+          <Show when={auth.cloudflareAccessEnabled() || auth.cfAccessExpired()}>
+            <a
+              href={auth.cfAccessExpired() ? "/api/auth/reauth" : "/cdn-cgi/access/login"}
+              class="btn btn-primary w-full"
+              onClick={(e) => {
+                if (!confirmDiscardInMemoryOutbox("Signing in again")) {
+                  e.preventDefault();
+                }
+              }}
+            >
               Sign in with Cloudflare Access
             </a>
           </Show>

@@ -1,31 +1,67 @@
 import { createSignal, Show } from "solid-js";
 import type { User } from "../lib/api/client";
 import { useAuth } from "../lib/auth";
+import { OfflineProvider, useOffline } from "../lib/offline/store";
+import { OfflineStatusBar } from "./OfflineStatusBar";
 import { SettingsView } from "./SettingsView";
 import { ThemePicker } from "./ThemePicker";
 import { ToastProvider } from "./UndoToast";
 
 export function AppShell(props: { user: User }) {
+  const auth = useAuth();
+
   return (
-    <ToastProvider>
-      <AppShellContent user={props.user} />
-    </ToastProvider>
+    <OfflineProvider
+      userId={props.user.id}
+      verified={auth.verified()}
+      cfAccessExpired={auth.cfAccessExpired()}
+      onRevalidate={() => auth.revalidate()}
+      onUnauthorized={() => auth.markUnauthorized()}
+      onUserMismatch={() => void auth.revalidate()}
+      onCloudflareAccessExpired={() => auth.markCfAccessExpired()}
+    >
+      <ToastProvider>
+        <AppShellContent user={props.user} />
+      </ToastProvider>
+    </OfflineProvider>
   );
 }
 
 function AppShellContent(props: { user: User }) {
   const auth = useAuth();
+  const offline = useOffline();
   const [view, setView] = createSignal<"home" | "settings">("home");
   const [logoutError, setLogoutError] = createSignal<string | null>(null);
+  const [confirmLogout, setConfirmLogout] = createSignal(false);
   const [failedAvatarUrl, setFailedAvatarUrl] = createSignal<string | null>(null);
   let profileBtn: HTMLButtonElement | undefined;
 
-  async function handleLogout() {
+  const unsyncedCount = () => offline.pendingCount() + offline.attentionCount();
+
+  async function performLogout() {
+    setConfirmLogout(false);
     setLogoutError(null);
     const result = await auth.logout();
     if (result.error) {
       setLogoutError(result.error);
     }
+  }
+
+  async function handleLogoutClick() {
+    setLogoutError(null);
+    const outbox = offline.outbox();
+    try {
+      await outbox?.reloadFromStorage();
+    } catch {
+      // Storage read failed; proceed with current snapshot so sign-out is never blocked.
+    }
+    const snap = outbox?.getSnapshot();
+    const durableUnsynced = (snap?.pendingCount ?? 0) + (snap?.attentionCount ?? 0);
+    if (durableUnsynced > 0) {
+      setConfirmLogout(true);
+      return;
+    }
+    await performLogout();
   }
 
   const displayName = () => props.user.name || props.user.email;
@@ -97,7 +133,8 @@ function AppShellContent(props: { user: User }) {
             <button
               type="button"
               class="btn btn-outline btn-sm"
-              onClick={() => void handleLogout()}
+              disabled={!offline.ready()}
+              onClick={() => void handleLogoutClick()}
             >
               Sign out
             </button>
@@ -106,6 +143,37 @@ function AppShellContent(props: { user: User }) {
       </header>
 
       <main class="mx-auto w-full max-w-4xl pt-8 pb-[calc(3.5rem+env(safe-area-inset-bottom))] pl-[calc(1.25rem+env(safe-area-inset-left))] pr-[calc(1.25rem+env(safe-area-inset-right))] flex flex-col gap-6">
+        <OfflineStatusBar />
+
+        <Show when={confirmLogout()}>
+          <div
+            class="alert alert-warning alert-soft text-sm flex flex-wrap items-center justify-between gap-3"
+            role="alert"
+          >
+            <span>
+              You have {unsyncedCount()} unsynced{" "}
+              {unsyncedCount() === 1 ? "change" : "changes"} on this device. Signing
+              out will discard {unsyncedCount() === 1 ? "it" : "them"}.
+            </span>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="btn btn-error btn-xs"
+                onClick={() => void performLogout()}
+              >
+                Discard &amp; sign out
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                onClick={() => setConfirmLogout(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </Show>
+
         <Show when={logoutError()}>
           {(msg) => (
             <div class="alert alert-error alert-soft text-sm" role="alert">

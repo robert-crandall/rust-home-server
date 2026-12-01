@@ -57,6 +57,17 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
 - **Compensating callback contract**: `openapi-fetch` resolves rather than throws on non-`2xx` responses, so inspect `error` inside the `undo` callback and return `false` or throw `new Error(error.error)` on failure; on `2xx`, reconcile or reload local UI state before returning.
 - **Irreversible security actions**: Keep credential and session revocations (such as personal access token revocation in `SettingsView` and sign-out) immediate and non-undoable.
 
+## Offline Capabilities & Sync Architecture
+
+- **Build-time Service Worker (`web/vite.config.ts` -> `web/build/sw.js`)**: `web/src/lib/offline/sw-core.ts` is import-free, unit-tested in Vitest, and emitted as a classic script IIFE at `web/build/sw.js` with a content SHA-256 `BUILD_HASH` covering `index.html`, emitted `assets/*`, and every static file in `web/public/`. Navigations and precached assets serve atomically from the active versioned cache; `/api/*`, `/healthz`, `/sw.js`, and `/cdn-cgi/*` always bypass the Service Worker. New deploys stage in `waiting` and surface a calm **Reload** button via `OfflineStatusBar`.
+- **Offline-aware Auth (`web/src/lib/auth.tsx`)**: Hydrates synchronously from `localStorage` (`rust-home-server:auth:v1`) so cold-launching an installed PWA offline stays inside `AppShell`. Background revalidation keeps cached identity on `TypeError` or `5xx`, surfaces Cloudflare Access `opaqueredirect` without wiping unsynced changes, clears auth + `read_cache` (preserving `outbox`) on real `401` or user switch, and deletes the user's IndexedDB database on explicit sign-out (prompting for confirmation when unsynced changes exist).
+- **IndexedDB Read Cache & Ordered Lane Outbox (`web/src/lib/offline/`)**:
+  - Use `useOffline().cache()` (`buildCacheKey` + `swr`) for user-scoped stale-while-revalidate reads. When a lane has pending outbox items, re-apply optimistic local state on top of cached or fresh reads.
+  - Use `useOffline().enqueue(...)` for offline-capable mutations. Every item persists to IndexedDB before network send with a UUIDv4 `Idempotency-Key` header and replays FIFO per `lane` (`resourceKey`). `409` or permanent `4xx` pauses only that lane and surfaces Retry (minting a fresh `Idempotency-Key`) and Discard inside `OfflineStatusBar`.
+  - Commit-first mutations still apply online: only show an undo toast after confirmed `2xx` (never pretend an offline-queued write is server-confirmed).
+- **Backend `Idempotency-Key` Middleware (`src/idempotency.rs`, `migrations/0003_idempotency_keys.sql`)**: Layered inside `security_middleware` on authenticated unsafe `/api/*` routes (excluding `/api/auth/*` and `/api/tokens*`). Caches `2xx` and permanent `4xx` responses for 7 days per `(user_id, key)`; never caches `401`, `403`, `408`, `425`, `429`, or `5xx`; returns `422` on payload mismatch and `503` (`Retry-After: 1`) on concurrent in-flight duplicates.
+- **`scripts/init.sh` naming invariant**: Keep any new template storage/cache prefixes in lowercase `rust-home-server` so `make init` renames them cleanly with zero leftover hits.
+
 ## Commands
 
 - `make init MODULE=github.com/you/app NAME="My App" ICON=path/to/icon.png` - rename all template references and generate new PWA icons (`web/public/icon-192.png`, `web/public/icon-512.png`) from a square PNG (`>= 512x512`, distinct from the default template icon).

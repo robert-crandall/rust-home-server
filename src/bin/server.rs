@@ -6,7 +6,7 @@ use app::config::{Config, healthcheck_url_from_env};
 use app::db::connect_and_migrate;
 use app::household::HouseholdProfiles;
 use app::routes::{AppState, ErrorBody, build_router};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use rust_embed::Embed;
@@ -130,7 +130,7 @@ async fn serve_spa(uri: Uri) -> Response {
         } else {
             "no-cache"
         };
-        return (
+        let mut resp = (
             StatusCode::OK,
             [
                 (
@@ -143,6 +143,11 @@ async fn serve_spa(uri: Uri) -> Response {
             asset.data.into_owned(),
         )
             .into_response();
+        if path == "sw.js" {
+            resp.headers_mut()
+                .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        }
+        return resp;
     }
 
     // Dotted paths that missed WebAssets are missing static files, not SPA routes.
@@ -285,5 +290,44 @@ mod tests {
 
         let missing = serve_spa(Uri::from_static("/missing-icon.png")).await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let sw = serve_spa(Uri::from_static("/sw.js")).await;
+        assert_eq!(sw.status(), StatusCode::OK);
+        let sw_ct = sw.headers()[CONTENT_TYPE].to_str().unwrap();
+        assert!(
+            sw_ct.contains("javascript"),
+            "expected javascript content-type for /sw.js, got {sw_ct}"
+        );
+        assert_eq!(sw.headers()[CACHE_CONTROL], "no-cache");
+        assert_eq!(sw.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[test]
+    fn embedded_service_worker_is_classic_script_with_complete_precache_list() {
+        let sw_asset = WebAssets::get("sw.js").expect("sw.js embedded in web/build");
+        let sw = std::str::from_utf8(sw_asset.data.as_ref()).expect("sw.js UTF-8");
+        assert!(
+            !sw.lines()
+                .any(|line| line.trim_start().starts_with("import ")
+                    || line.trim_start().starts_with("export ")),
+            "sw.js must be a classic script without ESM import/export statements"
+        );
+        assert!(
+            sw.contains("BUILD_HASH"),
+            "sw.js must embed a content build hash"
+        );
+        for expected in [
+            "\"/index.html\"",
+            "\"/manifest.webmanifest\"",
+            "\"/icon-192.png\"",
+            "\"/icon-512.png\"",
+            "\"/theme.js\"",
+            "\"/assets/",
+        ] {
+            assert!(
+                sw.contains(expected),
+                "sw.js precache manifest must include {expected}"
+            );
+        }
     }
 }

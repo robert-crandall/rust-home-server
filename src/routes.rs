@@ -204,6 +204,7 @@ pub fn build_openapi_router() -> OpenApiRouter<AppState> {
         .routes(routes!(register))
         .routes(routes!(login))
         .routes(routes!(logout))
+        .routes(routes!(reauth))
         .routes(routes!(me))
         .routes(routes!(get_user_avatar))
         .routes(routes!(list_tokens, create_token))
@@ -218,6 +219,10 @@ pub fn openapi_spec() -> utoipa::openapi::OpenApi {
 pub fn build_router(state: AppState) -> Router {
     let (router, _) = build_openapi_router().split_for_parts();
     router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::idempotency::idempotency_middleware,
+        ))
         .layer(middleware::from_fn(security_middleware))
         .with_state(state)
 }
@@ -473,6 +478,18 @@ async fn logout(
     let mut headers = HeaderMap::new();
     headers.insert(SET_COOKIE, build_clear_session_cookie(state.secure_cookies));
     Ok((StatusCode::OK, headers, Json(LogoutResponse { logout_url })).into_response())
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/auth/reauth",
+    tag = "auth",
+    responses(
+        (status = 303, description = "Redirect to app root after edge/SSO re-authentication")
+    )
+)]
+async fn reauth() -> Response {
+    axum::response::Redirect::to("/").into_response()
 }
 
 #[utoipa::path(
