@@ -2167,3 +2167,381 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
 
     tdb.teardown().await;
 }
+
+#[tokio::test]
+async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable_errors() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Json;
+    use axum::middleware;
+    use axum::routing::post;
+
+    let Some(tdb) = TestDb::setup().await else {
+        return;
+    };
+
+    let state = AppState {
+        pool: tdb.pool.clone(),
+        secure_cookies: false,
+        allow_open_registration: true,
+        cf_access: None,
+        household: None,
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_route = Arc::clone(&calls);
+
+    let (base_routes, _) = app::routes::build_openapi_router().split_for_parts();
+    let app = base_routes
+        .route(
+            "/api/test-items",
+            post(
+                move |app::auth::AuthenticatedUser(user): app::auth::AuthenticatedUser,
+                      Json(body): Json<Value>| {
+                    let calls = Arc::clone(&calls_for_route);
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        let mode = body["mode"].as_str().unwrap_or("ok");
+                        if mode == "panic" {
+                            panic!("simulated handler panic after partial work");
+                        }
+                        if mode == "slow_ok" {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
+                        let status = match mode {
+                            "conflict" => axum::http::StatusCode::CONFLICT,
+                            "rate_limit" => axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            "server_error" => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            _ => axum::http::StatusCode::CREATED,
+                        };
+                        (
+                            status,
+                            Json(json!({
+                                "call": n,
+                                "userId": user.id,
+                                "title": body["title"],
+                            })),
+                        )
+                    }
+                },
+            ),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            app::idempotency::idempotency_middleware,
+        ))
+        .layer(middleware::from_fn(app::auth::security_middleware))
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let base_url = format!("http://{addr}");
+
+    let user_a = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let user_b = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+
+    for (client, email) in [(&user_a, "alice@example.com"), (&user_b, "bob@example.com")] {
+        let reg = client
+            .post(format!("{base_url}/api/auth/register"))
+            .json(&json!({ "email": email, "password": "very-strong-passphrase" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), StatusCode::CREATED);
+    }
+
+    // 1. First request executes handler; replay with same key returns cached response without re-running.
+    let key1 = "mut-key-1";
+    let first = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key1)
+        .json(&json!({ "title": "Buy milk" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::CREATED);
+    assert!(first.headers().get("idempotency-replayed").is_none());
+    let first_json: Value = first.json().await.unwrap();
+    assert_eq!(first_json["call"], 1);
+
+    let replay = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key1)
+        .json(&json!({ "title": "Buy milk" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::CREATED);
+    assert_eq!(
+        replay
+            .headers()
+            .get("idempotency-replayed")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let replay_json: Value = replay.json().await.unwrap();
+    assert_eq!(replay_json, first_json);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 2. Reusing the same key with a different payload returns 422 without invoking the handler.
+    let mismatch = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key1)
+        .json(&json!({ "title": "Buy eggs" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 3. Another user using the same key runs independently (user-scoped).
+    let bob_resp = user_b
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key1)
+        .json(&json!({ "title": "Buy milk" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_resp.status(), StatusCode::CREATED);
+    let bob_json: Value = bob_resp.json().await.unwrap();
+    assert_eq!(bob_json["call"], 2);
+    assert_ne!(bob_json["userId"], first_json["userId"]);
+
+    // 4. 500 and 429 are NOT cached; retrying with the same key executes again.
+    let key_500 = "mut-key-500";
+    let err_500 = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_500)
+        .json(&json!({ "mode": "server_error", "title": "Flaky" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(err_500.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let retry_500 = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_500)
+        .json(&json!({ "mode": "ok", "title": "Flaky" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry_500.status(), StatusCode::CREATED);
+
+    let key_429 = "mut-key-429";
+    let err_429 = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_429)
+        .json(&json!({ "mode": "rate_limit", "title": "Burst" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(err_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_429 = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_429)
+        .json(&json!({ "mode": "ok", "title": "Burst" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry_429.status(), StatusCode::CREATED);
+
+    // 5. 409 Conflict IS cached for the same key, while retrying with a new key runs the handler again.
+    let key_409 = "mut-key-409";
+    let calls_before_409 = calls.load(Ordering::SeqCst);
+    let first_409 = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_409)
+        .json(&json!({ "mode": "conflict", "title": "Stale" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_409.status(), StatusCode::CONFLICT);
+    let replay_409 = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_409)
+        .json(&json!({ "mode": "conflict", "title": "Stale" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_409.status(), StatusCode::CONFLICT);
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_409 + 1);
+
+    let retry_new_key = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", "mut-key-409-retry")
+        .json(&json!({ "mode": "ok", "title": "Stale" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry_new_key.status(), StatusCode::CREATED);
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_409 + 2);
+
+    // 6. Cross-site CSRF check runs BEFORE idempotency middleware and does not insert a key row.
+    let csrf_resp = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Sec-Fetch-Site", "cross-site")
+        .header("Idempotency-Key", "mut-key-csrf")
+        .json(&json!({ "title": "Evil" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
+    let csrf_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM idempotency_keys WHERE key = 'mut-key-csrf'")
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(csrf_rows, 0);
+
+    // 7. Mismatched X-Expected-User-Id rejects with 409 + x-user-mismatch before running handler.
+    let wrong_user_calls_before = calls.load(Ordering::SeqCst);
+    let wrong_user_resp = user_b
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", "mut-key-wrong-user")
+        .header("X-Expected-User-Id", first_json["userId"].as_str().unwrap())
+        .json(&json!({ "title": "Cross-user leak" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_user_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        wrong_user_resp
+            .headers()
+            .get("x-user-mismatch")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), wrong_user_calls_before);
+
+    // 8. Client disconnect mid-flight still finishes the spawned handler and caches the receipt.
+    let calls_before_drop = calls.load(Ordering::SeqCst);
+    let key_drop = "mut-key-disconnect";
+    let drop_res = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_drop)
+        .timeout(Duration::from_millis(25))
+        .json(&json!({ "mode": "slow_ok", "title": "Dropped socket" }))
+        .send()
+        .await;
+    assert!(
+        drop_res.is_err(),
+        "client should time out before slow handler completes"
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let retry_after_drop = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_drop)
+        .json(&json!({ "mode": "slow_ok", "title": "Dropped socket" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry_after_drop.status(), StatusCode::CREATED);
+    assert_eq!(
+        retry_after_drop
+            .headers()
+            .get("idempotency-replayed")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_drop + 1);
+
+    // 9. Stale in-flight and panicked claims are never reclaimed as fresh work (return 409 Conflict).
+    let alice_id = Uuid::parse_str(first_json["userId"].as_str().unwrap()).unwrap();
+    let stale_payload = serde_json::to_vec(&json!({ "title": "Lost receipt" })).unwrap();
+    let mut stale_hasher = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut stale_hasher, b"POST\n/api/test-items\n");
+    sha2::Digest::update(&mut stale_hasher, &stale_payload);
+    let stale_hash = sha2::Digest::finalize(stale_hasher).to_vec();
+
+    sqlx::query(
+        r#"
+        INSERT INTO idempotency_keys (user_id, key, claim_token, method, path, request_hash, created_at)
+        VALUES ($1, 'mut-key-stale-indeterminate', $2, 'POST', '/api/test-items', $3, now() - interval '10 minutes')
+        "#,
+    )
+    .bind(alice_id)
+    .bind(Uuid::new_v4())
+    .bind(&stale_hash)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+
+    let calls_before_stale = calls.load(Ordering::SeqCst);
+    let stale_replay = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", "mut-key-stale-indeterminate")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(stale_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_replay.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stale_replay
+            .headers()
+            .get("idempotency-outcome")
+            .and_then(|v| v.to_str().ok()),
+        Some("indeterminate")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_stale);
+
+    let key_panic = "mut-key-panic";
+    let calls_before_panic = calls.load(Ordering::SeqCst);
+    let panic_resp = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_panic)
+        .json(&json!({ "mode": "panic", "title": "Crash" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(panic_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_panic + 1);
+
+    let panic_replay = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_panic)
+        .json(&json!({ "mode": "panic", "title": "Crash" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(panic_replay.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        panic_replay
+            .headers()
+            .get("idempotency-outcome")
+            .and_then(|v| v.to_str().ok()),
+        Some("indeterminate")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_panic + 1);
+
+    // 10. GET /api/auth/reauth redirects back to / without following redirects.
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let reauth_resp = no_redirect
+        .get(format!("{base_url}/api/auth/reauth"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reauth_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        reauth_resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/")
+    );
+
+    tdb.teardown().await;
+}
