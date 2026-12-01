@@ -49,7 +49,11 @@ function AppShellContent(props: { user: User }) {
   async function handleLogoutClick() {
     setLogoutError(null);
     const outbox = offline.outbox();
-    await outbox?.reloadFromStorage();
+    try {
+      await outbox?.reloadFromStorage();
+    } catch {
+      // Storage read failed; proceed with current snapshot so sign-out is never blocked.
+    }
     const snap = outbox?.getSnapshot();
     const durableUnsynced = (snap?.pendingCount ?? 0) + (snap?.attentionCount ?? 0);
     if (durableUnsynced > 0) {

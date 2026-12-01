@@ -15,6 +15,7 @@ import {
   type OutboxSnapshot,
 } from "./outbox";
 import {
+  MemoryOfflineStorage,
   openOfflineStorage,
   type OfflineStorage,
   type OutboxItem,
@@ -209,17 +210,52 @@ export function OfflineProvider(props: {
       outboxInstance = outbox;
       cacheInstance = cache;
 
-      const snap = await outbox.init();
-      if (gen !== activeGeneration) {
+      try {
+        const snap = await outbox.init();
+        if (gen !== activeGeneration) {
+          outbox.destroy();
+          opened.close();
+          return;
+        }
+        applySnapshot(snap);
+        setReady(true);
+
+        if (snap.pendingCount > 0 && isVerified && !isCfAccessExpired) {
+          void outbox.flush();
+        }
+      } catch {
+        if (gen !== activeGeneration) {
+          outbox.destroy();
+          opened.close();
+          return;
+        }
         outbox.destroy();
         opened.close();
-        return;
-      }
-      applySnapshot(snap);
-      setReady(true);
-
-      if (snap.pendingCount > 0 && isVerified && !isCfAccessExpired) {
-        void outbox.flush();
+        const fallback = new MemoryOfflineStorage(userId, true);
+        storage = fallback;
+        setDegradedStorage(true);
+        const fallbackOutbox = new OfflineOutbox(fallback, {
+          canSend: () => isVerified && !isCfAccessExpired,
+          onSnapshot: (snap) => {
+            if (gen === activeGeneration) applySnapshot(snap);
+          },
+          onItemSynced: (item, response) => {
+            for (const cb of syncedListeners) cb(item, response);
+          },
+          onItemDiscarded: (item) => {
+            for (const cb of discardedListeners) cb(item);
+          },
+          onUnauthorized: () => props.onUnauthorized?.(),
+          onUserMismatch: () => props.onUserMismatch?.(),
+          onCloudflareAccessExpired: () => props.onCloudflareAccessExpired?.(),
+          onNetworkOffline: () => setOnline(false),
+          onNetworkOnline: () => setOnline(true),
+        });
+        outboxInstance = fallbackOutbox;
+        cacheInstance = new OfflineReadCache(fallback, () =>
+          fallbackOutbox.getMutationSeq(),
+        );
+        setReady(true);
       }
     })();
   }

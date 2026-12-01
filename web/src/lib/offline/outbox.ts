@@ -42,7 +42,7 @@ export interface OutboxCallbacks {
 const MAX_BACKOFF_MS = 60_000;
 const MAX_RETRY_AFTER_MS = 600_000;
 const BASE_BACKOFF_MS = 1_000;
-const SYNC_LEASE_MS = 15_000;
+const SYNC_LEASE_MS = 45_000;
 const FETCH_TIMEOUT_MS = 30_000;
 const MAX_RETRY_ATTEMPTS = 8;
 
