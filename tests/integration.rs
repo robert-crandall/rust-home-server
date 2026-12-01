@@ -2203,6 +2203,9 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
                     async move {
                         let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
                         let mode = body["mode"].as_str().unwrap_or("ok");
+                        if mode == "panic" {
+                            panic!("simulated handler panic after partial work");
+                        }
                         if mode == "slow_ok" {
                             tokio::time::sleep(Duration::from_millis(120)).await;
                         }
@@ -2452,7 +2455,62 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
     );
     assert_eq!(calls.load(Ordering::SeqCst), calls_before_drop + 1);
 
-    // 9. GET /api/auth/reauth redirects back to / without following redirects.
+    // 9. Stale in-flight and panicked claims are never reclaimed as fresh work (return 409 Conflict).
+    let alice_id = Uuid::parse_str(first_json["userId"].as_str().unwrap()).unwrap();
+    let stale_payload = serde_json::to_vec(&json!({ "title": "Lost receipt" })).unwrap();
+    let mut stale_hasher = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut stale_hasher, b"POST\n/api/test-items\n");
+    sha2::Digest::update(&mut stale_hasher, &stale_payload);
+    let stale_hash = sha2::Digest::finalize(stale_hasher).to_vec();
+
+    sqlx::query(
+        r#"
+        INSERT INTO idempotency_keys (user_id, key, claim_token, method, path, request_hash, created_at)
+        VALUES ($1, 'mut-key-stale-indeterminate', $2, 'POST', '/api/test-items', $3, now() - interval '10 minutes')
+        "#,
+    )
+    .bind(alice_id)
+    .bind(Uuid::new_v4())
+    .bind(&stale_hash)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+
+    let calls_before_stale = calls.load(Ordering::SeqCst);
+    let stale_replay = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", "mut-key-stale-indeterminate")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(stale_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_replay.status(), StatusCode::CONFLICT);
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_stale);
+
+    let key_panic = "mut-key-panic";
+    let calls_before_panic = calls.load(Ordering::SeqCst);
+    let panic_resp = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_panic)
+        .json(&json!({ "mode": "panic", "title": "Crash" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(panic_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_panic + 1);
+
+    let panic_replay = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_panic)
+        .json(&json!({ "mode": "panic", "title": "Crash" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(panic_replay.status(), StatusCode::CONFLICT);
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_panic + 1);
+
+    // 10. GET /api/auth/reauth redirects back to / without following redirects.
     let no_redirect = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()

@@ -103,6 +103,14 @@ export function resetMemoryOfflineStorage(): void {
   memoryBuckets.clear();
 }
 
+export function getMemoryOutboxCount(): number {
+  let count = 0;
+  for (const bucket of memoryBuckets.values()) {
+    count += bucket.outbox.size;
+  }
+  return count;
+}
+
 export class MemoryOfflineStorage implements OfflineStorage {
   readonly userId: string;
   readonly degraded: boolean;

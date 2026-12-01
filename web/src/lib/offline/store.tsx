@@ -15,6 +15,7 @@ import {
   type OutboxSnapshot,
 } from "./outbox";
 import {
+  getMemoryOutboxCount,
   MemoryOfflineStorage,
   openOfflineStorage,
   type OfflineStorage,
@@ -72,8 +73,20 @@ export function isSwUpdateReady(): boolean {
   return swUpdatePending;
 }
 
-export function triggerSwUpdate(): void {
-  swApplyUpdateFn?.();
+export function triggerSwUpdate(): boolean {
+  if (!swApplyUpdateFn) return false;
+  const inMemoryCount = getMemoryOutboxCount();
+  if (inMemoryCount > 0) {
+    const confirmed =
+      typeof window !== "undefined" &&
+      typeof window.confirm === "function" &&
+      window.confirm(
+        `Reloading now will discard ${inMemoryCount} unsynced ${inMemoryCount === 1 ? "change" : "changes"} held only in temporary memory. Continue?`,
+      );
+    if (!confirmed) return false;
+  }
+  swApplyUpdateFn();
+  return true;
 }
 
 export function resetSwUpdateStateForTests(): void {
@@ -86,6 +99,8 @@ export function OfflineProvider(props: {
   userId: string;
   verified: boolean;
   cfAccessExpired?: boolean;
+  onRevalidate?: () => Promise<void>;
+  onReconcileUncached?: (item: OutboxItem, response: Response) => Promise<void>;
   onUnauthorized?: () => void;
   onUserMismatch?: () => void;
   onCloudflareAccessExpired?: () => void;
@@ -193,6 +208,9 @@ export function OfflineProvider(props: {
             cb(item);
           }
         },
+        onReconcileUncached: props.onReconcileUncached
+          ? (item, response) => props.onReconcileUncached!(item, response)
+          : undefined,
         onUnauthorized: () => {
           props.onUnauthorized?.();
         },
@@ -245,6 +263,9 @@ export function OfflineProvider(props: {
           onItemDiscarded: (item) => {
             for (const cb of discardedListeners) cb(item);
           },
+          onReconcileUncached: props.onReconcileUncached
+            ? (item, response) => props.onReconcileUncached!(item, response)
+            : undefined,
           onUnauthorized: () => props.onUnauthorized?.(),
           onUserMismatch: () => props.onUserMismatch?.(),
           onCloudflareAccessExpired: () => props.onCloudflareAccessExpired?.(),
@@ -358,6 +379,10 @@ export function OfflineProvider(props: {
     },
     flush: async () => {
       const outbox = await ensureOutbox();
+      if (!isVerified && !isCfAccessExpired) {
+        await props.onRevalidate?.();
+        return;
+      }
       if (!isVerified || isCfAccessExpired) return;
       await outbox.flush();
     },
@@ -378,7 +403,7 @@ export function OfflineProvider(props: {
       return () => discardedListeners.delete(cb);
     },
     applySwUpdate: () => {
-      swApplyUpdateFn?.();
+      triggerSwUpdate();
     },
   };
 

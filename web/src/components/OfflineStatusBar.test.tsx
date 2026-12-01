@@ -319,4 +319,74 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       expect(itemPosts).toEqual([DEMO_USER.id]);
     });
   });
+
+  it("revalidates session when clicking Sync now after a failed cold-launch /api/auth/me", async () => {
+    localStorage.setItem(
+      "rust-home-server:auth:v1",
+      JSON.stringify({
+        user: DEMO_USER,
+        registrationOpen: false,
+        cloudflareAccessEnabled: false,
+      }),
+    );
+
+    const storage = await openOfflineStorage(DEMO_USER.id);
+    await storage.appendOutbox({
+      id: "ob-revalidate",
+      lane: "task:1",
+      method: "POST",
+      path: "/api/items",
+      body: { title: "Revalidate then sync" },
+      label: "Create item",
+      idempotencyKey: "idem-revalidate",
+      status: "pending",
+      attempts: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    storage.close();
+
+    let meAttempts = 0;
+    const itemPosts: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === "/api/app") {
+        return jsonResp({ registrationOpen: false, cloudflareAccessEnabled: false });
+      }
+      if (url.pathname === "/api/auth/me") {
+        meAttempts += 1;
+        if (meAttempts === 1) {
+          return jsonResp({ error: "temporary outage" }, 503);
+        }
+        return jsonResp(DEMO_USER);
+      }
+      if (url.pathname === "/api/items") {
+        itemPosts.push(req.headers.get("Idempotency-Key") ?? "");
+        return jsonResp({ ok: true }, 201);
+      }
+      return jsonResp({ ok: true });
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    let syncNowBtn: HTMLButtonElement | undefined;
+    await waitFor(() => {
+      expect(meAttempts).toBe(1);
+      syncNowBtn = Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Sync now",
+      );
+      expect(syncNowBtn).toBeDefined();
+    });
+    expect(itemPosts).toEqual([]);
+
+    syncNowBtn!.click();
+    await waitFor(() => {
+      expect(meAttempts).toBe(2);
+      expect(itemPosts).toEqual(["idem-revalidate"]);
+    });
+  });
 });

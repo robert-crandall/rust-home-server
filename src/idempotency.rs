@@ -30,6 +30,7 @@ struct IdempotencyRow {
     status_code: Option<i16>,
     content_type: Option<String>,
     response_body: Option<Vec<u8>>,
+    is_stale_in_flight: bool,
 }
 
 pub fn should_apply_idempotency(method: &Method, path: &str) -> bool {
@@ -97,6 +98,35 @@ fn in_progress_response() -> Response {
     resp.headers_mut()
         .insert(RETRY_AFTER, HeaderValue::from_static("1"));
     resp
+}
+
+const INDETERMINATE_OUTCOME_ERROR: &str = "previous request with this Idempotency-Key had an indeterminate outcome; refresh and verify state before retrying";
+
+fn indeterminate_response() -> Response {
+    (
+        StatusCode::CONFLICT,
+        axum::Json(crate::routes::ErrorBody {
+            error: INDETERMINATE_OUTCOME_ERROR.to_string(),
+        }),
+    )
+        .into_response()
+}
+
+async fn store_indeterminate_fenced(pool: &PgPool, user_id: Uuid, key: &str, claim_token: Uuid) {
+    let body = serde_json::to_vec(&crate::routes::ErrorBody {
+        error: INDETERMINATE_OUTCOME_ERROR.to_string(),
+    })
+    .unwrap_or_default();
+    let _ = store_response_fenced(
+        pool,
+        user_id,
+        key,
+        claim_token,
+        StatusCode::CONFLICT.as_u16() as i16,
+        Some("application/json"),
+        &body,
+    )
+    .await;
 }
 
 async fn release_claim(pool: &PgPool, user_id: Uuid, key: &str, claim_token: Uuid) {
@@ -269,8 +299,7 @@ pub async fn idempotency_middleware(
                 content_type = NULL,
                 response_body = NULL,
                 created_at = now()
-            WHERE (idempotency_keys.status_code IS NULL AND idempotency_keys.created_at < now() - interval '5 minutes')
-               OR (idempotency_keys.created_at < now() - interval '7 days')
+            WHERE idempotency_keys.created_at < now() - interval '7 days'
         RETURNING TRUE
         "#,
     )
@@ -293,7 +322,8 @@ pub async fn idempotency_middleware(
     if claimed.is_none() {
         let existing = match sqlx::query_as::<_, IdempotencyRow>(
             r#"
-            SELECT method, path, request_hash, status_code, content_type, response_body
+            SELECT method, path, request_hash, status_code, content_type, response_body,
+                   (status_code IS NULL AND created_at < now() - interval '5 minutes') AS is_stale_in_flight
             FROM idempotency_keys
             WHERE user_id = $1 AND key = $2
             "#,
@@ -328,6 +358,9 @@ pub async fn idempotency_middleware(
         }
 
         let Some(code_raw) = row.status_code else {
+            if row.is_stale_in_flight {
+                return indeterminate_response();
+            }
             return in_progress_response();
         };
         let status = StatusCode::from_u16(code_raw as u16).unwrap_or(StatusCode::OK);
@@ -359,15 +392,17 @@ pub async fn idempotency_middleware(
     let rebuilt_req = Request::from_parts(parts, Body::from(body_bytes));
     let pool = state.pool.clone();
     let user_id = user.id;
+    let task_key = key.clone();
 
     // Detach execution after claiming the key so a client disconnect mid-flight cannot
-    // cancel the handler before storing the receipt or releasing the claim, bounded
-    // strictly below the 5-minute stale-claim window so active work cannot overlap reclaim.
+    // cancel the handler before storing the receipt or releasing the claim. Timed-out or
+    // panicked handlers persist an indeterminate 409 receipt instead of deleting the claim
+    // so retries never re-execute a mutation that may have committed.
     let task = tokio::spawn(async move {
         let Ok(response) =
             tokio::time::timeout(HANDLER_EXECUTION_TIMEOUT, next.run(rebuilt_req)).await
         else {
-            release_claim(&pool, user_id, &key, claim_token).await;
+            store_indeterminate_fenced(&pool, user_id, &task_key, claim_token).await;
             return (
                 StatusCode::GATEWAY_TIMEOUT,
                 axum::Json(crate::routes::ErrorBody {
@@ -379,7 +414,7 @@ pub async fn idempotency_middleware(
         let status = response.status();
 
         if !should_cache_status(status) {
-            release_claim(&pool, user_id, &key, claim_token).await;
+            release_claim(&pool, user_id, &task_key, claim_token).await;
             return response;
         }
 
@@ -400,7 +435,7 @@ pub async fn idempotency_middleware(
             let _ = store_response_fenced(
                 &pool,
                 user_id,
-                &key,
+                &task_key,
                 claim_token,
                 status.as_u16() as i16,
                 Some(UNCACHED_CONTENT_TYPE_MARKER),
@@ -426,21 +461,26 @@ pub async fn idempotency_middleware(
                 let _ = store_response_fenced(
                     &pool,
                     user_id,
-                    &key,
+                    &task_key,
                     claim_token,
                     status.as_u16() as i16,
                     Some(UNCACHED_CONTENT_TYPE_MARKER),
                     &[],
                 )
                 .await;
-                return (status, Body::empty()).into_response();
+                let mut resp = (status, Body::empty()).into_response();
+                resp.headers_mut().insert(
+                    HeaderName::from_static(IDEMPOTENCY_COMMITTED_UNCACHED_HEADER),
+                    HeaderValue::from_static("true"),
+                );
+                return resp;
             }
         };
 
         if store_response_fenced(
             &pool,
             user_id,
-            &key,
+            &task_key,
             claim_token,
             status.as_u16() as i16,
             content_type.as_deref(),
@@ -458,6 +498,7 @@ pub async fn idempotency_middleware(
         Ok(resp) => resp,
         Err(err) => {
             tracing::error!(?err, "idempotent request handler task panicked");
+            store_indeterminate_fenced(&state.pool, user.id, &key, claim_token).await;
             ApiError::internal("request handler failed").into_response()
         }
     }

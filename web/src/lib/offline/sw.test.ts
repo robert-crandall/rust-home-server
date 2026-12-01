@@ -224,4 +224,65 @@ describe("service worker core handlers", () => {
       }
     }
   });
+
+  it("blocks SW update reload while MemoryOfflineStorage holds unsynced mutations unless explicitly confirmed", async () => {
+    const postMessage = vi.fn();
+    const reload = vi.fn();
+    const waitingWorker = { postMessage } as unknown as ServiceWorker;
+    const swContainer = {
+      controller: {},
+      register: vi.fn(async () => ({
+        waiting: waitingWorker,
+        installing: null,
+        addEventListener: vi.fn(),
+        update: vi.fn(async () => {}),
+      })),
+      addEventListener: vi.fn(),
+    };
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+
+    try {
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: swContainer,
+      });
+
+      const { MemoryOfflineStorage } = await import("./storage");
+      const { triggerSwUpdate } = await import("./store");
+
+      const mem = new MemoryOfflineStorage("degraded-user", true);
+      await mem.appendOutbox({
+        id: "mem-1",
+        lane: "global",
+        method: "POST",
+        path: "/api/items",
+        label: "In memory",
+        idempotencyKey: "k-mem-1",
+        status: "pending",
+        attempts: 0,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      registerServiceWorker({ force: true, onReload: reload });
+      await new Promise((r) => setTimeout(r, 10));
+
+      const confirmSpy = vi.spyOn(window, "confirm").mockReturnValueOnce(false);
+      expect(triggerSwUpdate()).toBe(false);
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(postMessage).not.toHaveBeenCalled();
+
+      confirmSpy.mockReturnValueOnce(true);
+      expect(triggerSwUpdate()).toBe(true);
+      expect(confirmSpy).toHaveBeenCalledTimes(2);
+      expect(postMessage).toHaveBeenCalledWith({ type: "SKIP_WAITING" });
+      confirmSpy.mockRestore();
+    } finally {
+      if (originalSw) {
+        Object.defineProperty(navigator, "serviceWorker", originalSw);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      }
+    }
+  });
 });

@@ -15,6 +15,7 @@ export function AppShell(props: { user: User }) {
       userId={props.user.id}
       verified={auth.verified()}
       cfAccessExpired={auth.cfAccessExpired()}
+      onRevalidate={() => auth.revalidate()}
       onUnauthorized={() => auth.markUnauthorized()}
       onUserMismatch={() => void auth.revalidate()}
       onCloudflareAccessExpired={() => auth.markCfAccessExpired()}

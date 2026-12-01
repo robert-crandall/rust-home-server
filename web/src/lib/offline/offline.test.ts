@@ -439,6 +439,255 @@ describe("offline ordered lane outbox", () => {
     tabA.destroy();
     tabB.destroy();
   });
+
+  it("keeps fetch timeout and destroy() abort active while consuming stalled error bodies", async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = new MemoryOfflineStorage("user-stalled-body", false);
+      const outbox = new OfflineOutbox(storage, {
+        fetchImpl: async () =>
+          ({
+            ok: false,
+            status: 500,
+            statusText: "Internal Server Error",
+            headers: new Headers({ "Content-Type": "application/json" }),
+            body: { cancel: vi.fn(async () => {}) },
+            clone() {
+              return {
+                json: () => new Promise(() => {}),
+              };
+            },
+          }) as unknown as Response,
+      });
+      await outbox.init();
+      await outbox.enqueue({ method: "POST", path: "/api/stall", label: "Stall" });
+
+      const flushPromise = outbox.flush();
+      await vi.advanceTimersByTimeAsync(30_000);
+      await flushPromise;
+
+      const snap = outbox.getSnapshot();
+      expect(snap.syncing).toBe(false);
+      expect(snap.items).toHaveLength(1);
+      expect(snap.items[0].status).toBe("pending");
+      expect(snap.items[0].attempts).toBe(1);
+      expect(snap.items[0].nextRetryAt).toBeGreaterThan(Date.now());
+      outbox.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reconciles idempotency-committed-uncached responses before deleting and marks uncached without reconciler", async () => {
+    const storage1 = new MemoryOfflineStorage("user-uncached-1", false);
+    let reconcileAttempts = 0;
+    const synced = vi.fn();
+    const outbox1 = new OfflineOutbox(storage1, {
+      onItemSynced: synced,
+      onReconcileUncached: async () => {
+        reconcileAttempts += 1;
+        if (reconcileAttempts === 1) {
+          throw new Error("reconcile fetch failed");
+        }
+      },
+      fetchImpl: async () =>
+        new Response(null, {
+          status: 201,
+          headers: {
+            "idempotency-replayed": "true",
+            "idempotency-committed-uncached": "true",
+          },
+        }),
+    });
+    await outbox1.init();
+    const item = await outbox1.enqueue({ method: "POST", path: "/api/big", label: "Big" });
+    await outbox1.flush();
+
+    // First reconciliation failed -> item stays pending for retry; onItemSynced not called.
+    expect(reconcileAttempts).toBe(1);
+    expect(outbox1.getSnapshot().items).toHaveLength(1);
+    expect(outbox1.getSnapshot().items[0].status).toBe("pending");
+    expect(synced).not.toHaveBeenCalled();
+
+    // Clear cooldown to simulate retry; second reconciliation succeeds and deletes item.
+    await storage1.updateOutboxIf(
+      item.id,
+      () => true,
+      (cur) => ({ ...cur, nextRetryAt: undefined }),
+    );
+    await outbox1.flush();
+    expect(reconcileAttempts).toBe(2);
+    expect(outbox1.getSnapshot().items).toEqual([]);
+    expect(synced).not.toHaveBeenCalled();
+    outbox1.destroy();
+
+    // Without a reconciler, clear cache and mark failed instead of silently deleting.
+    const storage2 = new MemoryOfflineStorage("user-uncached-2", false);
+    await storage2.putCache({ key: "/api/big", data: { stale: true }, cachedAt: Date.now() });
+    const outbox2 = new OfflineOutbox(storage2, {
+      onItemSynced: synced,
+      fetchImpl: async () =>
+        new Response(null, {
+          status: 200,
+          headers: {
+            "idempotency-replayed": "true",
+            "idempotency-committed-uncached": "true",
+          },
+        }),
+    });
+    await outbox2.init();
+    await outbox2.enqueue({ method: "POST", path: "/api/big", label: "Big no reconciler" });
+    await outbox2.flush();
+    expect(outbox2.getSnapshot().items).toHaveLength(1);
+    expect(outbox2.getSnapshot().items[0].status).toBe("failed");
+    expect(await storage2.getCache("/api/big")).toBeNull();
+    expect(synced).not.toHaveBeenCalled();
+    outbox2.destroy();
+  });
+
+  it("advances mutation fence on cross-tab BroadcastChannel outbox change", async () => {
+    const channels = new Map<string, Set<{ onmessage: ((ev: MessageEvent) => void) | null }>>();
+    const OriginalBC = globalThis.BroadcastChannel;
+    class FakeBroadcastChannel {
+      name: string;
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(name: string) {
+        this.name = name;
+        let set = channels.get(name);
+        if (!set) {
+          set = new Set();
+          channels.set(name, set);
+        }
+        set.add(this);
+      }
+      postMessage(data: unknown) {
+        for (const peer of channels.get(this.name) ?? []) {
+          if (peer !== this) peer.onmessage?.({ data } as MessageEvent);
+        }
+      }
+      close() {
+        channels.get(this.name)?.delete(this);
+      }
+    }
+
+    Object.defineProperty(globalThis, "BroadcastChannel", {
+      configurable: true,
+      writable: true,
+      value: FakeBroadcastChannel,
+    });
+    try {
+      const storageA = new MemoryOfflineStorage("user-xtab-fence", false);
+      const storageB = new MemoryOfflineStorage("user-xtab-fence", false);
+      const tabA = new OfflineOutbox(storageA);
+      const tabB = new OfflineOutbox(storageB, {
+        fetchImpl: async () => jsonResp({ ok: true }, 200),
+      });
+      const cacheA = new OfflineReadCache(storageA, () => tabA.getMutationSeq());
+
+      let resolveGet!: (val: { data: { version: number } }) => void;
+      const delivered: number[] = [];
+      const swrPromise = cacheA.swr<{ version: number }>(
+        "/api/items",
+        () => new Promise((resolve) => (resolveGet = resolve)),
+        (data) => delivered.push(data.version),
+      );
+
+      // Tab B completes a mutation while Tab A's GET is in flight.
+      await tabB.enqueue({ method: "POST", path: "/api/items", label: "Cross-tab write" });
+      await tabB.flush();
+
+      resolveGet({ data: { version: 1 } });
+      await swrPromise;
+
+      expect(delivered).toEqual([]);
+      expect(await storageA.getCache("/api/items")).toBeNull();
+      tabA.destroy();
+      tabB.destroy();
+    } finally {
+      Object.defineProperty(globalThis, "BroadcastChannel", {
+        configurable: true,
+        writable: true,
+        value: OriginalBC,
+      });
+    }
+  });
+
+  it("flushes an independent lane enqueued while another lane enters Retry-After cooldown", async () => {
+    const storage = new MemoryOfflineStorage("user-lane-followup", false);
+    const seenPaths: string[] = [];
+    let outbox!: OfflineOutbox;
+
+    outbox = new OfflineOutbox(storage, {
+      fetchImpl: async (input) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        seenPaths.push(path);
+        if (path === "/api/lane-a") {
+          // Enqueue independent lane B while lane A's failing request is in flight.
+          void outbox.enqueueAndFlush({
+            lane: "lane-b",
+            method: "POST",
+            path: "/api/lane-b",
+            label: "Lane B",
+          });
+          return jsonResp({ error: "busy" }, 503, { "Retry-After": "300" });
+        }
+        return jsonResp({ ok: true }, 200);
+      },
+    });
+    await outbox.init();
+    await outbox.enqueue({ lane: "lane-a", method: "POST", path: "/api/lane-a", label: "Lane A" });
+    await outbox.flush();
+    // Wait a tick for the follow-up flush triggered in finally().
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(seenPaths).toEqual(["/api/lane-a", "/api/lane-b"]);
+    expect(outbox.getSnapshot().items.map((i) => i.lane)).toEqual(["lane-a"]);
+    outbox.destroy();
+  });
+
+  it("checks persisted nextRetryAt atomically when claiming items without Web Locks", async () => {
+    const base = new MemoryOfflineStorage("user-claim-deadline", false);
+    let injectedCooldown = false;
+    const racingStorage: typeof base = {
+      userId: base.userId,
+      degraded: base.degraded,
+      getCache: base.getCache.bind(base),
+      putCache: base.putCache.bind(base),
+      deleteCache: base.deleteCache.bind(base),
+      clearCache: base.clearCache.bind(base),
+      listOutbox: base.listOutbox.bind(base),
+      appendOutbox: base.appendOutbox.bind(base),
+      putOutbox: base.putOutbox.bind(base),
+      deleteOutbox: base.deleteOutbox.bind(base),
+      clearOutbox: base.clearOutbox.bind(base),
+      close: base.close.bind(base),
+      async updateOutboxIf(id, predicate, updater) {
+        // Simulate Tab A persisting a Retry-After deadline right before Tab B's claim runs.
+        if (!injectedCooldown) {
+          injectedCooldown = true;
+          await base.updateOutboxIf(
+            id,
+            () => true,
+            (cur) => ({ ...cur, status: "pending", nextRetryAt: Date.now() + 60_000 }),
+          );
+        }
+        return base.updateOutboxIf(id, predicate, updater);
+      },
+    };
+
+    const fetchMock = vi.fn(async () => jsonResp({ ok: true }, 200));
+    const outbox = new OfflineOutbox(racingStorage, { fetchImpl: fetchMock });
+    await outbox.init();
+    await outbox.enqueue({ method: "POST", path: "/api/rate-limited", label: "Rate limited" });
+    await outbox.flush();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    const persisted = await base.listOutbox();
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].status).toBe("pending");
+    expect(persisted[0].nextRetryAt).toBeGreaterThan(Date.now());
+    outbox.destroy();
+  });
 });
 
 describe("IndexedDB storage & Cloudflare Access error normalization", () => {
