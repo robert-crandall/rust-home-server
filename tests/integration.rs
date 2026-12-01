@@ -2203,6 +2203,9 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
                     async move {
                         let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
                         let mode = body["mode"].as_str().unwrap_or("ok");
+                        if mode == "slow_ok" {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
                         let status = match mode {
                             "conflict" => axum::http::StatusCode::CONFLICT,
                             "rate_limit" => axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -2396,7 +2399,7 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
             .unwrap();
     assert_eq!(csrf_rows, 0);
 
-    // 7. Mismatched X-Expected-User-Id rejects with 401 before executing handler or inserting a key.
+    // 7. Mismatched X-Expected-User-Id rejects with 409 + x-user-mismatch before running handler.
     let wrong_user_calls_before = calls.load(Ordering::SeqCst);
     let wrong_user_resp = user_b
         .post(format!("{base_url}/api/test-items"))
@@ -2406,8 +2409,67 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
         .send()
         .await
         .unwrap();
-    assert_eq!(wrong_user_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(wrong_user_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        wrong_user_resp
+            .headers()
+            .get("x-user-mismatch")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
     assert_eq!(calls.load(Ordering::SeqCst), wrong_user_calls_before);
+
+    // 8. Client disconnect mid-flight still finishes the spawned handler and caches the receipt.
+    let calls_before_drop = calls.load(Ordering::SeqCst);
+    let key_drop = "mut-key-disconnect";
+    let drop_res = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_drop)
+        .timeout(Duration::from_millis(25))
+        .json(&json!({ "mode": "slow_ok", "title": "Dropped socket" }))
+        .send()
+        .await;
+    assert!(
+        drop_res.is_err(),
+        "client should time out before slow handler completes"
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let retry_after_drop = user_a
+        .post(format!("{base_url}/api/test-items"))
+        .header("Idempotency-Key", key_drop)
+        .json(&json!({ "mode": "slow_ok", "title": "Dropped socket" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry_after_drop.status(), StatusCode::CREATED);
+    assert_eq!(
+        retry_after_drop
+            .headers()
+            .get("idempotency-replayed")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_drop + 1);
+
+    // 9. GET /api/auth/reauth redirects back to / without following redirects.
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let reauth_resp = no_redirect
+        .get(format!("{base_url}/api/auth/reauth"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reauth_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        reauth_resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/")
+    );
 
     tdb.teardown().await;
 }

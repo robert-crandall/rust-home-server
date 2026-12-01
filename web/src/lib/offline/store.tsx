@@ -50,18 +50,33 @@ const SYNCING_DEBOUNCE_MS = 250;
 const OfflineContext = createContext<OfflineStore>();
 
 // Optional module-level SW update hook wired by sw-register in production.
-let swUpdateListener: (() => void) | null = null;
+const swUpdateListeners = new Set<() => void>();
 let swApplyUpdateFn: (() => void) | null = null;
 let swUpdatePending = false;
 
 export function notifySwUpdateReady(applyFn: () => void): void {
   swApplyUpdateFn = applyFn;
   swUpdatePending = true;
-  swUpdateListener?.();
+  for (const listener of swUpdateListeners) {
+    listener();
+  }
+}
+
+export function subscribeSwUpdate(listener: () => void): () => void {
+  swUpdateListeners.add(listener);
+  return () => swUpdateListeners.delete(listener);
+}
+
+export function isSwUpdateReady(): boolean {
+  return swUpdatePending;
+}
+
+export function triggerSwUpdate(): void {
+  swApplyUpdateFn?.();
 }
 
 export function resetSwUpdateStateForTests(): void {
-  swUpdateListener = null;
+  swUpdateListeners.clear();
   swApplyUpdateFn = null;
   swUpdatePending = false;
 }
@@ -71,6 +86,7 @@ export function OfflineProvider(props: {
   verified: boolean;
   cfAccessExpired?: boolean;
   onUnauthorized?: () => void;
+  onUserMismatch?: () => void;
   onCloudflareAccessExpired?: () => void;
   children: JSX.Element;
 }) {
@@ -97,8 +113,8 @@ export function OfflineProvider(props: {
   let initPromise: Promise<void> | null = null;
   let syncingTimer: ReturnType<typeof setTimeout> | null = null;
   let activeGeneration = 0;
-  let isVerified = props.verified;
-  let isCfAccessExpired = Boolean(props.cfAccessExpired);
+  let isVerified = false;
+  let isCfAccessExpired = false;
 
   const syncedListeners = new Set<(item: OutboxItem, response: Response) => void>();
   const discardedListeners = new Set<(item: OutboxItem) => void>();
@@ -133,9 +149,10 @@ export function OfflineProvider(props: {
 
   function teardownInstances() {
     clearSyncingTimer();
+    cacheInstance?.dispose();
+    cacheInstance = null;
     outboxInstance?.destroy();
     outboxInstance = null;
-    cacheInstance = null;
     storage?.close();
     storage = null;
   }
@@ -161,6 +178,7 @@ export function OfflineProvider(props: {
       setDegradedStorage(opened.degraded);
 
       const outbox = new OfflineOutbox(opened, {
+        canSend: () => isVerified && !isCfAccessExpired,
         onSnapshot: (snap) => {
           if (gen === activeGeneration) applySnapshot(snap);
         },
@@ -176,6 +194,9 @@ export function OfflineProvider(props: {
         },
         onUnauthorized: () => {
           props.onUnauthorized?.();
+        },
+        onUserMismatch: () => {
+          props.onUserMismatch?.();
         },
         onCloudflareAccessExpired: () => {
           props.onCloudflareAccessExpired?.();
@@ -225,7 +246,7 @@ export function OfflineProvider(props: {
   );
 
   onSettled(() => {
-    swUpdateListener = () => setSwUpdateReady(true);
+    const unsubscribeSw = subscribeSwUpdate(() => setSwUpdateReady(true));
     if (swUpdatePending) {
       setSwUpdateReady(true);
     }
@@ -258,7 +279,7 @@ export function OfflineProvider(props: {
 
     return () => {
       activeGeneration += 1;
-      swUpdateListener = null;
+      unsubscribeSw();
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
       document.removeEventListener("visibilitychange", onVisibility);

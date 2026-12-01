@@ -24,18 +24,22 @@ export function OfflineStatusBar() {
   const summaryText = () => {
     const pending = offline.pendingCount();
     const attention = offline.attentionCount();
+    const degraded = offline.degradedStorage();
     if (needsReauth()) {
       return pending > 0
-        ? `Session expired - sign in again to sync ${pending} saved ${pending === 1 ? "change" : "changes"}.`
+        ? `Session expired - sign in again to sync ${pending} ${degraded ? "unsaved in-memory" : "saved"} ${pending === 1 ? "change" : "changes"}.`
         : "Session expired - sign in again to reconnect.";
     }
     if (attention > 0) {
       return `${attention} ${attention === 1 ? "change needs" : "changes need"} attention.`;
     }
     if (!offline.online()) {
-      return pending > 0
-        ? `Offline - ${pending} ${pending === 1 ? "change" : "changes"} saved on this device.`
-        : "Offline - viewing cached data.";
+      if (pending > 0) {
+        return degraded
+          ? `Offline - ${pending} ${pending === 1 ? "change" : "changes"} held in temporary memory (keep this tab open).`
+          : `Offline - ${pending} ${pending === 1 ? "change" : "changes"} saved on this device.`;
+      }
+      return "Offline - viewing cached data.";
     }
     if (offline.showSyncing()) {
       return pending > 0
@@ -48,12 +52,13 @@ export function OfflineStatusBar() {
     if (offline.swUpdateReady()) {
       return "A newer version of the app is ready.";
     }
-    return "Offline storage is limited in this browser session.";
+    return "Offline storage is unavailable - changes stay in memory only while this tab is open.";
   };
 
   const alertTone = () => {
-    if (needsReauth() || offline.attentionCount() > 0) return "alert-warning";
-    if (!offline.online() || offline.degradedStorage()) return "alert-info";
+    if (needsReauth() || offline.attentionCount() > 0 || offline.degradedStorage()) {
+      return "alert-warning";
+    }
     return "alert-info";
   };
 
@@ -68,11 +73,20 @@ export function OfflineStatusBar() {
         >
           <span role="status" aria-live="polite" aria-atomic="true">
             {summaryText()}
+            <Show
+              when={
+                offline.degradedStorage() &&
+                (needsReauth() || offline.attentionCount() > 0 || offline.pendingCount() > 0)
+              }
+            >
+              {" "}
+              (Temporary memory only - closing this tab will lose unsynced changes.)
+            </Show>
           </span>
 
           <div class="flex flex-wrap items-center gap-2">
             <Show when={needsReauth()}>
-              <a href="/cdn-cgi/access/login" class="btn btn-primary btn-xs">
+              <a href="/api/auth/reauth" class="btn btn-primary btn-xs">
                 Sign in again
               </a>
             </Show>

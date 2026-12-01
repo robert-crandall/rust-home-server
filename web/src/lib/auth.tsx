@@ -159,7 +159,9 @@ export function AuthProvider(props: { children: JSX.Element }) {
   function handleUnauthorized(fromBroadcast = false) {
     authGeneration += 1;
     const prevId = currentUser?.id ?? null;
-    clearAuthSnapshot();
+    if (prevId !== null && readAuthSnapshot()?.user.id === prevId) {
+      clearAuthSnapshot();
+    }
     if (prevId) {
       // Keep the per-user outbox intact on 401 so an expired 30-day session
       // never silently destroys unsynced writes.
@@ -184,7 +186,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   }
 
   async function refreshBootstrap() {
-    const gen = authGeneration;
+    const gen = ++authGeneration;
     const [appRes, meRes] = await Promise.allSettled([
       api.GET("/api/app"),
       api.GET("/api/auth/me"),
@@ -229,9 +231,15 @@ export function AuthProvider(props: { children: JSX.Element }) {
       try {
         authChannel = new BroadcastChannel(AUTH_CHANNEL_NAME);
         authChannel.onmessage = (event: MessageEvent) => {
-          const msg = event.data as { type?: string } | undefined;
+          const msg = event.data as
+            | { type?: string; userId?: string | null }
+            | undefined;
           if (msg?.type === "logout" || msg?.type === "unauthorized") {
-            handleUnauthorized(true);
+            if (currentUser && msg.userId === currentUser.id) {
+              handleUnauthorized(true);
+            } else if (msg.type === "logout" && currentUser) {
+              void refreshBootstrap();
+            }
           }
         };
       } catch {

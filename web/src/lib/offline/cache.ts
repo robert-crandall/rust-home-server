@@ -39,13 +39,20 @@ export class OfflineReadCache {
   private storage: OfflineStorage;
   private getMutationSeq: () => number;
   private requestSeqByKey = new Map<string, number>();
+  private disposed = false;
 
   constructor(storage: OfflineStorage, getMutationSeq: () => number = () => 0) {
     this.storage = storage;
     this.getMutationSeq = getMutationSeq;
   }
 
+  dispose(): void {
+    this.disposed = true;
+    this.requestSeqByKey.clear();
+  }
+
   async get<T>(key: string): Promise<CacheEntry<T> | null> {
+    if (this.disposed) return null;
     try {
       return await this.storage.getCache<T>(key);
     } catch {
@@ -59,6 +66,7 @@ export class OfflineReadCache {
       data,
       cachedAt: Date.now(),
     };
+    if (this.disposed) return entry;
     try {
       await this.storage.putCache(entry);
     } catch {
@@ -108,6 +116,7 @@ export class OfflineReadCache {
     const cachePromise = this.get<T>(key).then((entry) => {
       cachedEntry = entry;
       if (
+        !this.disposed &&
         entry &&
         !deliveredFresh &&
         this.requestSeqByKey.get(key) === reqSeq &&
@@ -133,15 +142,18 @@ export class OfflineReadCache {
 
     await cachePromise;
 
-    const isLatestRequest = this.requestSeqByKey.get(key) === reqSeq;
-    const mutationAdvanced =
-      !options?.allowOverwriteAfterMutation && this.getMutationSeq() !== startMutationSeq;
+    const stillFresh = () =>
+      !this.disposed &&
+      this.requestSeqByKey.get(key) === reqSeq &&
+      (options?.allowOverwriteAfterMutation || this.getMutationSeq() === startMutationSeq);
 
     if (freshResult.data !== undefined && !freshResult.error) {
       deliveredFresh = true;
-      if (isLatestRequest && !mutationAdvanced) {
+      if (stillFresh()) {
         const saved = await this.set(key, freshResult.data);
-        onData(saved.data, { fromCache: false, cachedAt: saved.cachedAt });
+        if (stillFresh()) {
+          onData(saved.data, { fromCache: false, cachedAt: saved.cachedAt });
+        }
         return {
           data: saved.data,
           fromCache: false,

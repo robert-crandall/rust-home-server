@@ -35,6 +35,11 @@ export interface OfflineStorage {
   listOutbox(): Promise<OutboxItem[]>;
   appendOutbox(item: Omit<OutboxItem, "seq">): Promise<OutboxItem>;
   putOutbox(item: OutboxItem): Promise<void>;
+  updateOutboxIf(
+    id: string,
+    predicate: (current: OutboxItem) => boolean,
+    updater: (current: OutboxItem) => OutboxItem,
+  ): Promise<OutboxItem | null>;
   deleteOutbox(id: string): Promise<void>;
   clearOutbox(): Promise<void>;
   close(): void;
@@ -146,6 +151,19 @@ export class MemoryOfflineStorage implements OfflineStorage {
     getMemoryBucket(this.userId).outbox.set(item.id, cloneSerializable(item));
   }
 
+  async updateOutboxIf(
+    id: string,
+    predicate: (current: OutboxItem) => boolean,
+    updater: (current: OutboxItem) => OutboxItem,
+  ): Promise<OutboxItem | null> {
+    const bucket = getMemoryBucket(this.userId).outbox;
+    const current = bucket.get(id);
+    if (!current || !predicate(current)) return null;
+    const next = cloneSerializable(updater(cloneSerializable(current)));
+    bucket.set(id, next);
+    return cloneSerializable(next);
+  }
+
   async deleteOutbox(id: string): Promise<void> {
     getMemoryBucket(this.userId).outbox.delete(id);
   }
@@ -253,6 +271,7 @@ class IdbOfflineStorage implements OfflineStorage {
   readonly userId: string;
   readonly degraded = false;
   private db: IDBDatabase | null;
+  private closed = false;
 
   constructor(userId: string, db: IDBDatabase) {
     this.userId = userId;
@@ -260,8 +279,16 @@ class IdbOfflineStorage implements OfflineStorage {
   }
 
   private async ensureDb(): Promise<IDBDatabase> {
+    if (this.closed) {
+      throw new Error("Offline storage has been closed");
+    }
     if (this.db) return this.db;
     this.db = await openIdb(this.userId);
+    if (this.closed) {
+      this.db.close();
+      this.db = null;
+      throw new Error("Offline storage has been closed");
+    }
     return this.db;
   }
 
@@ -333,6 +360,32 @@ class IdbOfflineStorage implements OfflineStorage {
     await runTx(db, STORE_OUTBOX, "readwrite", (s) => s.put(clean));
   }
 
+  async updateOutboxIf(
+    id: string,
+    predicate: (current: OutboxItem) => boolean,
+    updater: (current: OutboxItem) => OutboxItem,
+  ): Promise<OutboxItem | null> {
+    const db = await this.ensureDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_OUTBOX, "readwrite");
+      const store = tx.objectStore(STORE_OUTBOX);
+      const getReq = store.get(id);
+      let updated: OutboxItem | null = null;
+      getReq.onsuccess = () => {
+        const current = getReq.result as OutboxItem | undefined;
+        if (current && predicate(current)) {
+          updated = cloneSerializable(updater(cloneSerializable(current)));
+          store.put(updated);
+        }
+      };
+      getReq.onerror = () =>
+        reject(getReq.error ?? new Error("IndexedDB outbox read failed"));
+      tx.oncomplete = () => resolve(updated ? cloneSerializable(updated) : null);
+      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB transaction failed"));
+      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+    });
+  }
+
   async deleteOutbox(id: string): Promise<void> {
     const db = await this.ensureDb();
     await runTx(db, STORE_OUTBOX, "readwrite", (s) => s.delete(id));
@@ -344,6 +397,7 @@ class IdbOfflineStorage implements OfflineStorage {
   }
 
   close(): void {
+    this.closed = true;
     this.db?.close();
     this.db = null;
   }

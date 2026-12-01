@@ -187,6 +187,19 @@
         ]
       }
     },
+    "/api/auth/reauth": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "reauth",
+        "responses": {
+          "303": {
+            "description": "Redirect to app root after edge/SSO re-authentication"
+          }
+        }
+      }
+    },
     "/api/auth/register": {
       "post": {
         "tags": [

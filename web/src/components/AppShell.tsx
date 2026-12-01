@@ -16,6 +16,7 @@ export function AppShell(props: { user: User }) {
       verified={auth.verified()}
       cfAccessExpired={auth.cfAccessExpired()}
       onUnauthorized={() => auth.markUnauthorized()}
+      onUserMismatch={() => void auth.revalidate()}
       onCloudflareAccessExpired={() => auth.markCfAccessExpired()}
     >
       <ToastProvider>
@@ -45,13 +46,17 @@ function AppShellContent(props: { user: User }) {
     }
   }
 
-  function handleLogoutClick() {
+  async function handleLogoutClick() {
     setLogoutError(null);
-    if (unsyncedCount() > 0) {
+    const outbox = offline.outbox();
+    await outbox?.reloadFromStorage();
+    const snap = outbox?.getSnapshot();
+    const durableUnsynced = (snap?.pendingCount ?? 0) + (snap?.attentionCount ?? 0);
+    if (durableUnsynced > 0) {
       setConfirmLogout(true);
       return;
     }
-    void performLogout();
+    await performLogout();
   }
 
   const displayName = () => props.user.name || props.user.email;
@@ -124,7 +129,7 @@ function AppShellContent(props: { user: User }) {
               type="button"
               class="btn btn-outline btn-sm"
               disabled={!offline.ready()}
-              onClick={handleLogoutClick}
+              onClick={() => void handleLogoutClick()}
             >
               Sign out
             </button>

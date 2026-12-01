@@ -157,7 +157,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
     await waitFor(() => {
       const section = host.querySelector('section[aria-label="Sync status"]');
       expect(section?.textContent).toContain("Session expired");
-      expect(section?.querySelector('a[href="/cdn-cgi/access/login"]')).not.toBeNull();
+      expect(section?.querySelector('a[href="/api/auth/reauth"]')).not.toBeNull();
     });
     expect(host.querySelector("h1")?.textContent).toBe("Ready for Rust Home Server");
   });

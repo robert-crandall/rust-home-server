@@ -1,4 +1,4 @@
-use axum::body::{Body, Bytes, to_bytes};
+use axum::body::{Body, Bytes, HttpBody as _, to_bytes};
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, RETRY_AFTER};
 use axum::http::{HeaderValue, Method, StatusCode};
@@ -13,7 +13,9 @@ use crate::routes::{ApiError, AppState};
 
 pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 pub const IDEMPOTENCY_REPLAYED_HEADER: &str = "idempotency-replayed";
+pub const IDEMPOTENCY_COMMITTED_UNCACHED_HEADER: &str = "idempotency-committed-uncached";
 pub const EXPECTED_USER_ID_HEADER: &str = "x-expected-user-id";
+pub const USER_MISMATCH_HEADER: &str = "x-user-mismatch";
 const MAX_KEY_LEN: usize = 128;
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
@@ -174,6 +176,16 @@ pub async fn idempotency_middleware(
         return next.run(req).await;
     }
 
+    // Skip buffering multipart uploads (which can exceed the JSON body limit).
+    if req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/"))
+    {
+        return next.run(req).await;
+    }
+
     let raw_key = match req.headers().get(IDEMPOTENCY_KEY_HEADER) {
         Some(value) => match value.to_str() {
             Ok(s) => s.to_string(),
@@ -218,7 +230,13 @@ pub async fn idempotency_middleware(
     if let Some(expected) = expected_user_id
         && expected != user.id
     {
-        return ApiError::unauthorized("active session does not match queued user").into_response();
+        let mut resp =
+            ApiError::conflict("active session does not match queued user").into_response();
+        resp.headers_mut().insert(
+            HeaderName::from_static(USER_MISMATCH_HEADER),
+            HeaderValue::from_static("1"),
+        );
+        return resp;
     }
 
     let body_bytes: Bytes = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
@@ -312,13 +330,23 @@ pub async fn idempotency_middleware(
             return in_progress_response();
         };
         if code_raw == COMMITTED_UNCACHED_SENTINEL {
-            return (
-                StatusCode::CONFLICT,
-                axum::Json(crate::routes::ErrorBody {
-                    error: "request already completed; refresh to view updated state".to_string(),
-                }),
+            let mut resp = (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({
+                    "committed": true,
+                    "replayed": true
+                })),
             )
                 .into_response();
+            resp.headers_mut().insert(
+                HeaderName::from_static(IDEMPOTENCY_REPLAYED_HEADER),
+                HeaderValue::from_static("true"),
+            );
+            resp.headers_mut().insert(
+                HeaderName::from_static(IDEMPOTENCY_COMMITTED_UNCACHED_HEADER),
+                HeaderValue::from_static("true"),
+            );
+            return resp;
         }
         let status = StatusCode::from_u16(code_raw as u16).unwrap_or(StatusCode::OK);
         let mut resp = (status, row.response_body.unwrap_or_default()).into_response();
@@ -335,51 +363,37 @@ pub async fn idempotency_middleware(
     }
 
     let rebuilt_req = Request::from_parts(parts, Body::from(body_bytes));
-    let response = next.run(rebuilt_req).await;
-    let status = response.status();
+    let pool = state.pool.clone();
+    let user_id = user.id;
 
-    if !should_cache_status(status) {
-        release_claim(&state.pool, user.id, &key, claim_token).await;
-        return response;
-    }
+    // Detach execution after claiming the key so a client disconnect mid-flight cannot
+    // cancel the handler before storing the receipt or releasing the claim.
+    let task = tokio::spawn(async move {
+        let response = next.run(rebuilt_req).await;
+        let status = response.status();
 
-    let (resp_parts, resp_body) = response.into_parts();
-    if let Some(len) = resp_parts
-        .headers
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
-        && len > MAX_RESPONSE_BODY_BYTES
-    {
-        let _ = store_response_fenced(
-            &state.pool,
-            user.id,
-            &key,
-            claim_token,
-            COMMITTED_UNCACHED_SENTINEL,
-            None,
-            &[],
-        )
-        .await;
-        return Response::from_parts(resp_parts, resp_body);
-    }
+        if !should_cache_status(status) {
+            release_claim(&pool, user_id, &key, claim_token).await;
+            return response;
+        }
 
-    let content_type = resp_parts
-        .headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
+        let (resp_parts, resp_body) = response.into_parts();
+        let header_len = resp_parts
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok());
+        let hint = resp_body.size_hint();
+        let too_large_or_unbounded = header_len.is_some_and(|n| n > MAX_RESPONSE_BODY_BYTES)
+            || hint.lower() > MAX_RESPONSE_BODY_BYTES as u64
+            || hint
+                .upper()
+                .is_none_or(|u| u > MAX_RESPONSE_BODY_BYTES as u64);
 
-    let resp_bytes = match to_bytes(resp_body, MAX_RESPONSE_BODY_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::warn!(
-                ?err,
-                "idempotency response exceeded cache limit; recording committed sentinel"
-            );
+        if too_large_or_unbounded {
             let _ = store_response_fenced(
-                &state.pool,
-                user.id,
+                &pool,
+                user_id,
                 &key,
                 claim_token,
                 COMMITTED_UNCACHED_SENTINEL,
@@ -387,25 +401,60 @@ pub async fn idempotency_middleware(
                 &[],
             )
             .await;
-            return (status, Body::empty()).into_response();
+            return Response::from_parts(resp_parts, resp_body);
         }
-    };
 
-    if store_response_fenced(
-        &state.pool,
-        user.id,
-        &key,
-        claim_token,
-        status.as_u16() as i16,
-        content_type.as_deref(),
-        resp_bytes.as_ref(),
-    )
-    .await
-    {
-        prune_expired(&state.pool).await;
+        let content_type = resp_parts
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+
+        let resp_bytes = match to_bytes(resp_body, MAX_RESPONSE_BODY_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    "idempotency response exceeded cache limit; recording committed sentinel"
+                );
+                let _ = store_response_fenced(
+                    &pool,
+                    user_id,
+                    &key,
+                    claim_token,
+                    COMMITTED_UNCACHED_SENTINEL,
+                    None,
+                    &[],
+                )
+                .await;
+                return (status, Body::empty()).into_response();
+            }
+        };
+
+        if store_response_fenced(
+            &pool,
+            user_id,
+            &key,
+            claim_token,
+            status.as_u16() as i16,
+            content_type.as_deref(),
+            resp_bytes.as_ref(),
+        )
+        .await
+        {
+            prune_expired(&pool).await;
+        }
+
+        Response::from_parts(resp_parts, Body::from(resp_bytes))
+    });
+
+    match task.await {
+        Ok(resp) => resp,
+        Err(err) => {
+            tracing::error!(?err, "idempotent request handler task panicked");
+            ApiError::internal("request handler failed").into_response()
+        }
     }
-
-    Response::from_parts(resp_parts, Body::from(resp_bytes))
 }
 
 #[cfg(test)]

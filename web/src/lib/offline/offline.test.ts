@@ -324,6 +324,121 @@ describe("offline ordered lane outbox", () => {
     expect(outbox.getSnapshot().items).toEqual([]);
     outbox.destroy();
   });
+
+  it("aborts in-flight fetch on destroy without sending follow-up items or losing persisted work", async () => {
+    const storage = new MemoryOfflineStorage("user-abort", false);
+    const seenPaths: string[] = [];
+    let observedSignal: AbortSignal | undefined;
+
+    const outbox = new OfflineOutbox(storage, {
+      fetchImpl: (input, init) => {
+        const url = new URL(String(input), "http://localhost");
+        seenPaths.push(url.pathname);
+        observedSignal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+    });
+    await outbox.init();
+
+    await outbox.enqueue({ method: "POST", path: "/api/one", label: "One" });
+    await outbox.enqueue({ method: "POST", path: "/api/two", label: "Two" });
+    const flushPromise = outbox.flush();
+    await new Promise((r) => setTimeout(r, 10));
+
+    outbox.destroy();
+    await flushPromise;
+
+    expect(observedSignal?.aborted).toBe(true);
+    expect(seenPaths).toEqual(["/api/one"]);
+    // Both items remain persisted for recovery in storage.
+    expect(await storage.listOutbox()).toHaveLength(2);
+  });
+
+  it("honors Retry-After delays (numeric and HTTP-date) while preserving Idempotency-Key", async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = new MemoryOfflineStorage("user-retry-after", false);
+      const seenKeys: string[] = [];
+      let call = 0;
+
+      const outbox = new OfflineOutbox(storage, {
+        fetchImpl: async (_input, init) => {
+          call += 1;
+          seenKeys.push(new Headers(init?.headers).get("Idempotency-Key") ?? "");
+          if (call === 1) {
+            return jsonResp({ error: "slow down" }, 429, { "Retry-After": "2" });
+          }
+          if (call === 2) {
+            const targetDate = new Date(Date.now() + 3000).toUTCString();
+            return jsonResp({ error: "busy" }, 503, { "Retry-After": targetDate });
+          }
+          return jsonResp({ ok: true }, 200);
+        },
+      });
+      await outbox.init();
+
+      await outbox.enqueue({ method: "POST", path: "/api/tasks", label: "Rate limited" });
+      await outbox.flush();
+      expect(call).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(1900);
+      expect(call).toBe(1);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(call).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(call).toBe(3);
+      expect(seenKeys[0]).toBe(seenKeys[1]);
+      expect(seenKeys[1]).toBe(seenKeys[2]);
+      expect(outbox.getSnapshot().items).toEqual([]);
+      outbox.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("coordinates two tabs sharing storage so stale Retry cannot resurrect completed work", async () => {
+    const storageA = new MemoryOfflineStorage("shared-user", false);
+    const storageB = new MemoryOfflineStorage("shared-user", false);
+    const calls: string[] = [];
+    let shouldFail = true;
+
+    const makeFetch = () => async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      calls.push(url.pathname);
+      if (shouldFail) return jsonResp({ error: "conflict" }, 409);
+      return jsonResp({ ok: true }, 200);
+    };
+
+    const tabA = new OfflineOutbox(storageA, { fetchImpl: makeFetch() });
+    const tabB = new OfflineOutbox(storageB, { fetchImpl: makeFetch() });
+    await tabA.init();
+    await tabB.init();
+
+    const item = await tabA.enqueue({ lane: "task:1", method: "PATCH", path: "/api/tasks/1", label: "Edit" });
+    await tabA.flush();
+    await tabB.reloadFromStorage();
+    expect(tabA.getSnapshot().items[0].status).toBe("conflict");
+    expect(tabB.getSnapshot().items[0].status).toBe("conflict");
+
+    // Tab A retries and succeeds (deleting the item from shared storage).
+    shouldFail = false;
+    await tabA.retryItem(item.id);
+    expect(tabA.getSnapshot().items).toEqual([]);
+
+    // Tab B clicks Retry on its stale snapshot -> transactional update sees item gone and does NOT resend.
+    const callsBeforeStaleRetry = calls.length;
+    await tabB.retryItem(item.id);
+    expect(calls.length).toBe(callsBeforeStaleRetry);
+    expect(tabB.getSnapshot().items).toEqual([]);
+
+    tabA.destroy();
+    tabB.destroy();
+  });
 });
 
 describe("IndexedDB storage & Cloudflare Access error normalization", () => {
