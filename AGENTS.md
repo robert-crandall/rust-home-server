@@ -14,7 +14,8 @@ Guidance for AI coding agents working in `robert-crandall/rust-home-server`.
 
 - Registration defaults to first-account-only (`ALLOW_OPEN_REGISTRATION=false`, enforced under a Postgres transaction advisory lock); set `ALLOW_OPEN_REGISTRATION=true` for multi-user apps where each user registers their own account.
 - Browser mutations (`/api/...` unsafe methods) are protected by `HttpOnly; SameSite=Lax` cookies plus `Sec-Fetch-Site` / `Origin` CSRF checks in `src/auth.rs`.
-- Bearer token callers (`Authorization: Bearer pat_<uuid>_<secret>`) bypass cookie fallback completely: if an `Authorization` header is present, cookies are never consulted.
+- Bearer token callers (`Authorization: Bearer pat_<uuid>_<secret>`) bypass cookie and edge-auth fallback completely: if an `Authorization` header is present, cookies and proxy/CF headers are never consulted.
+- Optional trusted reverse-proxy `forward_auth` (`FORWARD_AUTH_SECRET`, >= 32 printable ASCII chars, mutually exclusive with `CF_ACCESS_*`) authenticates browser requests via `X-Forward-Auth-Secret` + `X-Auth-Request-Email` using the same `lower(email)` user provisioning path as Cloudflare Access so `users.id` is portable across both modes. When enabled, local password auth is disabled and browser sessions fail closed without valid proxy headers.
 
 ## Single-Source-of-Truth API Contract
 

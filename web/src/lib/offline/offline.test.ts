@@ -964,7 +964,7 @@ describe("IndexedDB storage & Cloudflare Access error normalization", () => {
       params: { path: { id: "tok-1" } },
     });
     expect(Boolean(error)).toBe(true);
-    expect(error?.error).toContain("Cloudflare Access");
+    expect(error?.error).toContain("Session expired");
     expect(isCloudflareAccessRedirect(response)).toBe(true);
     vi.restoreAllMocks();
   });

@@ -9,6 +9,21 @@ pub struct CfAccessConfig {
     pub aud: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct ForwardAuthConfig {
+    pub secret: String,
+}
+
+impl std::fmt::Debug for ForwardAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForwardAuthConfig")
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+const MIN_FORWARD_AUTH_SECRET_LEN: usize = 32;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub database_url: String,
@@ -16,6 +31,7 @@ pub struct Config {
     pub secure_cookies: bool,
     pub allow_open_registration: bool,
     pub cf_access: Option<CfAccessConfig>,
+    pub forward_auth: Option<ForwardAuthConfig>,
     pub household_users_file: Option<PathBuf>,
 }
 
@@ -105,6 +121,36 @@ impl Config {
             }
         };
 
+        let forward_auth = match vars
+            .get("FORWARD_AUTH_SECRET")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+        {
+            Some(secret) => {
+                if secret.len() < MIN_FORWARD_AUTH_SECRET_LEN {
+                    return Err(format!(
+                        "FORWARD_AUTH_SECRET must be at least {MIN_FORWARD_AUTH_SECRET_LEN} characters"
+                    ));
+                }
+                if !secret.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(
+                        "FORWARD_AUTH_SECRET must contain only printable ASCII characters without spaces"
+                            .to_string(),
+                    );
+                }
+                Some(ForwardAuthConfig {
+                    secret: secret.to_string(),
+                })
+            }
+            None => None,
+        };
+
+        if cf_access.is_some() && forward_auth.is_some() {
+            return Err(
+                "CF_ACCESS_* and FORWARD_AUTH_SECRET cannot both be configured".to_string(),
+            );
+        }
+
         let household_users_file = vars
             .get("HOUSEHOLD_USERS_FILE")
             .map(|v| v.trim())
@@ -117,6 +163,7 @@ impl Config {
             secure_cookies,
             allow_open_registration,
             cf_access,
+            forward_auth,
             household_users_file,
         })
     }
@@ -248,5 +295,49 @@ mod tests {
             Config::from_map(&vars).unwrap().household_users_file,
             Some(PathBuf::from("/etc/household/users.yaml"))
         );
+    }
+
+    #[test]
+    fn validates_forward_auth_config_and_mutual_exclusion() {
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "DATABASE_URL".into(),
+            "postgres://localhost/rust_home_server".into(),
+        );
+        assert_eq!(Config::from_map(&vars).unwrap().forward_auth, None);
+
+        // Too short
+        vars.insert("FORWARD_AUTH_SECRET".into(), "short-secret".into());
+        assert!(Config::from_map(&vars).is_err());
+
+        // Contains whitespace
+        vars.insert(
+            "FORWARD_AUTH_SECRET".into(),
+            "a".repeat(16) + " " + &"b".repeat(16),
+        );
+        assert!(Config::from_map(&vars).is_err());
+
+        // Valid secret
+        let valid_secret = "s".repeat(32);
+        vars.insert("FORWARD_AUTH_SECRET".into(), valid_secret.clone());
+        let cfg = Config::from_map(&vars).unwrap();
+        assert_eq!(
+            cfg.forward_auth,
+            Some(ForwardAuthConfig {
+                secret: valid_secret.clone(),
+            })
+        );
+        assert!(
+            !format!("{:?}", cfg.forward_auth).contains(&valid_secret),
+            "Debug formatting must redact secret"
+        );
+
+        // Mutually exclusive with CF_ACCESS_*
+        vars.insert(
+            "CF_ACCESS_TEAM_DOMAIN".into(),
+            "https://example.cloudflareaccess.com".into(),
+        );
+        vars.insert("CF_ACCESS_AUD".into(), "aud-tag-123".into());
+        assert!(Config::from_map(&vars).is_err());
     }
 }

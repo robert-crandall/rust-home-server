@@ -45,7 +45,9 @@ export function shouldBypassPath(pathname: string): boolean {
     pathname.startsWith("/api/") ||
     pathname === "/healthz" ||
     pathname === "/sw.js" ||
-    pathname.startsWith("/cdn-cgi/")
+    pathname.startsWith("/cdn-cgi/") ||
+    pathname === "/oauth2" ||
+    pathname.startsWith("/oauth2/")
   );
 }
 

@@ -180,6 +180,7 @@ export interface components {
         };
         AppInfo: {
             cloudflareAccessEnabled: boolean;
+            forwardAuthEnabled?: boolean;
             registrationOpen: boolean;
         };
         CreateTokenRequest: {

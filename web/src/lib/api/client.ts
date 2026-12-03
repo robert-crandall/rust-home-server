@@ -23,7 +23,7 @@ api.use({
     if (isCloudflareAccessRedirect(response)) {
       return new Response(
         JSON.stringify({
-          error: "Session expired behind Cloudflare Access. Sign in again to continue.",
+          error: "Session expired. Sign in again to continue.",
         }),
         {
           status: 503,

@@ -21,7 +21,7 @@ use url::Url;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::config::CfAccessConfig;
+use crate::config::{CfAccessConfig, ForwardAuthConfig};
 use crate::routes::{ApiError, AppState};
 
 pub const SESSION_COOKIE_NAME: &str = "rust_home_server_session";
@@ -29,6 +29,8 @@ pub const SESSION_TTL_DAYS: i64 = 30;
 pub const SESSION_RENEW_THRESHOLD_DAYS: i64 = 15;
 const CF_ACCESS_JWT_HEADER: &str = "cf-access-jwt-assertion";
 const CF_ACCESS_COOKIE_NAME: &str = "CF_Authorization";
+const FORWARD_AUTH_EMAIL_HEADER: &str = "x-auth-request-email";
+const FORWARD_AUTH_SECRET_HEADER: &str = "x-forward-auth-secret";
 const CF_JWKS_TTL: StdDuration = StdDuration::from_secs(3600);
 const CF_JWKS_REFRESH_COOLDOWN: StdDuration = StdDuration::from_secs(30);
 const CF_JWKS_FETCH_TIMEOUT: StdDuration = StdDuration::from_secs(10);
@@ -441,6 +443,101 @@ fn verify_cf_access_jwt(
         .map_err(|_| ApiError::unauthorized("Cloudflare Access token has invalid email"))
 }
 
+#[derive(Clone)]
+pub struct ForwardAuth {
+    secret_hash: [u8; 32],
+}
+
+impl ForwardAuth {
+    pub fn new(config: ForwardAuthConfig) -> Self {
+        Self {
+            secret_hash: Sha256::digest(config.secret.as_bytes()).into(),
+        }
+    }
+
+    pub fn verify_headers(&self, headers: &HeaderMap) -> Result<String, ApiError> {
+        let secret_val =
+            single_header_str(headers, FORWARD_AUTH_SECRET_HEADER).ok_or_else(|| {
+                ApiError::unauthorized("missing or invalid trusted proxy credentials")
+            })?;
+        let candidate_hash: [u8; 32] = Sha256::digest(secret_val.as_bytes()).into();
+        if candidate_hash.ct_eq(&self.secret_hash).unwrap_u8() != 1 {
+            return Err(ApiError::unauthorized("invalid trusted proxy credentials"));
+        }
+
+        let raw_email = single_header_str(headers, FORWARD_AUTH_EMAIL_HEADER)
+            .ok_or_else(|| ApiError::unauthorized("missing or invalid trusted proxy identity"))?;
+        normalize_and_validate_email(raw_email)
+            .map_err(|_| ApiError::unauthorized("trusted proxy identity has invalid email"))
+    }
+}
+
+fn single_header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    first.to_str().ok().filter(|s| !s.is_empty())
+}
+
+async fn find_or_provision_edge_user(state: &AppState, email: &str) -> Result<User, ApiError> {
+    if let Some(existing) = sqlx::query_as::<_, User>(
+        "SELECT id, email, name, created_at FROM users WHERE lower(email) = $1",
+    )
+    .bind(email)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| {
+        tracing::error!(?err, "failed to look up external auth user");
+        ApiError::internal("failed to verify user")
+    })? {
+        return Ok(existing);
+    }
+
+    let household_name = match &state.household {
+        Some(h) => h.display_name_for_async(email.to_string()).await,
+        None => None,
+    };
+    let name = normalize_display_name(household_name.as_deref(), email)?;
+    if let Some(created) = sqlx::query_as::<_, User>(
+        "INSERT INTO users (email, password_hash, name)
+         VALUES ($1, NULL, $2)
+         ON CONFLICT (lower(email)) DO NOTHING
+         RETURNING id, email, name, created_at",
+    )
+    .bind(email)
+    .bind(&name)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| {
+        tracing::error!(?err, "failed to provision external auth user");
+        ApiError::internal("failed to provision user")
+    })? {
+        return Ok(created);
+    }
+
+    sqlx::query_as::<_, User>(
+        "SELECT id, email, name, created_at FROM users WHERE lower(email) = $1",
+    )
+    .bind(email)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|err| {
+        tracing::error!(?err, "failed to reload external auth user after conflict");
+        ApiError::internal("failed to verify user")
+    })
+}
+
+async fn authenticate_forward_auth(
+    state: &AppState,
+    fa: &ForwardAuth,
+    headers: &HeaderMap,
+) -> Result<User, ApiError> {
+    let email = fa.verify_headers(headers)?;
+    find_or_provision_edge_user(state, &email).await
+}
+
 async fn authenticate_cf_access(
     state: &AppState,
     cf: &CfAccessAuth,
@@ -464,54 +561,7 @@ async fn authenticate_cf_access(
         .await?;
     let email = verify_cf_access_jwt(token, &jwks, &cf.config.team_domain, &cf.config.aud)?;
 
-    if let Some(existing) = sqlx::query_as::<_, User>(
-        "SELECT id, email, name, created_at FROM users WHERE lower(email) = $1",
-    )
-    .bind(&email)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|err| {
-        tracing::error!(?err, "failed to look up Cloudflare Access user");
-        ApiError::internal("failed to verify user")
-    })? {
-        return Ok(existing);
-    }
-
-    let household_name = match &state.household {
-        Some(h) => h.display_name_for_async(email.clone()).await,
-        None => None,
-    };
-    let name = normalize_display_name(household_name.as_deref(), &email)?;
-    if let Some(created) = sqlx::query_as::<_, User>(
-        "INSERT INTO users (email, password_hash, name)
-         VALUES ($1, NULL, $2)
-         ON CONFLICT (lower(email)) DO NOTHING
-         RETURNING id, email, name, created_at",
-    )
-    .bind(&email)
-    .bind(&name)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|err| {
-        tracing::error!(?err, "failed to provision Cloudflare Access user");
-        ApiError::internal("failed to provision user")
-    })? {
-        return Ok(created);
-    }
-
-    sqlx::query_as::<_, User>(
-        "SELECT id, email, name, created_at FROM users WHERE lower(email) = $1",
-    )
-    .bind(&email)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(|err| {
-        tracing::error!(
-            ?err,
-            "failed to reload Cloudflare Access user after conflict"
-        );
-        ApiError::internal("failed to verify user")
-    })
+    find_or_provision_edge_user(state, &email).await
 }
 
 pub async fn create_session(pool: &PgPool, user_id: Uuid) -> Result<String, ApiError> {
@@ -748,7 +798,9 @@ async fn authenticate_bearer_token(
 }
 
 async fn authenticate_browser_user(state: &AppState, parts: &mut Parts) -> Result<User, ApiError> {
-    let user = if let Some(cf) = &state.cf_access
+    let user = if let Some(fa) = &state.forward_auth {
+        authenticate_forward_auth(state, fa, &parts.headers).await?
+    } else if let Some(cf) = &state.cf_access
         && let Some(token) = extract_cf_access_jwt(&parts.headers)
     {
         authenticate_cf_access(state, cf, &token).await?
@@ -1226,5 +1278,75 @@ mod tests {
             assert!(res.unwrap().find("kid-concurrent").is_some());
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn forward_auth_verify_headers_enforces_secret_and_single_valid_email() {
+        let secret = "a".repeat(32);
+        let fa = ForwardAuth::new(ForwardAuthConfig {
+            secret: secret.clone(),
+        });
+
+        let mut headers = HeaderMap::new();
+        assert!(fa.verify_headers(&headers).is_err());
+
+        headers.insert(
+            "x-auth-request-email",
+            HeaderValue::from_static("Alice@Example.com"),
+        );
+        assert!(
+            fa.verify_headers(&headers).is_err(),
+            "missing secret must fail"
+        );
+
+        headers.insert(
+            "x-forward-auth-secret",
+            HeaderValue::from_static("wrong-secret-0000000000000000000"),
+        );
+        assert!(
+            fa.verify_headers(&headers).is_err(),
+            "wrong secret must fail"
+        );
+
+        headers.insert(
+            "x-forward-auth-secret",
+            HeaderValue::from_str(&secret).unwrap(),
+        );
+        assert_eq!(fa.verify_headers(&headers).unwrap(), "alice@example.com");
+
+        // Duplicate email header must be rejected to prevent header smuggling.
+        headers.append(
+            "x-auth-request-email",
+            HeaderValue::from_static("bob@example.com"),
+        );
+        assert!(fa.verify_headers(&headers).is_err());
+
+        // Duplicate secret header must be rejected.
+        let mut dup_secret = HeaderMap::new();
+        dup_secret.insert(
+            "x-auth-request-email",
+            HeaderValue::from_static("alice@example.com"),
+        );
+        dup_secret.append(
+            "x-forward-auth-secret",
+            HeaderValue::from_str(&secret).unwrap(),
+        );
+        dup_secret.append(
+            "x-forward-auth-secret",
+            HeaderValue::from_str(&secret).unwrap(),
+        );
+        assert!(fa.verify_headers(&dup_secret).is_err());
+
+        // Invalid email format must be rejected.
+        let mut bad_email = HeaderMap::new();
+        bad_email.insert(
+            "x-auth-request-email",
+            HeaderValue::from_static("not-an-email"),
+        );
+        bad_email.insert(
+            "x-forward-auth-secret",
+            HeaderValue::from_str(&secret).unwrap(),
+        );
+        assert!(fa.verify_headers(&bad_email).is_err());
     }
 }

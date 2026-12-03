@@ -18,11 +18,11 @@ use utoipa_axum::routes;
 use uuid::Uuid;
 
 use crate::auth::{
-    ApiToken, AuthenticatedUser, CfAccessAuth, CreatedApiToken, SESSION_COOKIE_NAME, SessionUser,
-    User, build_clear_session_cookie, build_session_cookie, create_session, extract_cf_access_jwt,
-    extract_session_cookie, hash_password, normalize_and_validate_email, normalize_display_name,
-    random_hex_secret, register_user_with_session, security_middleware, sha256_bytes,
-    validate_password, verify_password,
+    ApiToken, AuthenticatedUser, CfAccessAuth, CreatedApiToken, ForwardAuth, SESSION_COOKIE_NAME,
+    SessionUser, User, build_clear_session_cookie, build_session_cookie, create_session,
+    extract_cf_access_jwt, extract_session_cookie, hash_password, normalize_and_validate_email,
+    normalize_display_name, random_hex_secret, register_user_with_session, security_middleware,
+    sha256_bytes, validate_password, verify_password,
 };
 
 use crate::household::HouseholdProfiles;
@@ -33,6 +33,7 @@ pub struct AppState {
     pub secure_cookies: bool,
     pub allow_open_registration: bool,
     pub cf_access: Option<CfAccessAuth>,
+    pub forward_auth: Option<ForwardAuth>,
     pub household: Option<HouseholdProfiles>,
 }
 
@@ -130,6 +131,8 @@ pub struct HealthStatus {
 pub struct AppInfo {
     pub registration_open: bool,
     pub cloudflare_access_enabled: bool,
+    #[serde(default)]
+    pub forward_auth_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -281,7 +284,9 @@ async fn any_user_exists(pool: &PgPool) -> Result<bool, ApiError> {
     )
 )]
 async fn get_app_info(State(state): State<AppState>) -> Result<Json<AppInfo>, ApiError> {
-    let registration_open = if state.allow_open_registration {
+    let registration_open = if state.forward_auth.is_some() {
+        false
+    } else if state.allow_open_registration {
         true
     } else {
         !any_user_exists(&state.pool).await?
@@ -290,6 +295,7 @@ async fn get_app_info(State(state): State<AppState>) -> Result<Json<AppInfo>, Ap
     Ok(Json(AppInfo {
         registration_open,
         cloudflare_access_enabled: state.cf_access.is_some(),
+        forward_auth_enabled: state.forward_auth.is_some(),
     }))
 }
 
@@ -311,6 +317,11 @@ async fn register(
     req_headers: HeaderMap,
     Json(payload): Json<RegisterRequest>,
 ) -> Result<Response, ApiError> {
+    if state.forward_auth.is_some() {
+        return Err(ApiError::conflict(
+            "local authentication is disabled while trusted proxy authentication is enabled",
+        ));
+    }
     if state.cf_access.is_some() && extract_cf_access_jwt(&req_headers).is_some() {
         return Err(ApiError::conflict(
             "local authentication is disabled while Cloudflare Access credentials are present",
@@ -385,6 +396,11 @@ async fn login(
     req_headers: HeaderMap,
     Json(payload): Json<LoginRequest>,
 ) -> Result<Response, ApiError> {
+    if state.forward_auth.is_some() {
+        return Err(ApiError::conflict(
+            "local authentication is disabled while trusted proxy authentication is enabled",
+        ));
+    }
     if state.cf_access.is_some() && extract_cf_access_jwt(&req_headers).is_some() {
         return Err(ApiError::conflict(
             "local authentication is disabled while Cloudflare Access credentials are present",
@@ -469,7 +485,9 @@ async fn logout(
             })?;
     }
 
-    let logout_url = if state.cf_access.is_some() && extract_cf_access_jwt(&req_headers).is_some() {
+    let logout_url = if state.forward_auth.is_some() {
+        Some("/oauth2/sign_out".to_string())
+    } else if state.cf_access.is_some() && extract_cf_access_jwt(&req_headers).is_some() {
         Some("/cdn-cgi/access/logout".to_string())
     } else {
         None
