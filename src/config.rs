@@ -121,28 +121,24 @@ impl Config {
             }
         };
 
-        let forward_auth = match vars
-            .get("FORWARD_AUTH_SECRET")
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty())
-        {
+        let forward_auth = match vars.get("FORWARD_AUTH_SECRET").map(String::as_str) {
+            None | Some("") => None,
             Some(secret) => {
-                if secret.len() < MIN_FORWARD_AUTH_SECRET_LEN {
-                    return Err(format!(
-                        "FORWARD_AUTH_SECRET must be at least {MIN_FORWARD_AUTH_SECRET_LEN} characters"
-                    ));
-                }
                 if !secret.bytes().all(|b| b.is_ascii_graphic()) {
                     return Err(
                         "FORWARD_AUTH_SECRET must contain only printable ASCII characters without spaces"
                             .to_string(),
                     );
                 }
+                if secret.len() < MIN_FORWARD_AUTH_SECRET_LEN {
+                    return Err(format!(
+                        "FORWARD_AUTH_SECRET must be at least {MIN_FORWARD_AUTH_SECRET_LEN} characters"
+                    ));
+                }
                 Some(ForwardAuthConfig {
                     secret: secret.to_string(),
                 })
             }
-            None => None,
         };
 
         if cf_access.is_some() && forward_auth.is_some() {
@@ -306,14 +302,27 @@ mod tests {
         );
         assert_eq!(Config::from_map(&vars).unwrap().forward_auth, None);
 
+        // Empty string stays disabled
+        vars.insert("FORWARD_AUTH_SECRET".into(), String::new());
+        assert_eq!(Config::from_map(&vars).unwrap().forward_auth, None);
+
+        // Whitespace-only must fail instead of silently disabling auth
+        vars.insert("FORWARD_AUTH_SECRET".into(), "   ".into());
+        assert!(Config::from_map(&vars).is_err());
+
         // Too short
         vars.insert("FORWARD_AUTH_SECRET".into(), "short-secret".into());
         assert!(Config::from_map(&vars).is_err());
 
-        // Contains whitespace
+        // Contains whitespace (interior and leading/trailing)
         vars.insert(
             "FORWARD_AUTH_SECRET".into(),
             "a".repeat(16) + " " + &"b".repeat(16),
+        );
+        assert!(Config::from_map(&vars).is_err());
+        vars.insert(
+            "FORWARD_AUTH_SECRET".into(),
+            format!(" {} ", "s".repeat(32)),
         );
         assert!(Config::from_map(&vars).is_err());
 
