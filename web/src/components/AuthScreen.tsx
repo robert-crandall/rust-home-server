@@ -58,6 +58,22 @@ export function AuthScreen() {
 
   const isRegister = () => mode() === "register" && auth.registrationOpen();
 
+  const ssoAction = (): { href: string; label: string } | null => {
+    if (auth.forwardAuthEnabled()) {
+      return { href: "/api/auth/reauth", label: "Sign in with Google" };
+    }
+    if (auth.cloudflareAccessEnabled()) {
+      return {
+        href: auth.cfAccessExpired() ? "/api/auth/reauth" : "/cdn-cgi/access/login",
+        label: "Sign in with Cloudflare Access",
+      };
+    }
+    if (auth.cfAccessExpired()) {
+      return { href: "/api/auth/reauth", label: "Sign in again" };
+    }
+    return null;
+  };
+
   return (
     <main class="min-h-dvh flex flex-col items-center justify-center pt-[calc(1.5rem+env(safe-area-inset-top))] pr-[calc(1.5rem+env(safe-area-inset-right))] pb-[calc(1.5rem+env(safe-area-inset-bottom))] pl-[calc(1.5rem+env(safe-area-inset-left))]">
       <section
@@ -101,52 +117,20 @@ export function AuthScreen() {
             </div>
           </Show>
 
-          <Show when={auth.forwardAuthEnabled()}>
-            <a
-              href="/api/auth/reauth"
-              class="btn btn-primary w-full"
-              onClick={(e) => {
-                if (!confirmDiscardInMemoryOutbox("Signing in again")) {
-                  e.preventDefault();
-                }
-              }}
-            >
-              Sign in with Google
-            </a>
-          </Show>
-
-          <Show when={!auth.forwardAuthEnabled() && auth.cloudflareAccessEnabled()}>
-            <a
-              href={auth.cfAccessExpired() ? "/api/auth/reauth" : "/cdn-cgi/access/login"}
-              class="btn btn-primary w-full"
-              onClick={(e) => {
-                if (!confirmDiscardInMemoryOutbox("Signing in again")) {
-                  e.preventDefault();
-                }
-              }}
-            >
-              Sign in with Cloudflare Access
-            </a>
-          </Show>
-
-          <Show
-            when={
-              !auth.forwardAuthEnabled() &&
-              !auth.cloudflareAccessEnabled() &&
-              auth.cfAccessExpired()
-            }
-          >
-            <a
-              href="/api/auth/reauth"
-              class="btn btn-primary w-full"
-              onClick={(e) => {
-                if (!confirmDiscardInMemoryOutbox("Signing in again")) {
-                  e.preventDefault();
-                }
-              }}
-            >
-              Sign in again
-            </a>
+          <Show when={ssoAction()}>
+            {(action) => (
+              <a
+                href={action().href}
+                class="btn btn-primary w-full"
+                onClick={(e) => {
+                  if (!confirmDiscardInMemoryOutbox("Signing in again")) {
+                    e.preventDefault();
+                  }
+                }}
+              >
+                {action().label}
+              </a>
+            )}
           </Show>
 
           <Show when={!auth.forwardAuthEnabled() && !auth.cfAccessExpired()}>
