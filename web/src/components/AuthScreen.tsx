@@ -133,7 +133,13 @@ export function AuthScreen() {
             )}
           </Show>
 
-          <Show when={!auth.forwardAuthEnabled() && !auth.cfAccessExpired()}>
+          <Show
+            when={
+              auth.registrationOpen() &&
+              !auth.forwardAuthEnabled() &&
+              !auth.cfAccessExpired()
+            }
+          >
             <form class="flex flex-col gap-4" onSubmit={(e) => void handleSubmit(e)}>
               <Show when={isRegister()}>
                 <div class="flex flex-col gap-1.5">
