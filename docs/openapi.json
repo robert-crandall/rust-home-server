@@ -572,6 +572,9 @@
           "cloudflareAccessEnabled": {
             "type": "boolean"
           },
+          "forwardAuthEnabled": {
+            "type": "boolean"
+          },
           "registrationOpen": {
             "type": "boolean"
           }

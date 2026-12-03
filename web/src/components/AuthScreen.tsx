@@ -58,6 +58,22 @@ export function AuthScreen() {
 
   const isRegister = () => mode() === "register" && auth.registrationOpen();
 
+  const ssoAction = (): { href: string; label: string } | null => {
+    if (auth.forwardAuthEnabled()) {
+      return { href: "/api/auth/reauth", label: "Sign in with Google" };
+    }
+    if (auth.cloudflareAccessEnabled()) {
+      return {
+        href: auth.cfAccessExpired() ? "/api/auth/reauth" : "/cdn-cgi/access/login",
+        label: "Sign in with Cloudflare Access",
+      };
+    }
+    if (auth.cfAccessExpired()) {
+      return { href: "/api/auth/reauth", label: "Sign in again" };
+    }
+    return null;
+  };
+
   return (
     <main class="min-h-dvh flex flex-col items-center justify-center pt-[calc(1.5rem+env(safe-area-inset-top))] pr-[calc(1.5rem+env(safe-area-inset-right))] pb-[calc(1.5rem+env(safe-area-inset-bottom))] pl-[calc(1.5rem+env(safe-area-inset-left))]">
       <section
@@ -101,109 +117,113 @@ export function AuthScreen() {
             </div>
           </Show>
 
-          <Show when={auth.cloudflareAccessEnabled() || auth.cfAccessExpired()}>
-            <a
-              href={auth.cfAccessExpired() ? "/api/auth/reauth" : "/cdn-cgi/access/login"}
-              class="btn btn-primary w-full"
-              onClick={(e) => {
-                if (!confirmDiscardInMemoryOutbox("Signing in again")) {
-                  e.preventDefault();
-                }
-              }}
-            >
-              Sign in with Cloudflare Access
-            </a>
+          <Show when={ssoAction()}>
+            {(action) => (
+              <a
+                href={action().href}
+                class="btn btn-primary w-full"
+                onClick={(e) => {
+                  if (!confirmDiscardInMemoryOutbox("Signing in again")) {
+                    e.preventDefault();
+                  }
+                }}
+              >
+                {action().label}
+              </a>
+            )}
           </Show>
 
-          <form class="flex flex-col gap-4" onSubmit={(e) => void handleSubmit(e)}>
-            <Show when={isRegister()}>
+          <Show when={!auth.forwardAuthEnabled() && !auth.cfAccessExpired()}>
+            <form class="flex flex-col gap-4" onSubmit={(e) => void handleSubmit(e)}>
+              <Show when={isRegister()}>
+                <div class="flex flex-col gap-1.5">
+                  <label class="text-sm font-semibold" for="auth-name">
+                    Name (optional)
+                  </label>
+                  <input
+                    id="auth-name"
+                    class="input w-full"
+                    type="text"
+                    autocomplete="name"
+                    value={name()}
+                    onInput={(e) => setName(e.currentTarget.value)}
+                  />
+                </div>
+              </Show>
+
               <div class="flex flex-col gap-1.5">
-                <label class="text-sm font-semibold" for="auth-name">
-                  Name (optional)
+                <label class="text-sm font-semibold" for="auth-email">
+                  Email
                 </label>
                 <input
-                  id="auth-name"
+                  id="auth-email"
                   class="input w-full"
-                  type="text"
-                  autocomplete="name"
-                  value={name()}
-                  onInput={(e) => setName(e.currentTarget.value)}
+                  type="email"
+                  required
+                  autocomplete="email"
+                  value={email()}
+                  onInput={(e) => setEmail(e.currentTarget.value)}
                 />
               </div>
-            </Show>
 
-            <div class="flex flex-col gap-1.5">
-              <label class="text-sm font-semibold" for="auth-email">
-                Email
-              </label>
-              <input
-                id="auth-email"
-                class="input w-full"
-                type="email"
-                required
-                autocomplete="email"
-                value={email()}
-                onInput={(e) => setEmail(e.currentTarget.value)}
-              />
-            </div>
+              <div class="flex flex-col gap-1.5">
+                <label class="text-sm font-semibold" for="auth-password">
+                  Password
+                </label>
+                <input
+                  id="auth-password"
+                  class="input w-full"
+                  type="password"
+                  required
+                  minlength={isRegister() ? 8 : 1}
+                  autocomplete={isRegister() ? "new-password" : "current-password"}
+                  value={password()}
+                  onInput={(e) => setPassword(e.currentTarget.value)}
+                />
+                <Show when={isRegister()}>
+                  <span class="text-xs text-muted">At least 8 characters.</span>
+                </Show>
+              </div>
 
-            <div class="flex flex-col gap-1.5">
-              <label class="text-sm font-semibold" for="auth-password">
-                Password
-              </label>
-              <input
-                id="auth-password"
-                class="input w-full"
-                type="password"
-                required
-                minlength={isRegister() ? 8 : 1}
-                autocomplete={isRegister() ? "new-password" : "current-password"}
-                value={password()}
-                onInput={(e) => setPassword(e.currentTarget.value)}
-              />
-              <Show when={isRegister()}>
-                <span class="text-xs text-muted">At least 8 characters.</span>
-              </Show>
-            </div>
+              <button
+                class="btn btn-primary w-full"
+                type="submit"
+                disabled={submitting()}
+              >
+                {submitting()
+                  ? isRegister()
+                    ? "Creating account..."
+                    : "Signing in..."
+                  : isRegister()
+                    ? "Create account"
+                    : "Sign in"}
+              </button>
+            </form>
 
-            <button
-              class="btn btn-primary w-full"
-              type="submit"
-              disabled={submitting()}
-            >
-              {submitting()
-                ? isRegister()
-                  ? "Creating account..."
-                  : "Signing in..."
-                : isRegister()
-                  ? "Create account"
-                  : "Sign in"}
-            </button>
-          </form>
-
-          <Show when={auth.registrationOpen()}>
-            <div>
-              <Show
-                when={isRegister()}
-                fallback={
+            <Show when={auth.registrationOpen()}>
+              <div>
+                <Show
+                  when={isRegister()}
+                  fallback={
+                    <button
+                      type="button"
+                      class="link link-primary text-sm font-semibold"
+                      onClick={() => switchMode("register")}
+                    >
+                      Need an account? Create one
+                    </button>
+                  }
+                >
                   <button
                     type="button"
                     class="link link-primary text-sm font-semibold"
-                    onClick={() => switchMode("register")}
+                    onClick={() => switchMode("login")}
                   >
-                    Need an account? Create one
+                    Already have an account? Sign in
                   </button>
-                }
-              >
-                <button
-                  type="button"
-                  class="link link-primary text-sm font-semibold"
-                  onClick={() => switchMode("login")}
-                >
-                  Already have an account? Sign in
-                </button>
-              </Show>
-            </div>
+                </Show>
+              </div>
+            </Show>
           </Show>
         </div>
       </section>

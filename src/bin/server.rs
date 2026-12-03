@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use app::auth::CfAccessAuth;
+use app::auth::{CfAccessAuth, ForwardAuth};
 use app::config::{Config, healthcheck_url_from_env};
 use app::db::connect_and_migrate;
 use app::household::HouseholdProfiles;
@@ -50,6 +50,7 @@ async fn main() -> ExitCode {
         secure_cookies: cfg.secure_cookies,
         allow_open_registration: cfg.allow_open_registration,
         cf_access: cfg.cf_access.map(CfAccessAuth::new),
+        forward_auth: cfg.forward_auth.map(ForwardAuth::new),
         household: cfg.household_users_file.map(HouseholdProfiles::new),
     })
     .fallback(serve_spa);

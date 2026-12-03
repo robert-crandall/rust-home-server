@@ -48,13 +48,16 @@ describe("service worker core handlers", () => {
     origin: "https://app.example.com",
   };
 
-  it("bypasses API, healthz, sw.js, and Cloudflare Access /cdn-cgi paths", () => {
+  it("bypasses API, healthz, sw.js, Cloudflare Access /cdn-cgi, and /oauth2 paths", () => {
     expect(shouldBypassPath("/api")).toBe(true);
     expect(shouldBypassPath("/api/auth/me")).toBe(true);
     expect(shouldBypassPath("/healthz")).toBe(true);
     expect(shouldBypassPath("/sw.js")).toBe(true);
     expect(shouldBypassPath("/cdn-cgi/access/login")).toBe(true);
     expect(shouldBypassPath("/cdn-cgi/access/logout")).toBe(true);
+    expect(shouldBypassPath("/oauth2")).toBe(true);
+    expect(shouldBypassPath("/oauth2/sign_in")).toBe(true);
+    expect(shouldBypassPath("/oauth2/sign_out")).toBe(true);
 
     expect(shouldBypassPath("/")).toBe(false);
     expect(shouldBypassPath("/index.html")).toBe(false);

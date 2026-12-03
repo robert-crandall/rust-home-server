@@ -1069,6 +1069,7 @@ async fn spawn_in_process_server(pool: PgPool, allow_open_registration: bool) ->
         secure_cookies: false,
         allow_open_registration,
         cf_access: None,
+        forward_auth: None,
         household: None,
     };
     let app = build_router(state);
@@ -1117,7 +1118,7 @@ async fn multi_user_auth_csrf_and_tokens_flow() {
         .unwrap();
     assert_eq!(
         app_info,
-        json!({ "registrationOpen": true, "cloudflareAccessEnabled": false })
+        json!({ "registrationOpen": true, "cloudflareAccessEnabled": false, "forwardAuthEnabled": false })
     );
 
     // 2. Register two users; duplicate email (case-insensitive) fails with 409
@@ -1373,7 +1374,7 @@ async fn closed_registration_allows_only_bootstrap_user() {
         .unwrap();
     assert_eq!(
         before,
-        json!({ "registrationOpen": true, "cloudflareAccessEnabled": false })
+        json!({ "registrationOpen": true, "cloudflareAccessEnabled": false, "forwardAuthEnabled": false })
     );
 
     // Race two simultaneous registrations against ALLOW_OPEN_REGISTRATION=false
@@ -1407,7 +1408,7 @@ async fn closed_registration_allows_only_bootstrap_user() {
         .unwrap();
     assert_eq!(
         after,
-        json!({ "registrationOpen": false, "cloudflareAccessEnabled": false })
+        json!({ "registrationOpen": false, "cloudflareAccessEnabled": false, "forwardAuthEnabled": false })
     );
 
     tdb.teardown().await;
@@ -1747,6 +1748,7 @@ async fn cloudflare_access_auth_provisioning_and_logout_flow() {
         secure_cookies: false,
         allow_open_registration: false,
         cf_access: Some(cf_auth),
+        forward_auth: None,
         household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1767,7 +1769,7 @@ async fn cloudflare_access_auth_provisioning_and_logout_flow() {
         .unwrap();
     assert_eq!(
         app_info,
-        json!({ "registrationOpen": true, "cloudflareAccessEnabled": true })
+        json!({ "registrationOpen": true, "cloudflareAccessEnabled": true, "forwardAuthEnabled": false })
     );
 
     // Pre-existing password-backed user links by email (case-insensitively) without losing
@@ -2026,6 +2028,7 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
         secure_cookies: false,
         allow_open_registration: true,
         cf_access: None,
+        forward_auth: None,
         household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2186,6 +2189,7 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
         secure_cookies: false,
         allow_open_registration: true,
         cf_access: None,
+        forward_auth: None,
         household: None,
     };
 
@@ -2542,6 +2546,253 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
             .and_then(|v| v.to_str().ok()),
         Some("/")
     );
+
+    tdb.teardown().await;
+}
+
+#[tokio::test]
+async fn forward_auth_provisioning_isolation_and_cf_access_portability() {
+    use base64::Engine as _;
+    use rsa::RsaPrivateKey;
+    use rsa::pkcs8::EncodePrivateKey;
+    use rsa::traits::PublicKeyParts;
+
+    let Some(tdb) = TestDb::setup().await else {
+        return;
+    };
+
+    let household_dir = tempfile::tempdir().expect("household tempdir");
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfa-avatar");
+    let yaml_path = household_dir.path().join("users.yaml");
+    std::fs::write(
+        &yaml_path,
+        format!(
+            "users:\n  alice@example.com:\n    name: Alice Household\n    avatar: \"data:image/png;base64,{png_b64}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let secret = "forward-auth-shared-secret-0123456789abcdef";
+    let fa_state = AppState {
+        pool: tdb.pool.clone(),
+        secure_cookies: false,
+        allow_open_registration: true,
+        cf_access: None,
+        forward_auth: Some(app::auth::ForwardAuth::new(
+            app::config::ForwardAuthConfig {
+                secret: secret.to_string(),
+            },
+        )),
+        household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(fa_state)).await.unwrap();
+    });
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. /api/app advertises forwardAuthEnabled=true and registrationOpen=false.
+    let app_info: Value = client
+        .get(format!("{base_url}/api/app"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        app_info,
+        json!({ "registrationOpen": false, "cloudflareAccessEnabled": false, "forwardAuthEnabled": true })
+    );
+
+    // 2. Local password login and register are rejected with 409 Conflict.
+    let reg_resp = client
+        .post(format!("{base_url}/api/auth/register"))
+        .json(&json!({ "email": "bob@example.com", "password": "strong-password-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), StatusCode::CONFLICT);
+
+    let login_resp = client
+        .post(format!("{base_url}/api/auth/login"))
+        .json(&json!({ "email": "bob@example.com", "password": "strong-password-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::CONFLICT);
+
+    // 3. Spoofed email header without secret or with wrong secret fails closed (401).
+    let no_secret = client
+        .get(format!("{base_url}/api/auth/me"))
+        .header("X-Auth-Request-Email", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_secret.status(), StatusCode::UNAUTHORIZED);
+
+    let bad_secret = client
+        .get(format!("{base_url}/api/auth/me"))
+        .header("X-Auth-Request-Email", "alice@example.com")
+        .header(
+            "X-Forward-Auth-Secret",
+            "wrong-secret-value-000000000000000",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_secret.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Concurrent first requests auto-provision a single user with household profile.
+    let req1 = client
+        .get(format!("{base_url}/api/auth/me"))
+        .header("X-Auth-Request-Email", "Alice@Example.com")
+        .header("X-Forward-Auth-Secret", secret)
+        .send();
+    let req2 = client
+        .get(format!("{base_url}/api/auth/me"))
+        .header("X-Auth-Request-Email", "Alice@Example.com")
+        .header("X-Forward-Auth-Secret", secret)
+        .send();
+    let (r1, r2) = tokio::join!(req1, req2);
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r2.status(), StatusCode::OK);
+    let u1: Value = r1.json().await.unwrap();
+    let u2: Value = r2.json().await.unwrap();
+    assert_eq!(u1["id"], u2["id"]);
+    assert_eq!(u1["email"], "alice@example.com");
+    assert_eq!(u1["name"], "Alice Household");
+    let alice_id = Uuid::parse_str(u1["id"].as_str().unwrap()).unwrap();
+
+    // 5. Fail-closed: a valid local session cookie does NOT bypass missing proxy headers.
+    let raw_session = app::auth::create_session(&tdb.pool, alice_id)
+        .await
+        .unwrap();
+    let cookie_only = client
+        .get(format!("{base_url}/api/auth/me"))
+        .header(
+            reqwest::header::COOKIE,
+            format!("{}={raw_session}", app::auth::SESSION_COOKIE_NAME),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cookie_only.status(), StatusCode::UNAUTHORIZED);
+
+    // 6. SessionUser allows PAT minting; Bearer PAT authenticates AuthenticatedUser without
+    // proxy headers and is rejected with 403 on SessionUser endpoints.
+    let minted: Value = client
+        .post(format!("{base_url}/api/tokens"))
+        .header("X-Auth-Request-Email", "alice@example.com")
+        .header("X-Forward-Auth-Secret", secret)
+        .json(&json!({ "name": "lan-mcp" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pat = minted["token"].as_str().unwrap();
+
+    let pat_me: Value = client
+        .get(format!("{base_url}/api/auth/me"))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {pat}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pat_me["id"], u1["id"]);
+
+    let pat_tokens = client
+        .get(format!("{base_url}/api/tokens"))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {pat}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pat_tokens.status(), StatusCode::FORBIDDEN);
+
+    // 7. POST /api/auth/logout returns /oauth2/sign_out.
+    let logout_resp: Value = client
+        .post(format!("{base_url}/api/auth/logout"))
+        .header("X-Auth-Request-Email", "alice@example.com")
+        .header("X-Forward-Auth-Secret", secret)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp, json!({ "logoutUrl": "/oauth2/sign_out" }));
+
+    // 8. Switching the same DB to Cloudflare Access resolves to the exact same users.id row.
+    let team_domain = "https://household.cloudflareaccess.com";
+    let aud = "test-portability-aud";
+    let kid = "cf-port-key";
+    let mut rng = rsa::rand_core::OsRng;
+    let priv_key = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA key");
+    let pem = priv_key
+        .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+        .expect("encode PEM");
+    let encoding_key =
+        jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).expect("encoding key");
+    let n = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(priv_key.n().to_bytes_be());
+    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(priv_key.e().to_bytes_be());
+    let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_value(json!({
+        "keys": [{ "kty": "RSA", "alg": "RS256", "use": "sig", "kid": kid, "n": n, "e": e }]
+    }))
+    .unwrap();
+    let cf_state = AppState {
+        pool: tdb.pool.clone(),
+        secure_cookies: false,
+        allow_open_registration: false,
+        cf_access: Some(app::auth::CfAccessAuth::with_jwks(
+            app::config::CfAccessConfig {
+                team_domain: team_domain.to_string(),
+                aud: aud.to_string(),
+            },
+            jwks,
+        )),
+        forward_auth: None,
+        household: Some(app::household::HouseholdProfiles::new(yaml_path)),
+    };
+    let cf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cf_addr = cf_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(cf_listener, build_router(cf_state))
+            .await
+            .unwrap();
+    });
+    let now = chrono::Utc::now().timestamp();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some(kid.to_string());
+    let jwt = jsonwebtoken::encode(
+        &header,
+        &json!({
+            "email": "ALICE@EXAMPLE.COM",
+            "iss": team_domain,
+            "aud": [aud],
+            "exp": now + 300,
+            "nbf": now - 10,
+        }),
+        &encoding_key,
+    )
+    .unwrap();
+    let cf_me: Value = client
+        .get(format!("http://{cf_addr}/api/auth/me"))
+        .header("Cf-Access-Jwt-Assertion", &jwt)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cf_me["id"], u1["id"]);
 
     tdb.teardown().await;
 }
