@@ -1058,7 +1058,7 @@ impl TestDb {
     }
 }
 
-async fn spawn_in_process_server(pool: PgPool, allow_open_registration: bool) -> String {
+async fn spawn_in_process_server(pool: PgPool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");
@@ -1067,7 +1067,6 @@ async fn spawn_in_process_server(pool: PgPool, allow_open_registration: bool) ->
     let state = AppState {
         pool,
         secure_cookies: false,
-        allow_open_registration,
         cf_access: None,
         forward_auth: None,
         household: None,
@@ -1085,7 +1084,7 @@ async fn multi_user_auth_csrf_and_tokens_flow() {
     let Some(tdb) = TestDb::setup().await else {
         return;
     };
-    let base_url = spawn_in_process_server(tdb.pool.clone(), true).await;
+    let base_url = spawn_in_process_server(tdb.pool.clone()).await;
 
     let client_a = reqwest::Client::builder()
         .cookie_store(true)
@@ -1356,59 +1355,31 @@ async fn multi_user_auth_csrf_and_tokens_flow() {
 }
 
 #[tokio::test]
-async fn closed_registration_allows_only_bootstrap_user() {
+async fn production_requires_edge_auth_unless_local_auth_enabled() {
     let Some(tdb) = TestDb::setup().await else {
         return;
     };
-    let base_url = spawn_in_process_server(tdb.pool.clone(), false).await;
-    let client = reqwest::Client::new();
+    let server_bin = env!("CARGO_BIN_EXE_rust-home-server");
 
-    // Fresh DB reports registrationOpen=true so the initial bootstrap user can register
-    let before: Value = client
-        .get(format!("{base_url}/api/app"))
-        .send()
+    // APP_ENV=production without FORWARD_AUTH_SECRET, CF_ACCESS_*, or ALLOW_LOCAL_AUTH=true fails startup.
+    let output = Command::new(server_bin)
+        .env("DATABASE_URL", &tdb.db_url)
+        .env("APP_ENV", "production")
+        .env_remove("FORWARD_AUTH_SECRET")
+        .env_remove("CF_ACCESS_TEAM_DOMAIN")
+        .env_remove("CF_ACCESS_AUD")
+        .env_remove("ALLOW_LOCAL_AUTH")
+        .output()
         .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        before,
-        json!({ "registrationOpen": true, "cloudflareAccessEnabled": false, "forwardAuthEnabled": false })
+        .expect("run rust-home-server binary");
+    assert!(
+        !output.status.success(),
+        "production startup must fail without edge auth or ALLOW_LOCAL_AUTH=true"
     );
-
-    // Race two simultaneous registrations against ALLOW_OPEN_REGISTRATION=false
-    let fut1 = client
-        .post(format!("{base_url}/api/auth/register"))
-        .json(&json!({
-            "email": "first@example.com",
-            "password": "first-strong-passphrase"
-        }))
-        .send();
-    let fut2 = client
-        .post(format!("{base_url}/api/auth/register"))
-        .json(&json!({
-            "email": "second@example.com",
-            "password": "second-strong-passphrase"
-        }))
-        .send();
-
-    let (r1, r2) = tokio::join!(fut1, fut2);
-    let mut statuses = [r1.unwrap().status(), r2.unwrap().status()];
-    statuses.sort_by_key(|s| s.as_u16());
-    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::FORBIDDEN]);
-
-    let after: Value = client
-        .get(format!("{base_url}/api/app"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        after,
-        json!({ "registrationOpen": false, "cloudflareAccessEnabled": false, "forwardAuthEnabled": false })
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("FORWARD_AUTH_SECRET"),
+        "expected helpful error mentioning FORWARD_AUTH_SECRET, got: {stderr}"
     );
 
     tdb.teardown().await;
@@ -1435,7 +1406,10 @@ async fn binaries_spa_healthcheck_and_mcp_stdio_end_to_end() {
         .env("DATABASE_URL", &tdb.db_url)
         .env("ADDR", addr.to_string())
         .env("APP_ENV", "development")
-        .env_remove("ALLOW_OPEN_REGISTRATION")
+        .env_remove("FORWARD_AUTH_SECRET")
+        .env_remove("CF_ACCESS_TEAM_DOMAIN")
+        .env_remove("CF_ACCESS_AUD")
+        .env_remove("ALLOW_LOCAL_AUTH")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -1545,7 +1519,7 @@ async fn binaries_spa_healthcheck_and_mcp_stdio_end_to_end() {
         .send()
         .await
         .unwrap();
-    assert_eq!(second_reg.status(), StatusCode::FORBIDDEN);
+    assert_eq!(second_reg.status(), StatusCode::CREATED);
 
     let minted = mint_token_via_login(
         &base_url,
@@ -1746,7 +1720,6 @@ async fn cloudflare_access_auth_provisioning_and_logout_flow() {
     let state = AppState {
         pool: tdb.pool.clone(),
         secure_cookies: false,
-        allow_open_registration: false,
         cf_access: Some(cf_auth),
         forward_auth: None,
         household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
@@ -2026,7 +1999,6 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
     let state = AppState {
         pool: tdb.pool.clone(),
         secure_cookies: false,
-        allow_open_registration: true,
         cf_access: None,
         forward_auth: None,
         household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
@@ -2187,7 +2159,6 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
     let state = AppState {
         pool: tdb.pool.clone(),
         secure_cookies: false,
-        allow_open_registration: true,
         cf_access: None,
         forward_auth: None,
         household: None,
@@ -2576,7 +2547,6 @@ async fn forward_auth_provisioning_isolation_and_cf_access_portability() {
     let fa_state = AppState {
         pool: tdb.pool.clone(),
         secure_cookies: false,
-        allow_open_registration: true,
         cf_access: None,
         forward_auth: Some(app::auth::ForwardAuth::new(
             app::config::ForwardAuthConfig {
@@ -2750,7 +2720,6 @@ async fn forward_auth_provisioning_isolation_and_cf_access_portability() {
     let cf_state = AppState {
         pool: tdb.pool.clone(),
         secure_cookies: false,
-        allow_open_registration: false,
         cf_access: Some(app::auth::CfAccessAuth::with_jwks(
             app::config::CfAccessConfig {
                 team_domain: team_domain.to_string(),

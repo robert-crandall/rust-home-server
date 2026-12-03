@@ -38,7 +38,6 @@ const MIN_PASSWORD_LEN: usize = 8;
 const MAX_PASSWORD_LEN: usize = 128;
 const MAX_EMAIL_LEN: usize = 254;
 const MAX_NAME_LEN: usize = 120;
-const FIRST_USER_ADVISORY_LOCK_KEY: i64 = 0x7363_686f_6c61_7231;
 const MAX_CONCURRENT_PASSWORD_JOBS: usize = 4;
 const PASSWORD_QUEUE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 
@@ -585,7 +584,6 @@ pub async fn create_session(pool: &PgPool, user_id: Uuid) -> Result<String, ApiE
 
 pub async fn register_user_with_session(
     pool: &PgPool,
-    allow_open_registration: bool,
     email: &str,
     password_hash: &str,
     name: &str,
@@ -594,29 +592,6 @@ pub async fn register_user_with_session(
         tracing::error!(?err, "failed to begin registration transaction");
         ApiError::internal("failed to create account")
     })?;
-
-    if !allow_open_registration {
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(FIRST_USER_ADVISORY_LOCK_KEY)
-            .execute(&mut *tx)
-            .await
-            .map_err(|err| {
-                tracing::error!(?err, "failed to acquire registration lock");
-                ApiError::internal("failed to create account")
-            })?;
-
-        let any_user: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users)")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|err| {
-                tracing::error!(?err, "failed to check existing users");
-                ApiError::internal("failed to create account")
-            })?;
-
-        if any_user {
-            return Err(ApiError::forbidden("registration is closed"));
-        }
-    }
 
     let user = sqlx::query_as::<_, User>(
         "INSERT INTO users (email, password_hash, name)

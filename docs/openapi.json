@@ -237,18 +237,8 @@
               }
             }
           },
-          "403": {
-            "description": "Registration is closed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
           "409": {
-            "description": "Email already registered or conflicting Cloudflare Access session",
+            "description": "Email already registered or conflicting external auth session",
             "content": {
               "application/json": {
                 "schema": {

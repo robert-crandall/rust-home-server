@@ -48,7 +48,6 @@ async fn main() -> ExitCode {
     let app = build_router(AppState {
         pool,
         secure_cookies: cfg.secure_cookies,
-        allow_open_registration: cfg.allow_open_registration,
         cf_access: cfg.cf_access.map(CfAccessAuth::new),
         forward_auth: cfg.forward_auth.map(ForwardAuth::new),
         household: cfg.household_users_file.map(HouseholdProfiles::new),

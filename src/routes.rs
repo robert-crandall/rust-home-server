@@ -31,7 +31,6 @@ use crate::household::HouseholdProfiles;
 pub struct AppState {
     pub pool: PgPool,
     pub secure_cookies: bool,
-    pub allow_open_registration: bool,
     pub cf_access: Option<CfAccessAuth>,
     pub forward_auth: Option<ForwardAuth>,
     pub household: Option<HouseholdProfiles>,
@@ -264,16 +263,6 @@ async fn healthz(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn any_user_exists(pool: &PgPool) -> Result<bool, ApiError> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users)")
-        .fetch_one(pool)
-        .await
-        .map_err(|err| {
-            tracing::error!(?err, "failed to check existing users");
-            ApiError::internal("failed to load app state")
-        })
-}
-
 #[utoipa::path(
     get,
     path = "/api/app",
@@ -284,16 +273,8 @@ async fn any_user_exists(pool: &PgPool) -> Result<bool, ApiError> {
     )
 )]
 async fn get_app_info(State(state): State<AppState>) -> Result<Json<AppInfo>, ApiError> {
-    let registration_open = if state.forward_auth.is_some() {
-        false
-    } else if state.allow_open_registration {
-        true
-    } else {
-        !any_user_exists(&state.pool).await?
-    };
-
     Ok(Json(AppInfo {
-        registration_open,
+        registration_open: state.forward_auth.is_none(),
         cloudflare_access_enabled: state.cf_access.is_some(),
         forward_auth_enabled: state.forward_auth.is_some(),
     }))
@@ -307,8 +288,7 @@ async fn get_app_info(State(state): State<AppState>) -> Result<Json<AppInfo>, Ap
     responses(
         (status = 201, description = "Account created and signed in", body = User),
         (status = 400, description = "Invalid email, password, or name", body = ErrorBody),
-        (status = 403, description = "Registration is closed", body = ErrorBody),
-        (status = 409, description = "Email already registered or conflicting Cloudflare Access session", body = ErrorBody),
+        (status = 409, description = "Email already registered or conflicting external auth session", body = ErrorBody),
         (status = 429, description = "Authentication queue busy", body = ErrorBody)
     )
 )]
@@ -344,21 +324,9 @@ async fn register(
     };
     let name = normalize_display_name(requested_name.or(household_name.as_deref()), &email)?;
 
-    // Reject closed registration before scheduling Argon2 work; the advisory-locked
-    // check inside `register_user_with_session` remains authoritative for first-user races.
-    if !state.allow_open_registration && any_user_exists(&state.pool).await? {
-        return Err(ApiError::forbidden("registration is closed"));
-    }
-
     let password_hash = hash_password(payload.password).await?;
-    let (user, raw_session) = register_user_with_session(
-        &state.pool,
-        state.allow_open_registration,
-        &email,
-        &password_hash,
-        &name,
-    )
-    .await?;
+    let (user, raw_session) =
+        register_user_with_session(&state.pool, &email, &password_hash, &name).await?;
     let user = state.hydrate_user(user).await;
 
     let mut headers = HeaderMap::new();
