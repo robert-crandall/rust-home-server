@@ -135,8 +135,8 @@ export function AuthScreen() {
 
           <Show
             when={
-              auth.registrationOpen() &&
               !auth.forwardAuthEnabled() &&
+              !(auth.cloudflareAccessEnabled() && !auth.registrationOpen()) &&
               !auth.cfAccessExpired()
             }
           >
