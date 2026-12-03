@@ -1,29 +1,25 @@
 version: 2
+
+multi-ecosystem-groups:
+  dependencies:
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "America/Los_Angeles"
+
 updates:
   - package-ecosystem: "cargo"
     directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
-      timezone: "America/Los_Angeles"
-    open-pull-requests-limit: 10
-    groups:
-      rust-dependencies:
-        patterns:
-          - "*"
-    labels:
-      - "dependencies"
-      - "rust"
+    multi-ecosystem-group: "dependencies"
+    patterns:
+      - "*"
 
   - package-ecosystem: "bun"
     directory: "/web"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
-      timezone: "America/Los_Angeles"
-    open-pull-requests-limit: 10
+    multi-ecosystem-group: "dependencies"
+    patterns:
+      - "*"
     ignore:
       # jsdom >=27 / >=30.1.0 pulls in transitive deps incompatible with our Vitest setup
       - dependency-name: "jsdom"
@@ -31,38 +27,15 @@ updates:
       # TypeScript 7 (tsgo native preview) is not yet supported by vite-plugin-solid / ESLint
       - dependency-name: "typescript"
         versions: [">=6.0.0"]
-    groups:
-      web-dependencies:
-        patterns:
-          - "*"
-    labels:
-      - "dependencies"
-      - "frontend"
 
   - package-ecosystem: "github-actions"
     directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
-      timezone: "America/Los_Angeles"
-    open-pull-requests-limit: 5
-    groups:
-      github-actions:
-        patterns:
-          - "*"
-    labels:
-      - "dependencies"
-      - "ci"
+    multi-ecosystem-group: "dependencies"
+    patterns:
+      - "*"
 
   - package-ecosystem: "docker"
     directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
-      timezone: "America/Los_Angeles"
-    open-pull-requests-limit: 5
-    labels:
-      - "dependencies"
-      - "docker"
+    multi-ecosystem-group: "dependencies"
+    patterns:
+      - "*"
