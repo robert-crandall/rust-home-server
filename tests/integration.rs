@@ -1067,6 +1067,7 @@ async fn spawn_in_process_server(pool: PgPool) -> String {
     let state = AppState {
         pool,
         secure_cookies: false,
+        allow_local_auth: false,
         cf_access: None,
         forward_auth: None,
         household: None,
@@ -1360,18 +1361,26 @@ async fn production_requires_edge_auth_unless_local_auth_enabled() {
         return;
     };
     let server_bin = env!("CARGO_BIN_EXE_rust-home-server");
+    let temp_dir = tempfile::tempdir().expect("tempdir");
 
     // APP_ENV=production without FORWARD_AUTH_SECRET, CF_ACCESS_*, or ALLOW_LOCAL_AUTH=true fails startup.
-    let output = Command::new(server_bin)
+    let child = Command::new(server_bin)
+        .current_dir(temp_dir.path())
         .env("DATABASE_URL", &tdb.db_url)
         .env("APP_ENV", "production")
-        .env_remove("FORWARD_AUTH_SECRET")
-        .env_remove("CF_ACCESS_TEAM_DOMAIN")
-        .env_remove("CF_ACCESS_AUD")
-        .env_remove("ALLOW_LOCAL_AUTH")
-        .output()
+        .env("FORWARD_AUTH_SECRET", "")
+        .env("CF_ACCESS_TEAM_DOMAIN", "")
+        .env("CF_ACCESS_AUD", "")
+        .env("ALLOW_LOCAL_AUTH", "false")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn rust-home-server binary");
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
         .await
-        .expect("run rust-home-server binary");
+        .expect("production rejection must exit promptly without hanging")
+        .expect("wait for rust-home-server binary");
     assert!(
         !output.status.success(),
         "production startup must fail without edge auth or ALLOW_LOCAL_AUTH=true"
@@ -1381,6 +1390,66 @@ async fn production_requires_edge_auth_unless_local_auth_enabled() {
         stderr.contains("FORWARD_AUTH_SECRET"),
         "expected helpful error mentioning FORWARD_AUTH_SECRET, got: {stderr}"
     );
+
+    // Production CF Access mode (secure_cookies=true, allow_local_auth=false) rejects local register/login/cookie auth.
+    let prod_cf_state = AppState {
+        pool: tdb.pool.clone(),
+        secure_cookies: true,
+        allow_local_auth: false,
+        cf_access: Some(app::auth::CfAccessAuth::new(app::config::CfAccessConfig {
+            team_domain: "https://example.cloudflareaccess.com".to_string(),
+            aud: "aud-tag".to_string(),
+        })),
+        forward_auth: None,
+        household: None,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(prod_cf_state)).await;
+    });
+    let client = reqwest::Client::new();
+    let app_info: Value = client
+        .get(format!("http://{addr}/api/app"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(app_info["registrationOpen"], json!(false));
+
+    let reg = client
+        .post(format!("http://{addr}/api/auth/register"))
+        .json(&json!({"email": "bypass@example.com", "password": "strong-passphrase"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CONFLICT);
+
+    let login = client
+        .post(format!("http://{addr}/api/auth/login"))
+        .json(&json!({"email": "bypass@example.com", "password": "strong-passphrase"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::CONFLICT);
+
+    // Seed a real user + session cookie directly in Postgres and verify cookie fallback is rejected.
+    let pw = app::auth::hash_password("strong-passphrase".to_string())
+        .await
+        .unwrap();
+    let (_user, raw_session) =
+        app::auth::register_user_with_session(&tdb.pool, "seeded@example.com", &pw, "Seeded")
+            .await
+            .unwrap();
+    let me = client
+        .get(format!("http://{addr}/api/auth/me"))
+        .header(COOKIE, format!("rust_home_server_session={raw_session}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), StatusCode::UNAUTHORIZED);
 
     tdb.teardown().await;
 }
@@ -1720,6 +1789,7 @@ async fn cloudflare_access_auth_provisioning_and_logout_flow() {
     let state = AppState {
         pool: tdb.pool.clone(),
         secure_cookies: false,
+        allow_local_auth: false,
         cf_access: Some(cf_auth),
         forward_auth: None,
         household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
@@ -1999,6 +2069,7 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
     let state = AppState {
         pool: tdb.pool.clone(),
         secure_cookies: false,
+        allow_local_auth: false,
         cf_access: None,
         forward_auth: None,
         household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
@@ -2159,6 +2230,7 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
     let state = AppState {
         pool: tdb.pool.clone(),
         secure_cookies: false,
+        allow_local_auth: false,
         cf_access: None,
         forward_auth: None,
         household: None,
@@ -2547,6 +2619,7 @@ async fn forward_auth_provisioning_isolation_and_cf_access_portability() {
     let fa_state = AppState {
         pool: tdb.pool.clone(),
         secure_cookies: false,
+        allow_local_auth: false,
         cf_access: None,
         forward_auth: Some(app::auth::ForwardAuth::new(
             app::config::ForwardAuthConfig {
@@ -2720,6 +2793,7 @@ async fn forward_auth_provisioning_isolation_and_cf_access_portability() {
     let cf_state = AppState {
         pool: tdb.pool.clone(),
         secure_cookies: false,
+        allow_local_auth: false,
         cf_access: Some(app::auth::CfAccessAuth::with_jwks(
             app::config::CfAccessConfig {
                 team_domain: team_domain.to_string(),

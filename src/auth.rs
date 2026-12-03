@@ -779,6 +779,8 @@ async fn authenticate_browser_user(state: &AppState, parts: &mut Parts) -> Resul
         && let Some(token) = extract_cf_access_jwt(&parts.headers)
     {
         authenticate_cf_access(state, cf, &token).await?
+    } else if !state.local_auth_enabled() {
+        return Err(ApiError::unauthorized("authentication required"));
     } else {
         authenticate_session_cookie(state, parts).await?
     };

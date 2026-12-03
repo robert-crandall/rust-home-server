@@ -31,12 +31,17 @@ use crate::household::HouseholdProfiles;
 pub struct AppState {
     pub pool: PgPool,
     pub secure_cookies: bool,
+    pub allow_local_auth: bool,
     pub cf_access: Option<CfAccessAuth>,
     pub forward_auth: Option<ForwardAuth>,
     pub household: Option<HouseholdProfiles>,
 }
 
 impl AppState {
+    pub fn local_auth_enabled(&self) -> bool {
+        self.forward_auth.is_none() && (!self.secure_cookies || self.allow_local_auth)
+    }
+
     pub async fn hydrate_user(&self, user: User) -> User {
         match &self.household {
             Some(household) => household.apply_to_user_async(user).await,
@@ -274,7 +279,7 @@ async fn healthz(State(state): State<AppState>) -> Response {
 )]
 async fn get_app_info(State(state): State<AppState>) -> Result<Json<AppInfo>, ApiError> {
     Ok(Json(AppInfo {
-        registration_open: state.forward_auth.is_none(),
+        registration_open: state.local_auth_enabled(),
         cloudflare_access_enabled: state.cf_access.is_some(),
         forward_auth_enabled: state.forward_auth.is_some(),
     }))
@@ -300,6 +305,11 @@ async fn register(
     if state.forward_auth.is_some() {
         return Err(ApiError::conflict(
             "local authentication is disabled while trusted proxy authentication is enabled",
+        ));
+    }
+    if !state.local_auth_enabled() {
+        return Err(ApiError::conflict(
+            "local authentication is disabled while edge authentication is enforced in production",
         ));
     }
     if state.cf_access.is_some() && extract_cf_access_jwt(&req_headers).is_some() {
@@ -367,6 +377,11 @@ async fn login(
     if state.forward_auth.is_some() {
         return Err(ApiError::conflict(
             "local authentication is disabled while trusted proxy authentication is enabled",
+        ));
+    }
+    if !state.local_auth_enabled() {
+        return Err(ApiError::conflict(
+            "local authentication is disabled while edge authentication is enforced in production",
         ));
     }
     if state.cf_access.is_some() && extract_cf_access_jwt(&req_headers).is_some() {
