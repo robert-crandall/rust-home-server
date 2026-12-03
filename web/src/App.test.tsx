@@ -38,6 +38,8 @@ describe("Rust Home Server SPA foundation", () => {
   let currentUser: User | null;
   let registrationOpen: boolean;
   let cloudflareAccessEnabled: boolean;
+  let forwardAuthEnabled: boolean;
+  let simulateEdgeRedirect: boolean;
   let logoutUrl: string | null;
   let tokens: ApiToken[];
   let tokenLoads: number;
@@ -53,6 +55,8 @@ describe("Rust Home Server SPA foundation", () => {
     currentUser = null;
     registrationOpen = true;
     cloudflareAccessEnabled = false;
+    forwardAuthEnabled = false;
+    simulateEdgeRedirect = false;
     logoutUrl = null;
     tokens = [];
     tokenLoads = 0;
@@ -90,10 +94,20 @@ describe("Rust Home Server SPA foundation", () => {
         if (failAppBootstrap) {
           throw new TypeError("Failed to fetch");
         }
-        return jsonResponse({ registrationOpen, cloudflareAccessEnabled });
+        if (simulateEdgeRedirect) {
+          return new Response(null, { status: 302, headers: { Location: "/oauth2/start" } });
+        }
+        return jsonResponse({
+          registrationOpen,
+          cloudflareAccessEnabled,
+          forwardAuthEnabled,
+        });
       }
 
       if (url.pathname === "/api/auth/me" && method === "GET") {
+        if (simulateEdgeRedirect) {
+          return new Response(null, { status: 302, headers: { Location: "/oauth2/start" } });
+        }
         if (!currentUser) {
           return jsonResponse({ error: "authentication required" }, 401);
         }
@@ -707,6 +721,81 @@ describe("Rust Home Server SPA foundation", () => {
         value: originalLocation,
       });
     }
+  });
+
+  it("shows Google SSO link, hides password form, and preserves origin on forward_auth sign-out", async () => {
+    forwardAuthEnabled = true;
+    registrationOpen = false;
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    await waitFor(() => {
+      const link = host.querySelector('a[href="/api/auth/reauth"]') as HTMLAnchorElement | null;
+      expect(link?.textContent).toBe("Sign in with Google");
+      expect(host.querySelector("form")).toBeNull();
+    });
+
+    dispose();
+    host.remove();
+
+    currentUser = {
+      id: "00000000-0000-0000-0000-000000000004",
+      email: "lan@example.com",
+      name: "lan",
+      createdAt: "2026-04-20T00:00:00Z",
+    };
+    logoutUrl = "/oauth2/sign_out";
+    const assignSpy = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, origin: "https://app.example.com", assign: assignSpy },
+    });
+
+    try {
+      const host2 = document.createElement("div");
+      document.body.appendChild(host2);
+      dispose = render(() => <App />, host2);
+
+      await waitFor(() => {
+        expect(host2.textContent).toContain("Signed in as lan");
+      });
+
+      const signOutBtn = Array.from(host2.querySelectorAll("button")).find(
+        (btn) => btn.textContent === "Sign out",
+      );
+      signOutBtn!.click();
+
+      const expectedSignIn =
+        "https://app.example.com/oauth2/sign_in?rd=" +
+        encodeURIComponent("https://app.example.com/");
+      const expectedLogout = `/oauth2/sign_out?rd=${encodeURIComponent(expectedSignIn)}`;
+      await waitFor(() => {
+        expect(assignSpy).toHaveBeenCalledWith(expectedLogout);
+      });
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it("shows neutral Sign in again link and hides password form on cold-boot edge redirect", async () => {
+    simulateEdgeRedirect = true;
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    await waitFor(() => {
+      const link = host.querySelector('a[href="/api/auth/reauth"]') as HTMLAnchorElement | null;
+      expect(link?.textContent).toBe("Sign in again");
+      expect(host.textContent).not.toContain("Cloudflare Access");
+      expect(host.querySelector("form")).toBeNull();
+    });
   });
 
   it("renders the household avatar image when avatarUrl is set and initials fallback otherwise", async () => {

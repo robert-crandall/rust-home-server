@@ -22,6 +22,7 @@ interface AuthSnapshot {
   user: User;
   registrationOpen: boolean;
   cloudflareAccessEnabled: boolean;
+  forwardAuthEnabled: boolean;
 }
 
 function readAuthSnapshot(): AuthSnapshot | null {
@@ -40,6 +41,7 @@ function readAuthSnapshot(): AuthSnapshot | null {
         user: parsed.user,
         registrationOpen: Boolean(parsed.registrationOpen),
         cloudflareAccessEnabled: Boolean(parsed.cloudflareAccessEnabled),
+        forwardAuthEnabled: Boolean(parsed.forwardAuthEnabled),
       };
     }
   } catch {
@@ -81,6 +83,7 @@ export interface AuthStore {
   user: Accessor<User | null>;
   registrationOpen: Accessor<boolean>;
   cloudflareAccessEnabled: Accessor<boolean>;
+  forwardAuthEnabled: Accessor<boolean>;
   cfAccessExpired: Accessor<boolean>;
   markCfAccessExpired: () => void;
   markUnauthorized: () => void;
@@ -104,6 +107,9 @@ export function AuthProvider(props: { children: JSX.Element }) {
   );
   const [cloudflareAccessEnabled, setCloudflareAccessEnabledSignal] =
     createSignal(initialSnapshot?.cloudflareAccessEnabled ?? false);
+  const [forwardAuthEnabled, setForwardAuthEnabledSignal] = createSignal(
+    initialSnapshot?.forwardAuthEnabled ?? false,
+  );
   const [cfAccessExpired, setCfAccessExpired] = createSignal(false);
 
   // Plain JS mirrors keep async logic independent of Solid 2.0 batched signal reads.
@@ -111,6 +117,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   let currentRegistrationOpen = initialSnapshot?.registrationOpen ?? false;
   let currentCloudflareAccessEnabled =
     initialSnapshot?.cloudflareAccessEnabled ?? false;
+  let currentForwardAuthEnabled = initialSnapshot?.forwardAuthEnabled ?? false;
   let authGeneration = 0;
   let authChannel: BroadcastChannel | null = null;
 
@@ -120,6 +127,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
       user: currentUser,
       registrationOpen: currentRegistrationOpen,
       cloudflareAccessEnabled: currentCloudflareAccessEnabled,
+      forwardAuthEnabled: currentForwardAuthEnabled,
     });
   }
 
@@ -140,11 +148,13 @@ export function AuthProvider(props: { children: JSX.Element }) {
     }
   }
 
-  function applyAppFlags(regOpen: boolean, cfEnabled: boolean) {
+  function applyAppFlags(regOpen: boolean, cfEnabled: boolean, faEnabled: boolean) {
     currentRegistrationOpen = regOpen;
     currentCloudflareAccessEnabled = cfEnabled;
+    currentForwardAuthEnabled = faEnabled;
     setRegistrationOpenSignal(regOpen);
     setCloudflareAccessEnabledSignal(cfEnabled);
+    setForwardAuthEnabledSignal(faEnabled);
     persistIfSignedIn();
   }
 
@@ -205,6 +215,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
         applyAppFlags(
           appRes.value.data.registrationOpen,
           appRes.value.data.cloudflareAccessEnabled,
+          Boolean(appRes.value.data.forwardAuthEnabled),
         );
       }
     }
@@ -283,7 +294,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
       });
       if (isCloudflareAccessRedirect(response)) {
         setCfAccessExpired(true);
-        return { error: "Session expired behind Cloudflare Access. Reload to sign in." };
+        return { error: "Session expired. Reload to sign in." };
       }
       if (error || !data) {
         return { error: error?.error ?? "Unable to sign in." };
@@ -304,7 +315,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
       });
       if (isCloudflareAccessRedirect(response)) {
         setCfAccessExpired(true);
-        return { error: "Session expired behind Cloudflare Access. Reload to sign in." };
+        return { error: "Session expired. Reload to sign in." };
       }
       if (error || !data) {
         return { error: error?.error ?? "Unable to create account." };
@@ -321,6 +332,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
         applyAppFlags(
           appRes.data.registrationOpen,
           appRes.data.cloudflareAccessEnabled,
+          Boolean(appRes.data.forwardAuthEnabled),
         );
       }
     } catch {
@@ -352,7 +364,16 @@ export function AuthProvider(props: { children: JSX.Element }) {
     setCfAccessExpired(false);
     broadcastAuthEvent("logout", signingOutUserId);
     if (logoutUrl) {
-      window.location.assign(logoutUrl);
+      if (logoutUrl === "/oauth2/sign_out") {
+        // Pause on the proxy sign-in button page after clearing the shared cookie,
+        // preserving the current app origin so signing back in returns here rather
+        // than landing on auth.example.com/.
+        const origin = window.location.origin;
+        const signInTarget = `${origin}/oauth2/sign_in?rd=${encodeURIComponent(`${origin}/`)}`;
+        window.location.assign(`${logoutUrl}?rd=${encodeURIComponent(signInTarget)}`);
+      } else {
+        window.location.assign(logoutUrl);
+      }
       return {};
     }
     try {
@@ -361,6 +382,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
         applyAppFlags(
           appRes.data.registrationOpen,
           appRes.data.cloudflareAccessEnabled,
+          Boolean(appRes.data.forwardAuthEnabled),
         );
       }
     } catch {
@@ -375,6 +397,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
     user,
     registrationOpen,
     cloudflareAccessEnabled,
+    forwardAuthEnabled,
     cfAccessExpired,
     markCfAccessExpired,
     markUnauthorized,
