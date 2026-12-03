@@ -19,9 +19,9 @@
 
 `src/bin/server.rs` owns `#[derive(Embed)] #[folder = "web/build"]`, while `src/routes.rs` owns `build_openapi_router()`. Because `src/bin/openapi.rs` calls `split_for_parts()` on `build_openapi_router()` without touching `rust-embed` or `PgPool`, `make spec` runs cleanly with neither `web/build` nor `DATABASE_URL`. CI's `spec` job enforces zero contract drift on every PR.
 
-### 2. First-User Bootstrap & Optional Multi-User Registration
+### 2. Edge Auth by Default & Optional Local Auth
 
-Each user registers or signs in with their own email and password (`users`), sessions (`sessions`), and personal access tokens (`api_tokens`). `ALLOW_OPEN_REGISTRATION` defaults to `false` so only the initial bootstrap account can register on a fresh database (serialized under a Postgres transaction advisory lock). Set `ALLOW_OPEN_REGISTRATION=true` for multi-user apps where users register their own isolated accounts.
+In `APP_ENV=production`, the server requires either `FORWARD_AUTH_SECRET` (trusted reverse-proxy `forward_auth`, e.g. Caddy + `oauth2-proxy`) or `CF_ACCESS_*` (Cloudflare Access JWTs), unless `ALLOW_LOCAL_AUTH=true` is explicitly set. In `APP_ENV=development` (or with `ALLOW_LOCAL_AUTH=true`), users can register and sign in with email and password (`users`), sessions (`sessions`), and personal access tokens (`api_tokens`).
 
 ### 3. Cookie vs. Bearer Separation & CSRF Defense
 

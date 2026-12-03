@@ -436,16 +436,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description Registration is closed */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorBody"];
-                };
-            };
-            /** @description Email already registered or conflicting Cloudflare Access session */
+            /** @description Email already registered or conflicting external auth session */
             409: {
                 headers: {
                     [name: string]: unknown;

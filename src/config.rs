@@ -29,7 +29,7 @@ pub struct Config {
     pub database_url: String,
     pub listen_addr: SocketAddr,
     pub secure_cookies: bool,
-    pub allow_open_registration: bool,
+    pub allow_local_auth: bool,
     pub cf_access: Option<CfAccessConfig>,
     pub forward_auth: Option<ForwardAuthConfig>,
     pub household_users_file: Option<PathBuf>,
@@ -71,19 +71,17 @@ impl Config {
             }
         };
 
-        let allow_open_registration = match vars
-            .get("ALLOW_OPEN_REGISTRATION")
+        let allow_local_auth = match vars
+            .get("ALLOW_LOCAL_AUTH")
             .map(|v| v.trim())
             .filter(|v| !v.is_empty())
         {
-            // Default to false so only the initial bootstrap account can register;
-            // set to true to allow open multi-user registration.
             None => false,
             Some("true" | "1") => true,
             Some("false" | "0") => false,
             Some(other) => {
                 return Err(format!(
-                    "ALLOW_OPEN_REGISTRATION must be 'true' or 'false' (got '{other}')"
+                    "ALLOW_LOCAL_AUTH must be 'true' or 'false' (got '{other}')"
                 ));
             }
         };
@@ -147,6 +145,13 @@ impl Config {
             );
         }
 
+        if secure_cookies && forward_auth.is_none() && cf_access.is_none() && !allow_local_auth {
+            return Err(
+                "APP_ENV=production requires FORWARD_AUTH_SECRET or CF_ACCESS_* (set ALLOW_LOCAL_AUTH=true to explicitly allow local password auth in production)"
+                    .to_string(),
+            );
+        }
+
         let household_users_file = vars
             .get("HOUSEHOLD_USERS_FILE")
             .map(|v| v.trim())
@@ -157,7 +162,7 @@ impl Config {
             database_url,
             listen_addr,
             secure_cookies,
-            allow_open_registration,
+            allow_local_auth,
             cf_access,
             forward_auth,
             household_users_file,
@@ -232,13 +237,29 @@ mod tests {
         );
         let cfg = Config::from_map(&vars).unwrap();
         assert!(!cfg.secure_cookies);
-        assert!(!cfg.allow_open_registration);
+        assert!(!cfg.allow_local_auth);
 
+        // Production fails closed without FORWARD_AUTH_SECRET, CF_ACCESS_*, or ALLOW_LOCAL_AUTH=true.
         vars.insert("APP_ENV".into(), "production".into());
-        vars.insert("ALLOW_OPEN_REGISTRATION".into(), "true".into());
+        assert!(Config::from_map(&vars).is_err());
+
+        // Explicit ALLOW_LOCAL_AUTH=true permits local password auth in production.
+        vars.insert("ALLOW_LOCAL_AUTH".into(), "true".into());
         let prod = Config::from_map(&vars).unwrap();
         assert!(prod.secure_cookies);
-        assert!(prod.allow_open_registration);
+        assert!(prod.allow_local_auth);
+
+        // FORWARD_AUTH_SECRET satisfies production auth requirement without ALLOW_LOCAL_AUTH.
+        vars.remove("ALLOW_LOCAL_AUTH");
+        vars.insert("FORWARD_AUTH_SECRET".into(), "s".repeat(32));
+        let prod_fa = Config::from_map(&vars).unwrap();
+        assert!(prod_fa.secure_cookies);
+        assert!(prod_fa.forward_auth.is_some());
+
+        // Invalid ALLOW_LOCAL_AUTH value fails.
+        vars.insert("ALLOW_LOCAL_AUTH".into(), "maybe".into());
+        assert!(Config::from_map(&vars).is_err());
+        vars.remove("ALLOW_LOCAL_AUTH");
 
         vars.insert("APP_ENV".into(), "prod".into());
         assert!(Config::from_map(&vars).is_err());
