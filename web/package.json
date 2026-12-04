@@ -12,9 +12,11 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@solidjs/web": "2.0.4",
+    "dompurify": "^3.5.0",
+    "marked": "^18.3.0",
     "openapi-fetch": "^0.17.0",
-    "solid-js": "2.0.4",
-    "@solidjs/web": "2.0.4"
+    "solid-js": "2.0.4"
   },
   "devDependencies": {
     "@solidjs/diagnostics": "2.0.4",
