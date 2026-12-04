@@ -1085,7 +1085,7 @@ mod tests {
                 "exp": now + 300,
                 "email": "alice@example.com",
             }),
-            &jsonwebtoken::EncodingKey::from_secret(b"secret"),
+            &jsonwebtoken::EncodingKey::from_secret(b"secret").expect("hs256 key"),
         )
         .expect("sign hs256");
         assert!(verify_cf_access_jwt(&hs_token, &jwks, team, aud).is_err());
