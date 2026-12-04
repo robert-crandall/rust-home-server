@@ -116,7 +116,7 @@ Changes to `users.yaml` hot-reload without restarting containers, override each 
 Downstream apps can call OpenAI and OpenRouter Chat Completions through `app::llm::LlmClient` without coupling base server startup or OpenAPI generation to LLM credentials:
 
 ```rust
-use app::llm::{CompletionRequest, LlmClient, Message, ReasoningEffort};
+use app::llm::{CompletionRequest, LlmClient, Message};
 
 if let Some(llm) = LlmClient::from_env()? {
     let req = CompletionRequest::new(vec![
@@ -124,8 +124,7 @@ if let Some(llm) = LlmClient::from_env()? {
         Message::user(entry_text),
     ])
     .max_output_tokens(32_768)
-    .context_window(200_000)
-    .reasoning_effort(ReasoningEffort::Medium);
+    .context_window(200_000);
 
     // Inspect resolved limits (e.g. effective.available_input_tokens()) before sending.
     let effective = llm.resolve(&req)?;

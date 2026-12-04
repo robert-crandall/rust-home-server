@@ -236,7 +236,8 @@ fn rejects_invalid_request_limits_and_extra_body_collisions() {
         .unwrap_err();
     assert!(matches!(err, LlmError::InvalidRequest(_)));
 
-    // Reserved extra_body key rejected.
+    // Reserved typed extra_body key directs callers to the typed CompletionRequest field;
+    // unsupported features report unsupported instead of a nonexistent field.
     let err = client
         .resolve(
             &CompletionRequest::new(vec![Message::user("hi")])
@@ -245,6 +246,20 @@ fn rejects_invalid_request_limits_and_extra_body_collisions() {
         )
         .unwrap_err();
     assert!(matches!(err, LlmError::InvalidRequest(_)));
+    assert!(err.to_string().contains("typed CompletionRequest field"));
+
+    for unsupported in ["stream", "stream_options", "response_format"] {
+        let err = client
+            .resolve(
+                &CompletionRequest::new(vec![Message::user("hi")])
+                    .provider(ProviderId::OpenAi)
+                    .extra_param(unsupported, json!(true)),
+            )
+            .unwrap_err();
+        assert!(matches!(err, LlmError::InvalidRequest(_)));
+        assert!(err.to_string().contains("not supported"));
+        assert!(!err.to_string().contains("typed CompletionRequest field"));
+    }
 
     // OpenRouter reasoning.effort collision rejected when typed reasoning_effort is set.
     let err = client

@@ -23,16 +23,14 @@ use config::{resolve_override, validate_temperature, validate_timeout};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-const ALWAYS_RESERVED_EXTRA_KEYS: &[&str] = &[
+const TYPED_EXTRA_KEYS: &[&str] = &[
     "model",
     "messages",
-    "stream",
-    "stream_options",
     "max_tokens",
     "max_completion_tokens",
-    "response_format",
     "temperature",
 ];
+const UNSUPPORTED_EXTRA_KEYS: &[&str] = &["stream", "stream_options", "response_format"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -534,12 +532,21 @@ fn validate_extra_body(
     reasoning_effort: Option<ReasoningEffort>,
     extra_body: &Map<String, Value>,
 ) -> Result<(), LlmError> {
-    for key in ALWAYS_RESERVED_EXTRA_KEYS {
-        if extra_body.contains_key(*key) {
-            return Err(LlmError::InvalidRequest(format!(
-                "extra_body key '{key}' is reserved; use the typed CompletionRequest field instead"
-            )));
-        }
+    if let Some(key) = TYPED_EXTRA_KEYS
+        .iter()
+        .find(|k| extra_body.contains_key(**k))
+    {
+        return Err(LlmError::InvalidRequest(format!(
+            "extra_body key '{key}' is reserved; use the typed CompletionRequest field instead"
+        )));
+    }
+    if let Some(key) = UNSUPPORTED_EXTRA_KEYS
+        .iter()
+        .find(|k| extra_body.contains_key(**k))
+    {
+        return Err(LlmError::InvalidRequest(format!(
+            "extra_body key '{key}' is not supported by LlmClient::complete"
+        )));
     }
 
     match provider {
