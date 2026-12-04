@@ -1070,6 +1070,24 @@ async fn complete_json_openrouter_merges_provider_and_enforces_stop_and_schema()
             }),
         )
         .route(
+            "/truncated-empty/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "model": "openai/o3",
+                    "choices": [{
+                        "message": { "role": "assistant", "content": null },
+                        "finish_reason": "length"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 20,
+                        "completion_tokens": 4000,
+                        "total_tokens": 4020,
+                        "completion_tokens_details": { "reasoning_tokens": 4000 }
+                    }
+                }))
+            }),
+        )
+        .route(
             "/bad-json/chat/completions",
             post(|| async {
                 Json(json!({
@@ -1224,6 +1242,37 @@ async fn complete_json_openrouter_merges_provider_and_enforces_stop_and_schema()
             finish_reason: Some(FinishReason::Length),
             max_output_tokens: 4000,
             reasoning_tokens: Some(3990),
+            ..
+        }
+    ));
+
+    // Empty length-truncated response (e.g., reasoning budget exhausted) also returns
+    // IncompleteStructuredOutput for structured calls while prose keeps OutputBudgetExhausted.
+    let empty_trunc_err = make_client("truncated-empty")
+        .complete_json::<JournalSummary>(
+            &CompletionRequest::new(vec![Message::user("hi")]).max_output_tokens(4000),
+            &schema,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        empty_trunc_err,
+        LlmError::IncompleteStructuredOutput {
+            finish_reason: Some(FinishReason::Length),
+            max_output_tokens: 4000,
+            reasoning_tokens: Some(4000),
+            ..
+        }
+    ));
+    let prose_exhausted = make_client("truncated-empty")
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]).max_output_tokens(4000))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        prose_exhausted,
+        LlmError::OutputBudgetExhausted {
+            max_output_tokens: 4000,
+            reasoning_tokens: Some(4000),
             ..
         }
     ));
@@ -1399,6 +1448,20 @@ async fn stream_collects_deltas_late_usage_and_errors_on_premature_eof_or_late_f
                     .unwrap()
             }),
         )
+        .route(
+            "/delta-then-bad-utf8/chat/completions",
+            post(|| async {
+                let mut payload =
+                    b"data: {\"model\":\"gpt-5\",\"choices\":[{\"delta\":{\"content\":\"before error\"}}]}\n\n"
+                        .to_vec();
+                payload.extend_from_slice(b"data: \xff\xfe\n\n");
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(payload))
+                    .unwrap()
+            }),
+        )
         .with_state(capture.clone());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1495,6 +1558,21 @@ async fn stream_collects_deltas_late_usage_and_errors_on_premature_eof_or_late_f
         LlmError::Refusal { refusal, .. } => assert_eq!(refusal, "Cannot comply."),
         other => panic!("expected Refusal error, got {other:?}"),
     }
+
+    // Valid frames parsed before a later error in the same HTTP chunk are yielded in order first.
+    let mut mixed_stream = make_client("delta-then-bad-utf8")
+        .stream(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        mixed_stream.next().await.unwrap().unwrap(),
+        StreamEvent::Delta("before error".into())
+    );
+    assert!(matches!(
+        mixed_stream.next().await.unwrap().unwrap_err(),
+        LlmError::Provider { .. }
+    ));
+    assert!(mixed_stream.next().await.is_none());
 }
 
 #[tokio::test]

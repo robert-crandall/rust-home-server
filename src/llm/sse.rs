@@ -124,6 +124,7 @@ pub struct CompletionStream {
     usage: Option<Usage>,
     refusal_buf: String,
     emitted_text: bool,
+    pending_error: Option<LlmError>,
     done: bool,
 }
 
@@ -158,6 +159,7 @@ impl CompletionStream {
             usage: None,
             refusal_buf: String::new(),
             emitted_text: false,
+            pending_error: None,
             done: false,
         }
     }
@@ -179,15 +181,19 @@ impl CompletionStream {
                 }
             }
 
+            if let Some(err) = self.pending_error.take() {
+                self.done = true;
+                return Some(Err(err));
+            }
+
             match self.resp.chunk().await {
                 Ok(Some(chunk)) => {
                     if let Err(msg) = self.parser.push_bytes(&chunk) {
-                        self.done = true;
-                        return Some(Err(LlmError::Provider {
+                        self.pending_error = Some(LlmError::Provider {
                             provider: self.provider,
                             code: None,
                             message: scrub_text(&msg, &self.api_key),
-                        }));
+                        });
                     }
                 }
                 Ok(None) => {

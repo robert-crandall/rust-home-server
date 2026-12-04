@@ -125,8 +125,7 @@ pub(crate) async fn complete(
     req: &CompletionRequest,
 ) -> Result<Completion, LlmError> {
     let body = build_request_body(params, req);
-    let (completion, _) = execute_blocking(http, provider_cfg, params, &body).await?;
-    Ok(completion)
+    execute_blocking(http, provider_cfg, params, &body, false).await
 }
 
 pub(crate) async fn complete_json<T: DeserializeOwned>(
@@ -158,17 +157,7 @@ pub(crate) async fn complete_json<T: DeserializeOwned>(
         provider_obj.insert("require_parameters".into(), Value::Bool(true));
     }
 
-    let (completion, raw_finish_reason) =
-        execute_blocking(http, provider_cfg, params, &body).await?;
-    if raw_finish_reason != Some(FinishReason::Stop) {
-        return Err(LlmError::IncompleteStructuredOutput {
-            provider: completion.provider,
-            model: completion.model,
-            finish_reason: raw_finish_reason,
-            max_output_tokens: params.max_output_tokens,
-            reasoning_tokens: completion.usage.and_then(|u| u.reasoning_tokens),
-        });
-    }
+    let completion = execute_blocking(http, provider_cfg, params, &body, true).await?;
 
     let value = serde_json::from_str::<T>(&completion.text).map_err(|err| {
         LlmError::InvalidStructuredOutput {
@@ -225,7 +214,8 @@ async fn execute_blocking(
     provider_cfg: &ProviderConfig,
     params: &EffectiveParams,
     body: &Map<String, Value>,
-) -> Result<(Completion, Option<FinishReason>), LlmError> {
+    structured: bool,
+) -> Result<Completion, LlmError> {
     let resp = post_json(
         http,
         params.provider,
@@ -316,7 +306,16 @@ async fn execute_blocking(
     let usage = parsed.usage.map(WireUsage::into_usage);
 
     let raw_finish_reason = (!finish_raw.is_empty()).then(|| FinishReason::from_wire(finish_raw));
-    let finish_reason = raw_finish_reason.clone().unwrap_or(FinishReason::Stop);
+    if structured && raw_finish_reason != Some(FinishReason::Stop) {
+        return Err(LlmError::IncompleteStructuredOutput {
+            provider: params.provider,
+            model,
+            finish_reason: raw_finish_reason,
+            max_output_tokens: params.max_output_tokens,
+            reasoning_tokens: usage.and_then(|u| u.reasoning_tokens),
+        });
+    }
+    let finish_reason = raw_finish_reason.unwrap_or(FinishReason::Stop);
 
     let text = choice
         .message
@@ -339,16 +338,13 @@ async fn execute_blocking(
         });
     }
 
-    Ok((
-        Completion {
-            provider: params.provider,
-            model,
-            text,
-            finish_reason,
-            usage,
-        },
-        raw_finish_reason,
-    ))
+    Ok(Completion {
+        provider: params.provider,
+        model,
+        text,
+        finish_reason,
+        usage,
+    })
 }
 
 async fn read_error_snippet(mut resp: reqwest::Response, api_key: &str) -> String {
