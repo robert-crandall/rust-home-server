@@ -2,6 +2,8 @@
 //! 4-tier overridable defaults (request -> provider config -> global env -> built-in).
 
 pub mod config;
+pub mod schema;
+pub mod sse;
 mod wire;
 
 use std::collections::BTreeMap;
@@ -9,6 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -18,6 +21,8 @@ pub use config::{
     DEFAULT_TIMEOUT_SECS, LlmConfig, LlmDefaults, ParamOverride, ProviderConfig, ProviderId,
     ReasoningEffort,
 };
+pub use schema::{JsonSchema, StructuredCompletion};
+pub use sse::{CompletionStream, StreamEvent};
 
 use config::{resolve_override, validate_temperature, validate_timeout};
 
@@ -255,6 +260,22 @@ pub enum LlmError {
         provider: ProviderId,
         model: String,
     },
+    IncompleteStructuredOutput {
+        provider: ProviderId,
+        model: String,
+        finish_reason: FinishReason,
+        max_output_tokens: u32,
+        reasoning_tokens: Option<u32>,
+    },
+    InvalidStructuredOutput {
+        provider: ProviderId,
+        model: String,
+        schema_name: String,
+        message: String,
+    },
+    StreamIncomplete {
+        provider: ProviderId,
+    },
 }
 
 impl LlmError {
@@ -351,6 +372,39 @@ impl fmt::Display for LlmError {
                 write!(
                     f,
                     "LLM returned an empty response from {provider} ({model})"
+                )
+            }
+            Self::IncompleteStructuredOutput {
+                provider,
+                model,
+                finish_reason,
+                max_output_tokens,
+                reasoning_tokens,
+            } => match reasoning_tokens {
+                Some(reasoning) if *reasoning > 0 && *finish_reason == FinishReason::Length => {
+                    write!(
+                        f,
+                        "structured LLM response on {provider} ({model}) did not complete: finish_reason={finish_reason} after {reasoning} reasoning tokens (max_output_tokens={max_output_tokens}); raise max_output_tokens or lower reasoning_effort"
+                    )
+                }
+                _ => write!(
+                    f,
+                    "structured LLM response on {provider} ({model}) did not complete: finish_reason={finish_reason} (max_output_tokens={max_output_tokens})"
+                ),
+            },
+            Self::InvalidStructuredOutput {
+                provider,
+                model,
+                schema_name,
+                message,
+            } => write!(
+                f,
+                "structured LLM response on {provider} ({model}, schema '{schema_name}') failed JSON decoding: {message}"
+            ),
+            Self::StreamIncomplete { provider } => {
+                write!(
+                    f,
+                    "LLM stream from {provider} ended before the [DONE] sentinel"
                 )
             }
         }
@@ -508,6 +562,26 @@ impl LlmClient {
         let params = self.resolve(req)?;
         let provider_cfg = &self.inner.config.providers[&params.provider];
         wire::complete(&self.inner.http, provider_cfg, &params, req).await
+    }
+
+    /// Runs a structured JSON completion with `response_format` (`json_schema`), requires
+    /// `finish_reason == Stop`, and deserializes the returned JSON into `T`.
+    pub async fn complete_json<T: DeserializeOwned>(
+        &self,
+        req: &CompletionRequest,
+        schema: &JsonSchema,
+    ) -> Result<StructuredCompletion<T>, LlmError> {
+        schema.validate()?;
+        let params = self.resolve(req)?;
+        let provider_cfg = &self.inner.config.providers[&params.provider];
+        wire::complete_json(&self.inner.http, provider_cfg, &params, req, schema).await
+    }
+
+    /// Starts a streaming Chat Completions request and returns a pull-based `CompletionStream`.
+    pub async fn stream(&self, req: &CompletionRequest) -> Result<CompletionStream, LlmError> {
+        let params = self.resolve(req)?;
+        let provider_cfg = &self.inner.config.providers[&params.provider];
+        wire::stream(&self.inner.http, provider_cfg, &params, req).await
     }
 }
 

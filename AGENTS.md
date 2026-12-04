@@ -71,7 +71,7 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
 
 ## Outbound LLM Client (`src/llm/`)
 
-- `app::llm` (`src/llm/mod.rs`, `src/llm/config.rs`, `src/llm/wire.rs`) is an opt-in Chat Completions client supporting OpenAI and OpenRouter without coupling base server `Config` or `AppState` to LLM credentials.
+- `app::llm` (`src/llm/mod.rs`, `src/llm/config.rs`, `src/llm/wire.rs`, `src/llm/schema.rs`, `src/llm/sse.rs`) is an opt-in Chat Completions client supporting OpenAI and OpenRouter (blocking `complete`, structured `complete_json`, and pull-based SSE `stream`) without coupling base server `Config` or `AppState` to LLM credentials.
 - Resolution order is strictly `CompletionRequest` -> per-provider (`OPENAI_*` / `OPENROUTER_*`) -> global (`LLM_*`) -> built-in defaults (`max_output_tokens = 16_384`, `context_window = 128_000`, `timeout = 120s`, `temperature` and `reasoning_effort` omitted). Use `ParamOverride::Unset` (or `=unset` in env) to clear inherited optional defaults.
 - `timeout` is always a total request deadline across headers and body consumption, redirects are disabled (`redirect::Policy::none()`), and error bodies are capped at 4 KiB before API key redaction and trailing partial-key trimming.
 

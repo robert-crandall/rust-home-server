@@ -1,0 +1,378 @@
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use super::config::ProviderId;
+use super::wire::{WireError, WireUsage, map_reqwest_error, scrub_text};
+use super::{Completion, FinishReason, LlmError, Usage};
+
+const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    Delta(String),
+    Completed {
+        provider: ProviderId,
+        model: String,
+        finish_reason: FinishReason,
+        usage: Option<Usage>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SseFrame {
+    Data(String),
+    Done,
+}
+
+/// Byte-buffered SSE frame parser that preserves multi-byte UTF-8 characters split across
+/// arbitrary TCP/HTTP chunk boundaries and ignores `:` keepalive comment lines.
+#[derive(Debug, Default)]
+pub(crate) struct SseParser {
+    line_buf: Vec<u8>,
+    data_lines: Vec<String>,
+    event_bytes: usize,
+    frames: VecDeque<SseFrame>,
+}
+
+impl SseParser {
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        for &byte in bytes {
+            if byte == b'\n' {
+                if self.line_buf.last() == Some(&b'\r') {
+                    self.line_buf.pop();
+                }
+                let line = std::mem::take(&mut self.line_buf);
+                self.process_line(&line)?;
+            } else {
+                self.line_buf.push(byte);
+                if self.line_buf.len() + self.event_bytes > MAX_SSE_EVENT_BYTES {
+                    return Err(format!(
+                        "SSE event exceeded {MAX_SSE_EVENT_BYTES}-byte safety limit"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pop_frame(&mut self) -> Option<SseFrame> {
+        self.frames.pop_front()
+    }
+
+    fn process_line(&mut self, raw: &[u8]) -> Result<(), String> {
+        if raw.is_empty() {
+            self.flush_event();
+            return Ok(());
+        }
+        if raw[0] == b':' {
+            return Ok(());
+        }
+        let line = std::str::from_utf8(raw)
+            .map_err(|err| format!("invalid UTF-8 in SSE stream: {err}"))?;
+        if let Some(rest) = line.strip_prefix("data:") {
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            self.event_bytes += payload.len();
+            if self.event_bytes > MAX_SSE_EVENT_BYTES {
+                return Err(format!(
+                    "SSE event exceeded {MAX_SSE_EVENT_BYTES}-byte safety limit"
+                ));
+            }
+            self.data_lines.push(payload.to_string());
+        }
+        Ok(())
+    }
+
+    fn flush_event(&mut self) {
+        if self.data_lines.is_empty() {
+            return;
+        }
+        let joined = self.data_lines.join("\n");
+        self.data_lines.clear();
+        self.event_bytes = 0;
+        if joined == "[DONE]" {
+            self.frames.push_back(SseFrame::Done);
+        } else {
+            self.frames.push_back(SseFrame::Data(joined));
+        }
+    }
+}
+
+/// Pull-based SSE stream returned by `LlmClient::stream`.
+///
+/// Dropping `CompletionStream` drops the underlying `reqwest::Response`, cancelling the HTTP
+/// stream cleanly.
+pub struct CompletionStream {
+    resp: reqwest::Response,
+    provider: ProviderId,
+    api_key: String,
+    timeout: Duration,
+    max_output_tokens: u32,
+    model: String,
+    parser: SseParser,
+    finish_reason: Option<FinishReason>,
+    usage: Option<Usage>,
+    refusal_buf: String,
+    emitted_text: bool,
+    done: bool,
+}
+
+impl CompletionStream {
+    pub(crate) fn new(
+        resp: reqwest::Response,
+        provider: ProviderId,
+        api_key: String,
+        timeout: Duration,
+        max_output_tokens: u32,
+        requested_model: String,
+    ) -> Self {
+        Self {
+            resp,
+            provider,
+            api_key,
+            timeout,
+            max_output_tokens,
+            model: requested_model,
+            parser: SseParser::default(),
+            finish_reason: None,
+            usage: None,
+            refusal_buf: String::new(),
+            emitted_text: false,
+            done: false,
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<Result<StreamEvent, LlmError>> {
+        if self.done {
+            return None;
+        }
+
+        loop {
+            if let Some(frame) = self.parser.pop_frame() {
+                match self.handle_frame(frame) {
+                    FrameOutcome::Continue => continue,
+                    FrameOutcome::Yield(event) => return Some(Ok(event)),
+                    FrameOutcome::Finish(result) => {
+                        self.done = true;
+                        return Some(result);
+                    }
+                }
+            }
+
+            match self.resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(msg) = self.parser.push_bytes(&chunk) {
+                        self.done = true;
+                        return Some(Err(LlmError::Provider {
+                            provider: self.provider,
+                            code: None,
+                            message: scrub_text(&msg, &self.api_key),
+                        }));
+                    }
+                }
+                Ok(None) => {
+                    self.done = true;
+                    if !self.refusal_buf.trim().is_empty() {
+                        return Some(Err(LlmError::Refusal {
+                            provider: self.provider,
+                            model: self.model.clone(),
+                            refusal: scrub_text(self.refusal_buf.trim(), &self.api_key),
+                        }));
+                    }
+                    return Some(Err(LlmError::StreamIncomplete {
+                        provider: self.provider,
+                    }));
+                }
+                Err(err) => {
+                    self.done = true;
+                    return Some(Err(map_reqwest_error(
+                        err,
+                        self.provider,
+                        self.timeout,
+                        &self.api_key,
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Consumes the stream to completion and collects all text deltas into a `Completion`.
+    pub async fn collect(mut self) -> Result<Completion, LlmError> {
+        let mut text = String::new();
+        while let Some(item) = self.next().await {
+            match item? {
+                StreamEvent::Delta(delta) => text.push_str(&delta),
+                StreamEvent::Completed {
+                    provider,
+                    model,
+                    finish_reason,
+                    usage,
+                } => {
+                    return Ok(Completion {
+                        provider,
+                        model,
+                        text,
+                        finish_reason,
+                        usage,
+                    });
+                }
+            }
+        }
+        Err(LlmError::StreamIncomplete {
+            provider: self.provider,
+        })
+    }
+
+    fn handle_frame(&mut self, frame: SseFrame) -> FrameOutcome {
+        match frame {
+            SseFrame::Done => {
+                if !self.refusal_buf.trim().is_empty() {
+                    return FrameOutcome::Finish(Err(LlmError::Refusal {
+                        provider: self.provider,
+                        model: self.model.clone(),
+                        refusal: scrub_text(self.refusal_buf.trim(), &self.api_key),
+                    }));
+                }
+                let finish_reason = self.finish_reason.clone().unwrap_or(FinishReason::Stop);
+                if finish_reason == FinishReason::Length && !self.emitted_text {
+                    return FrameOutcome::Finish(Err(LlmError::OutputBudgetExhausted {
+                        provider: self.provider,
+                        model: self.model.clone(),
+                        max_output_tokens: self.max_output_tokens,
+                        reasoning_tokens: self.usage.and_then(|u| u.reasoning_tokens),
+                    }));
+                }
+                if !self.emitted_text {
+                    return FrameOutcome::Finish(Err(LlmError::EmptyResponse {
+                        provider: self.provider,
+                        model: self.model.clone(),
+                    }));
+                }
+                FrameOutcome::Finish(Ok(StreamEvent::Completed {
+                    provider: self.provider,
+                    model: self.model.clone(),
+                    finish_reason,
+                    usage: self.usage,
+                }))
+            }
+            SseFrame::Data(payload) => self.handle_data(&payload),
+        }
+    }
+
+    fn handle_data(&mut self, payload: &str) -> FrameOutcome {
+        let chunk: WireStreamChunk = match serde_json::from_str(payload) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return FrameOutcome::Finish(Err(LlmError::Provider {
+                    provider: self.provider,
+                    code: None,
+                    message: format!(
+                        "failed to decode SSE chunk JSON: {}",
+                        scrub_text(&err.to_string(), &self.api_key)
+                    ),
+                }));
+            }
+        };
+
+        if let Some(error) = chunk.error {
+            return FrameOutcome::Finish(Err(LlmError::Provider {
+                provider: self.provider,
+                code: error.numeric_code(),
+                message: scrub_text(&error.format_message(), &self.api_key),
+            }));
+        }
+
+        if let Some(model) = chunk.model.filter(|m| !m.trim().is_empty()) {
+            self.model = model;
+        }
+
+        if let Some(usage) = chunk.usage {
+            self.usage = Some(usage.into_usage());
+        }
+
+        let Some(choice) = chunk.choices.into_iter().next() else {
+            return FrameOutcome::Continue;
+        };
+
+        if let Some(error) = choice.error {
+            return FrameOutcome::Finish(Err(LlmError::Provider {
+                provider: self.provider,
+                code: error.numeric_code(),
+                message: scrub_text(&error.format_message(), &self.api_key),
+            }));
+        }
+
+        if let Some(refusal) = choice
+            .delta
+            .as_ref()
+            .and_then(|d| d.refusal.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            self.refusal_buf.push_str(refusal);
+        }
+
+        if let Some(finish_raw) = choice.finish_reason.as_deref().filter(|s| !s.is_empty()) {
+            if finish_raw == "error" {
+                return FrameOutcome::Finish(Err(LlmError::Provider {
+                    provider: self.provider,
+                    code: None,
+                    message: "upstream returned finish_reason=error".into(),
+                }));
+            }
+            if !self.refusal_buf.trim().is_empty() {
+                return FrameOutcome::Finish(Err(LlmError::Refusal {
+                    provider: self.provider,
+                    model: self.model.clone(),
+                    refusal: scrub_text(self.refusal_buf.trim(), &self.api_key),
+                }));
+            }
+            if finish_raw == "content_filter" {
+                return FrameOutcome::Finish(Err(LlmError::ContentFilter {
+                    provider: self.provider,
+                    model: self.model.clone(),
+                }));
+            }
+            self.finish_reason = Some(FinishReason::from_wire(finish_raw));
+        }
+
+        if let Some(content) = choice
+            .delta
+            .and_then(|d| d.content)
+            .filter(|s| !s.is_empty())
+        {
+            self.emitted_text = true;
+            return FrameOutcome::Yield(StreamEvent::Delta(content));
+        }
+
+        FrameOutcome::Continue
+    }
+}
+
+enum FrameOutcome {
+    Continue,
+    Yield(StreamEvent),
+    Finish(Result<StreamEvent, LlmError>),
+}
+
+#[derive(Debug, Deserialize)]
+struct WireStreamChunk {
+    model: Option<String>,
+    #[serde(default)]
+    choices: Vec<WireStreamChoice>,
+    usage: Option<WireUsage>,
+    error: Option<WireError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireStreamChoice {
+    delta: Option<WireStreamDelta>,
+    finish_reason: Option<String>,
+    error: Option<WireError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireStreamDelta {
+    content: Option<String>,
+    refusal: Option<String>,
+}

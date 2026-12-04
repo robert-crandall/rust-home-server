@@ -3,9 +3,12 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use super::config::{ProviderConfig, ProviderId};
+use super::schema::{JsonSchema, StructuredCompletion};
+use super::sse::CompletionStream;
 use super::{Completion, CompletionRequest, EffectiveParams, FinishReason, LlmError, Usage};
 
 const MAX_ERROR_BODY_BYTES: usize = 4096;
@@ -122,11 +125,108 @@ pub(crate) async fn complete(
     req: &CompletionRequest,
 ) -> Result<Completion, LlmError> {
     let body = build_request_body(params, req);
+    execute_blocking(http, provider_cfg, params, &body).await
+}
+
+pub(crate) async fn complete_json<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    provider_cfg: &ProviderConfig,
+    params: &EffectiveParams,
+    req: &CompletionRequest,
+    schema: &JsonSchema,
+) -> Result<StructuredCompletion<T>, LlmError> {
+    let mut body = build_request_body(params, req);
+    body.insert("response_format".into(), schema.to_response_format());
+
+    if params.provider == ProviderId::OpenRouter {
+        let provider_entry = body
+            .entry("provider".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let provider_obj = provider_entry.as_object_mut().ok_or_else(|| {
+            LlmError::InvalidRequest(
+                "extra_body.provider must be a JSON object for OpenRouter".into(),
+            )
+        })?;
+        if let Some(existing) = provider_obj.get("require_parameters")
+            && existing != &Value::Bool(true)
+        {
+            return Err(LlmError::InvalidRequest(
+                "extra_body.provider.require_parameters conflicts with structured output (must be true or omitted)".into(),
+            ));
+        }
+        provider_obj.insert("require_parameters".into(), Value::Bool(true));
+    }
+
+    let completion = execute_blocking(http, provider_cfg, params, &body).await?;
+    if completion.finish_reason != FinishReason::Stop {
+        return Err(LlmError::IncompleteStructuredOutput {
+            provider: completion.provider,
+            model: completion.model,
+            finish_reason: completion.finish_reason,
+            max_output_tokens: params.max_output_tokens,
+            reasoning_tokens: completion.usage.and_then(|u| u.reasoning_tokens),
+        });
+    }
+
+    let value = serde_json::from_str::<T>(&completion.text).map_err(|err| {
+        LlmError::InvalidStructuredOutput {
+            provider: completion.provider,
+            model: completion.model.clone(),
+            schema_name: schema.name.clone(),
+            message: err.to_string(),
+        }
+    })?;
+
+    Ok(StructuredCompletion {
+        provider: completion.provider,
+        model: completion.model,
+        value,
+        raw_text: completion.text,
+        usage: completion.usage,
+    })
+}
+
+pub(crate) async fn stream(
+    http: &reqwest::Client,
+    provider_cfg: &ProviderConfig,
+    params: &EffectiveParams,
+    req: &CompletionRequest,
+) -> Result<CompletionStream, LlmError> {
+    let mut body = build_request_body(params, req);
+    body.insert("stream".into(), Value::Bool(true));
+    body.insert("stream_options".into(), json!({ "include_usage": true }));
+
     let resp = post_json(
         http,
         params.provider,
         provider_cfg,
         &body,
+        "text/event-stream",
+        params.timeout,
+    )
+    .await?;
+
+    Ok(CompletionStream::new(
+        resp,
+        params.provider,
+        provider_cfg.api_key.expose().to_string(),
+        params.timeout,
+        params.max_output_tokens,
+        params.model.clone(),
+    ))
+}
+
+async fn execute_blocking(
+    http: &reqwest::Client,
+    provider_cfg: &ProviderConfig,
+    params: &EffectiveParams,
+    body: &Map<String, Value>,
+) -> Result<Completion, LlmError> {
+    let resp = post_json(
+        http,
+        params.provider,
+        provider_cfg,
+        body,
         "application/json",
         params.timeout,
     )
@@ -209,12 +309,7 @@ pub(crate) async fn complete(
         });
     }
 
-    let usage = parsed.usage.map(|u| Usage {
-        prompt_tokens: u.prompt_tokens,
-        completion_tokens: u.completion_tokens,
-        total_tokens: u.total_tokens,
-        reasoning_tokens: u.completion_tokens_details.and_then(|d| d.reasoning_tokens),
-    });
+    let usage = parsed.usage.map(WireUsage::into_usage);
 
     let finish_reason = if finish_raw.is_empty() {
         FinishReason::Stop
@@ -370,23 +465,36 @@ struct WireMessage {
 }
 
 #[derive(Debug, Deserialize)]
-struct WireUsage {
+pub(crate) struct WireUsage {
     #[serde(default)]
-    prompt_tokens: u32,
+    pub(crate) prompt_tokens: u32,
     #[serde(default)]
-    completion_tokens: u32,
+    pub(crate) completion_tokens: u32,
     #[serde(default)]
-    total_tokens: u32,
-    completion_tokens_details: Option<WireCompletionTokensDetails>,
+    pub(crate) total_tokens: u32,
+    pub(crate) completion_tokens_details: Option<WireCompletionTokensDetails>,
+}
+
+impl WireUsage {
+    pub(crate) fn into_usage(self) -> Usage {
+        Usage {
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            total_tokens: self.total_tokens,
+            reasoning_tokens: self
+                .completion_tokens_details
+                .and_then(|d| d.reasoning_tokens),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
-struct WireCompletionTokensDetails {
-    reasoning_tokens: Option<u32>,
+pub(crate) struct WireCompletionTokensDetails {
+    pub(crate) reasoning_tokens: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
-struct WireError {
+pub(crate) struct WireError {
     code: Option<Value>,
     #[serde(rename = "type")]
     kind: Option<String>,
@@ -401,7 +509,7 @@ struct WireErrorMetadata {
 }
 
 impl WireError {
-    fn numeric_code(&self) -> Option<u16> {
+    pub(crate) fn numeric_code(&self) -> Option<u16> {
         match self.code.as_ref()? {
             Value::Number(n) => n.as_u64().and_then(|v| u16::try_from(v).ok()),
             Value::String(s) => s.trim().parse::<u16>().ok(),
@@ -409,7 +517,7 @@ impl WireError {
         }
     }
 
-    fn format_message(&self) -> String {
+    pub(crate) fn format_message(&self) -> String {
         let mut parts = Vec::new();
         if let Some(code) = &self.code {
             match code {
