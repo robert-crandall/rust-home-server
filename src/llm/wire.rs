@@ -173,7 +173,7 @@ pub(crate) async fn complete_json<T: DeserializeOwned>(
             provider: completion.provider,
             model: completion.model.clone(),
             schema_name: schema.name.clone(),
-            message: err.to_string(),
+            message: scrub_text(&err.to_string(), provider_cfg.api_key.expose()),
         }
     })?;
 
@@ -194,7 +194,9 @@ pub(crate) async fn stream(
 ) -> Result<CompletionStream, LlmError> {
     let mut body = build_request_body(params, req);
     body.insert("stream".into(), Value::Bool(true));
-    body.insert("stream_options".into(), json!({ "include_usage": true }));
+    if params.provider == ProviderId::OpenAi {
+        body.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
 
     let resp = post_json(
         http,

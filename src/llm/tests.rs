@@ -1071,7 +1071,7 @@ async fn complete_json_openrouter_merges_provider_and_enforces_stop_and_schema()
                 Json(json!({
                     "model": "openai/gpt-4.1-mini",
                     "choices": [{
-                        "message": { "role": "assistant", "content": "not json" },
+                        "message": { "role": "assistant", "content": "\"sk-or-json\"" },
                         "finish_reason": "stop"
                     }]
                 }))
@@ -1180,7 +1180,7 @@ async fn complete_json_openrouter_merges_provider_and_enforces_stop_and_schema()
         }
     ));
 
-    // Malformed JSON despite finish_reason=stop returns InvalidStructuredOutput.
+    // Malformed JSON despite finish_reason=stop returns scrubbed InvalidStructuredOutput.
     let bad_json_err = make_client("bad-json")
         .complete_json::<JournalSummary>(
             &CompletionRequest::new(vec![Message::user("hi")]),
@@ -1188,10 +1188,13 @@ async fn complete_json_openrouter_merges_provider_and_enforces_stop_and_schema()
         )
         .await
         .unwrap_err();
-    assert!(matches!(
-        bad_json_err,
-        LlmError::InvalidStructuredOutput { .. }
-    ));
+    match &bad_json_err {
+        LlmError::InvalidStructuredOutput { message, .. } => {
+            assert!(!message.contains("sk-or-json"));
+            assert!(message.contains("[REDACTED]"));
+        }
+        other => panic!("expected InvalidStructuredOutput, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1205,6 +1208,7 @@ fn sse_parser_handles_byte_by_byte_multibyte_utf8_crlf_and_comments() {
         "data: line1\n",
         "data: line2\n",
         "\n",
+        "data: cr-only\r\r",
         "data: [DONE]\r\n",
         "\r\n",
     );
@@ -1223,6 +1227,7 @@ fn sse_parser_handles_byte_by_byte_multibyte_utf8_crlf_and_comments() {
         vec![
             SseFrame::Data("{\"text\":\"hi 🎉\"}".into()),
             SseFrame::Data("line1\nline2".into()),
+            SseFrame::Data("cr-only".into()),
             SseFrame::Done,
         ]
     );
@@ -1231,6 +1236,18 @@ fn sse_parser_handles_byte_by_byte_multibyte_utf8_crlf_and_comments() {
     let mut oversized = SseParser::default();
     let chunk = vec![b'a'; 1024 * 1024 + 16];
     assert!(oversized.push_bytes(&chunk).is_err());
+
+    // Repeated empty `data:\n` lines also count toward the 1 MiB event cap.
+    let mut empty_flood = SseParser::default();
+    let flood_batch = b"data:\n".repeat(1024);
+    let mut rejected = false;
+    for _ in 0..1026 {
+        if empty_flood.push_bytes(&flood_batch).is_err() {
+            rejected = true;
+            break;
+        }
+    }
+    assert!(rejected);
 }
 
 #[tokio::test]
@@ -1251,8 +1268,9 @@ async fn stream_collects_deltas_late_usage_and_errors_on_premature_eof_or_late_f
                     *cap.body.lock().unwrap() = Some(body);
                     let sse = concat!(
                         ": OPENROUTER PROCESSING\n\n",
-                        "data: {\"model\":\"gpt-5\",\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
-                        "data: {\"model\":\"gpt-5\",\"choices\":[{\"delta\":{\"content\":\"world 🎉\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"model\":\"gpt-5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+                        "data: {\"model\":\"gpt-5\",\"choices\":[{\"index\":1,\"delta\":{\"content\":\"IGNORE ME\"},\"finish_reason\":\"length\"}]}\n\n",
+                        "data: {\"model\":\"gpt-5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world 🎉\"},\"finish_reason\":\"stop\"}]}\n\n",
                         "data: {\"model\":\"gpt-5\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":25,\"total_tokens\":35,\"completion_tokens_details\":{\"reasoning_tokens\":5}}}\n\n",
                         "data: [DONE]\n\n"
                     );
@@ -1323,11 +1341,12 @@ async fn stream_collects_deltas_late_usage_and_errors_on_premature_eof_or_late_f
         .unwrap()
     };
 
-    // Full stream yields deltas and Completed with late usage-only chunk data.
+    // Full stream yields deltas and Completed with late usage-only chunk data, ignoring index != 0.
     let mut stream = make_client("ok")
         .stream(&CompletionRequest::new(vec![Message::user("hi")]))
         .await
         .unwrap();
+    assert!(!format!("{stream:?}").contains(secret));
     let mut events = Vec::new();
     while let Some(ev) = stream.next().await {
         events.push(ev.unwrap());
@@ -1358,7 +1377,7 @@ async fn stream_collects_deltas_late_usage_and_errors_on_premature_eof_or_late_f
     assert_eq!(sent["stream"], json!(true));
     assert_eq!(sent["stream_options"], json!({ "include_usage": true }));
 
-    // EOF before [DONE] returns StreamIncomplete even after partial deltas.
+    // EOF before [DONE] returns retryable StreamIncomplete even after partial deltas.
     let eof_err = make_client("eof")
         .stream(&CompletionRequest::new(vec![Message::user("hi")]))
         .await
@@ -1366,6 +1385,7 @@ async fn stream_collects_deltas_late_usage_and_errors_on_premature_eof_or_late_f
         .collect()
         .await
         .unwrap_err();
+    assert!(eof_err.is_retryable());
     assert!(matches!(eof_err, LlmError::StreamIncomplete { .. }));
 
     // Late in-band error after text surfaces scrubbed retryable Provider error.

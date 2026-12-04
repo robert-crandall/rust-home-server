@@ -281,7 +281,7 @@ pub enum LlmError {
 impl LlmError {
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Timeout { .. } | Self::Transport { .. } => true,
+            Self::Timeout { .. } | Self::Transport { .. } | Self::StreamIncomplete { .. } => true,
             Self::Http {
                 provider,
                 status,

@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -33,15 +34,22 @@ pub(crate) struct SseParser {
     line_buf: Vec<u8>,
     data_lines: Vec<String>,
     event_bytes: usize,
+    pending_cr: bool,
     frames: VecDeque<SseFrame>,
 }
 
 impl SseParser {
     pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
         for &byte in bytes {
-            if byte == b'\n' {
-                if self.line_buf.last() == Some(&b'\r') {
-                    self.line_buf.pop();
+            if self.pending_cr {
+                self.pending_cr = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            if byte == b'\n' || byte == b'\r' {
+                if byte == b'\r' {
+                    self.pending_cr = true;
                 }
                 let line = std::mem::take(&mut self.line_buf);
                 self.process_line(&line)?;
@@ -73,7 +81,8 @@ impl SseParser {
             .map_err(|err| format!("invalid UTF-8 in SSE stream: {err}"))?;
         if let Some(rest) = line.strip_prefix("data:") {
             let payload = rest.strip_prefix(' ').unwrap_or(rest);
-            self.event_bytes += payload.len();
+            // Count the joining newline too so repeated empty `data:` lines remain bounded.
+            self.event_bytes += payload.len() + 1;
             if self.event_bytes > MAX_SSE_EVENT_BYTES {
                 return Err(format!(
                     "SSE event exceeded {MAX_SSE_EVENT_BYTES}-byte safety limit"
@@ -116,6 +125,16 @@ pub struct CompletionStream {
     refusal_buf: String,
     emitted_text: bool,
     done: bool,
+}
+
+impl fmt::Debug for CompletionStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompletionStream")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CompletionStream {
@@ -291,7 +310,7 @@ impl CompletionStream {
             self.usage = Some(usage.into_usage());
         }
 
-        let Some(choice) = chunk.choices.into_iter().next() else {
+        let Some(choice) = chunk.choices.into_iter().find(|c| c.index == 0) else {
             return FrameOutcome::Continue;
         };
 
@@ -366,6 +385,8 @@ struct WireStreamChunk {
 
 #[derive(Debug, Deserialize)]
 struct WireStreamChoice {
+    #[serde(default)]
+    index: u32,
     delta: Option<WireStreamDelta>,
     finish_reason: Option<String>,
     error: Option<WireError>,
