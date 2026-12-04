@@ -759,6 +759,7 @@ fn init_script_requires_new_icon_without_modifying_tree() {
         let output = std::process::Command::new("bash")
             .args(&args)
             .env_remove("ICON")
+            .env_remove("TEMPLATE_SHA")
             .current_dir(dir.path())
             .output()
             .expect("run scripts/init.sh");
@@ -783,6 +784,354 @@ fn init_script_requires_new_icon_without_modifying_tree() {
             String::from_utf8_lossy(&status_out.stdout)
         );
     }
+
+    // Invalid TEMPLATE_SHA must fail before rendering icons or rewriting files.
+    let icon_dir = tempfile::tempdir().expect("icon tempdir");
+    let custom_icon = icon_dir.path().join("valid.png");
+    write_solid_rgba_png(&custom_icon, 512, 512, [15, 90, 180, 255]);
+    let bad_sha = std::process::Command::new("bash")
+        .args([
+            "scripts/init.sh",
+            "github.com/acme/chore-board",
+            "Chore Board",
+            "",
+            custom_icon.to_str().expect("custom icon path"),
+        ])
+        .env("TEMPLATE_SHA", "not-a-valid-sha")
+        .current_dir(dir.path())
+        .output()
+        .expect("run scripts/init.sh with bad TEMPLATE_SHA");
+    assert!(!bad_sha.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_sha.stderr).contains("TEMPLATE_SHA must be"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_sha.stderr)
+    );
+    let status_out = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(dir.path())
+        .output()
+        .expect("git status");
+    assert!(
+        status_out.stdout.is_empty(),
+        "invalid TEMPLATE_SHA modified files: {}",
+        String::from_utf8_lossy(&status_out.stdout)
+    );
+}
+
+#[test]
+fn init_script_writes_template_version() {
+    if env!("CARGO_PKG_NAME") != concat!("rust-home-", "server") {
+        return;
+    }
+
+    let icon_dir = tempfile::tempdir().expect("icon tempdir");
+    let custom_icon = icon_dir.path().join("app-icon.png");
+    write_solid_rgba_png(&custom_icon, 512, 512, [30, 140, 90, 255]);
+
+    // 1. Explicit TEMPLATE_SHA writes .template-version verbatim.
+    let explicit_dir = copy_template_repo();
+    let pinned_sha = "0123456789abcdef0123456789abcdef01234567";
+    let output = std::process::Command::new("bash")
+        .args([
+            "scripts/init.sh",
+            "github.com/acme/chore-board",
+            "Chore Board",
+            "",
+            custom_icon.to_str().unwrap(),
+        ])
+        .env("TEMPLATE_SHA", pinned_sha)
+        .current_dir(explicit_dir.path())
+        .output()
+        .expect("run scripts/init.sh with explicit TEMPLATE_SHA");
+    assert!(
+        output.status.success(),
+        "explicit TEMPLATE_SHA init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(explicit_dir.path().join(".template-version"))
+            .expect("read .template-version"),
+        format!("{pinned_sha}\n")
+    );
+
+    // 2. Direct clone of template origin records HEAD commit SHA automatically.
+    let cloned_dir = copy_template_repo();
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "template commit",
+            ])
+            .current_dir(cloned_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/robert-crandall/rust-home-server.git",
+            ])
+            .current_dir(cloned_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let head_sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(cloned_dir.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let head_sha = head_sha.trim();
+    let output = std::process::Command::new("bash")
+        .args([
+            "scripts/init.sh",
+            "github.com/acme/chore-board",
+            "Chore Board",
+            "",
+            custom_icon.to_str().unwrap(),
+        ])
+        .env_remove("TEMPLATE_SHA")
+        .current_dir(cloned_dir.path())
+        .output()
+        .expect("run scripts/init.sh from template origin");
+    assert!(
+        output.status.success(),
+        "template origin init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(cloned_dir.path().join(".template-version"))
+            .expect("read .template-version"),
+        format!("{head_sha}\n")
+    );
+
+    // 3. Downstream origin (e.g. GitHub "Use this template") resolves upstream main via
+    // ls-remote instead of recording the downstream repo's own HEAD SHA.
+    let upstream_root = tempfile::tempdir().expect("upstream bare repo root");
+    let upstream_repo = upstream_root
+        .path()
+        .join("robert-crandall/rust-home-server.git");
+    std::fs::create_dir_all(&upstream_repo).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .current_dir(&upstream_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let seed_work = tempfile::tempdir().expect("seed work");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(seed_work.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(seed_work.path().join("README.md"), "upstream\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(seed_work.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "upstream main",
+            ])
+            .current_dir(seed_work.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["push", "-q", upstream_repo.to_str().unwrap(), "main"])
+            .current_dir(seed_work.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let upstream_sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(seed_work.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let upstream_sha = upstream_sha.trim();
+
+    let downstream_dir = copy_template_repo();
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "initial from template",
+            ])
+            .current_dir(downstream_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/chore-board.git",
+            ])
+            .current_dir(downstream_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let downstream_head = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(downstream_dir.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let downstream_head = downstream_head.trim();
+    assert_ne!(downstream_head, upstream_sha);
+
+    let redirect = format!("file://{}/", upstream_root.path().display());
+    let output = std::process::Command::new("bash")
+        .args([
+            "scripts/init.sh",
+            "github.com/acme/chore-board",
+            "Chore Board",
+            "",
+            custom_icon.to_str().unwrap(),
+        ])
+        .env_remove("TEMPLATE_SHA")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", format!("url.{redirect}.insteadOf"))
+        .env("GIT_CONFIG_VALUE_0", "https://github.com/")
+        .current_dir(downstream_dir.path())
+        .output()
+        .expect("run scripts/init.sh from downstream origin");
+    assert!(
+        output.status.success(),
+        "downstream origin init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(downstream_dir.path().join(".template-version"))
+            .expect("read .template-version"),
+        format!("{upstream_sha}\n"),
+        "should record upstream template main SHA, not downstream HEAD"
+    );
+
+    // 4. Downstream origin with unreachable upstream warns and does NOT write downstream HEAD.
+    let offline_dir = copy_template_repo();
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "initial from template",
+            ])
+            .current_dir(offline_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/chore-board.git",
+            ])
+            .current_dir(offline_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = std::process::Command::new("bash")
+        .args([
+            "scripts/init.sh",
+            "github.com/acme/chore-board",
+            "Chore Board",
+            "",
+            custom_icon.to_str().unwrap(),
+        ])
+        .env_remove("TEMPLATE_SHA")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env(
+            "GIT_CONFIG_KEY_0",
+            "url.file:///nonexistent-rhs-test/.insteadOf",
+        )
+        .env("GIT_CONFIG_VALUE_0", "https://github.com/")
+        .current_dir(offline_dir.path())
+        .output()
+        .expect("run scripts/init.sh with unreachable upstream");
+    assert!(
+        output.status.success(),
+        "offline downstream init should still succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !offline_dir.path().join(".template-version").exists(),
+        "must not write downstream HEAD to .template-version when upstream is unreachable"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Warning: could not resolve"),
+        "expected warning on stderr, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

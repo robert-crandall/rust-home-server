@@ -67,7 +67,7 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
   - Use `useOffline().enqueue(...)` for offline-capable mutations. Every item persists to IndexedDB before network send with a UUIDv4 `Idempotency-Key` header and replays FIFO per `lane` (`resourceKey`). `409` or permanent `4xx` pauses only that lane and surfaces Retry (minting a fresh `Idempotency-Key`) and Discard inside `OfflineStatusBar`.
   - Commit-first mutations still apply online: only show an undo toast after confirmed `2xx` (never pretend an offline-queued write is server-confirmed).
 - **Backend `Idempotency-Key` Middleware (`src/idempotency.rs`, `migrations/0003_idempotency_keys.sql`)**: Layered inside `security_middleware` on authenticated unsafe `/api/*` routes (excluding `/api/auth/*` and `/api/tokens*`). Caches `2xx` and permanent `4xx` responses for 7 days per `(user_id, key)`; never caches `401`, `403`, `408`, `425`, `429`, or `5xx`; returns `422` on payload mismatch and `503` (`Retry-After: 1`) on concurrent in-flight duplicates.
-- **`scripts/init.sh` naming invariant**: Keep any new template storage/cache prefixes in lowercase `rust-home-server` so `make init` renames them cleanly with zero leftover hits.
+- **`scripts/init.sh` naming invariant**: Keep any new template storage/cache prefixes in lowercase `rust-home-server` so `make init` renames them cleanly with zero leftover hits. `make init` also writes `.template-version` (40-char template commit SHA) in initialized downstream repos so automated sync tasks can diff template updates from that baseline.
 
 ## Commands
 
