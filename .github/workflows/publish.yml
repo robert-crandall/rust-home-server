@@ -101,7 +101,6 @@ jobs:
           password: ${{ github.token }}
 
       - name: Move :main to the freshly published image
-        id: promote
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ${{ needs.guard.outputs.image }}
@@ -118,21 +117,3 @@ jobs:
             exit 0
           fi
           docker buildx imagetools create -t "$IMAGE:main" "$IMAGE:$SHA_TAG"
-          echo "promoted=true" >> "$GITHUB_OUTPUT"
-
-      - name: Tell Watchtower there is a new image
-        if: steps.promote.outputs.promoted == 'true'
-        continue-on-error: true
-        env:
-          WATCHTOWER_WEBHOOK_URL: ${{ secrets.WATCHTOWER_WEBHOOK_URL }}
-          WATCHTOWER_TOKEN: ${{ secrets.WATCHTOWER_TOKEN }}
-        run: |
-          if [ -z "$WATCHTOWER_WEBHOOK_URL" ]; then
-            echo "WATCHTOWER_WEBHOOK_URL is unset - nothing to notify. Published image stands."
-            exit 0
-          fi
-          auth=()
-          if [ -n "$WATCHTOWER_TOKEN" ]; then
-            auth=(-H "Authorization: Bearer $WATCHTOWER_TOKEN")
-          fi
-          curl -fsS -X POST --max-time 5 "${auth[@]}" "$WATCHTOWER_WEBHOOK_URL"
