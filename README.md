@@ -17,7 +17,7 @@ make init MODULE=github.com/you/my-app NAME="My App" ICON=path/to/my-icon.png
 make spec
 ```
 
-`make init` rejects the default template icon so every new app ships with its own artwork, generating `web/public/icon-192.png` and `web/public/icon-512.png` automatically. To update the icon later, run `make icons ICON=path/to/new-icon.png`.
+`make init` rejects the default template icon so every new app ships with its own artwork, generating `web/public/icon-192.png` and `web/public/icon-512.png` automatically. It also writes `.template-version` with the 40-character template commit SHA (pass `TEMPLATE_SHA=<sha>` to pin explicitly) so downstream template sync knows the baseline commit. To update the icon later, run `make icons ICON=path/to/new-icon.png`.
 
 ## Tech Stack
 
