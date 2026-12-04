@@ -54,6 +54,10 @@ jobs:
     needs: guard
     if: needs.guard.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    # workflow_run defaults to read-only cache access; guard ensures this job
+    # only runs for trusted main-tip push commits (or v* tags) before writing
+    # the main-branch BuildKit cache.
+    cache-mode: write
     permissions:
       contents: read
       packages: write
