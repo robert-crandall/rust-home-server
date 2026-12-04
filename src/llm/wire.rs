@@ -130,23 +130,6 @@ pub(crate) async fn post_json(
     Ok(resp)
 }
 
-pub(crate) async fn complete(
-    http: &reqwest::Client,
-    provider_cfg: &ProviderConfig,
-    params: &EffectiveParams,
-    req: &CompletionRequest,
-) -> Result<Completion, LlmError> {
-    let body = build_request_body(params, req);
-    execute_blocking(
-        http,
-        provider_cfg,
-        params,
-        &body,
-        req.response_schema.is_some(),
-    )
-    .await
-}
-
 pub(crate) async fn stream(
     http: &reqwest::Client,
     provider_cfg: &ProviderConfig,
@@ -179,18 +162,19 @@ pub(crate) async fn stream(
     ))
 }
 
-async fn execute_blocking(
+pub(crate) async fn complete(
     http: &reqwest::Client,
     provider_cfg: &ProviderConfig,
     params: &EffectiveParams,
-    body: &Map<String, Value>,
-    structured: bool,
+    req: &CompletionRequest,
 ) -> Result<Completion, LlmError> {
+    let body = build_request_body(params, req);
+    let structured = req.response_schema.is_some();
     let resp = post_json(
         http,
         params.provider,
         provider_cfg,
-        body,
+        &body,
         "application/json",
         params.timeout,
     )

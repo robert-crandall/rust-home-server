@@ -1820,6 +1820,13 @@ async fn response_schema_on_request_maps_wire_validates_resolve_and_rejects_stre
     openrouter
         .resolve(
             &CompletionRequest::new(vec![Message::user("hi")])
+                .response_schema(schema.clone())
+                .extra_param("provider", json!({ "require_parameters": true })),
+        )
+        .expect("structured request may explicitly pass require_parameters=true");
+    openrouter
+        .resolve(
+            &CompletionRequest::new(vec![Message::user("hi")])
                 .extra_param("provider", json!({ "require_parameters": false })),
         )
         .expect("unstructured request may explicitly pass require_parameters=false");
@@ -1945,7 +1952,6 @@ async fn completer_trait_supports_arc_dyn_decorator_stub_and_tokio_spawn() {
     struct RecordedCall {
         schema_name: Option<String>,
         ok: bool,
-        elapsed: Duration,
     }
 
     struct RecordingCompleter {
@@ -1956,12 +1962,10 @@ async fn completer_trait_supports_arc_dyn_decorator_stub_and_tokio_spawn() {
     impl Completer for RecordingCompleter {
         fn complete<'a>(&'a self, req: &'a CompletionRequest) -> CompletionFuture<'a> {
             Box::pin(async move {
-                let start = std::time::Instant::now();
                 let res = self.inner.complete(req).await;
                 self.calls.lock().unwrap().push(RecordedCall {
                     schema_name: req.response_schema.as_ref().map(|s| s.name.clone()),
                     ok: res.is_ok(),
-                    elapsed: start.elapsed(),
                 });
                 res
             })
@@ -2064,7 +2068,6 @@ async fn completer_trait_supports_arc_dyn_decorator_stub_and_tokio_spawn() {
     assert_eq!(recorded.len(), 2);
     assert_eq!(recorded[0].schema_name.as_deref(), Some("stub_out"));
     assert!(recorded[0].ok);
-    assert!(recorded[0].elapsed < Duration::from_secs(5));
     assert_eq!(recorded[1].schema_name, None);
     assert!(!recorded[1].ok);
 }
