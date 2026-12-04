@@ -136,6 +136,18 @@ if let Some(llm) = LlmClient::from_env()? {
 - **Clearing inherited defaults**: pass `.without_temperature()` / `.without_reasoning_effort()` per request, or set `OPENAI_TEMPERATURE=unset` / `OPENAI_REASONING_EFFORT=unset` in the environment (useful when switching between reasoning and non-reasoning models).
 - **Provider wire mapping**: OpenAI receives `max_completion_tokens` and `reasoning_effort`; OpenRouter receives `max_tokens`, `reasoning.effort` (merged with compatible `extra_body.reasoning` fields such as `exclude`), and optional `HTTP-Referer` / `X-Title` headers (`OPENROUTER_APP_URL`, `OPENROUTER_APP_NAME`). `context_window` is caller-side budget metadata and is never sent on the wire.
 - **Forward-compatible parameters**: use `CompletionRequest::extra_param(key, value)` to pass additional provider parameters without waiting for a template update.
-- **Structured JSON output & SSE streaming**: call `llm.complete_json::<T>(&req, &JsonSchema::new(name, schema))` for `json_schema` responses (automatically merging OpenRouter `provider.require_parameters = true` while preserving caller routing fields and requiring `finish_reason == Stop`), or `llm.stream(&req)` for a pull-based `CompletionStream` yielding `StreamEvent::Delta(String)` and a terminal `StreamEvent::Completed { finish_reason, usage, .. }` (enforcing the same total request deadline and failing on premature EOF before `[DONE]`).
+- **Structured JSON output & SSE streaming**: set `.response_schema(JsonSchema::new(name, schema))` on `CompletionRequest` or call `llm.complete_json::<T>(&req, &schema)` for `json_schema` responses (automatically merging OpenRouter `provider.require_parameters = true` while preserving caller routing fields and requiring `finish_reason == Stop`), or call `llm.stream(&req)` for a pull-based `CompletionStream` yielding `StreamEvent::Delta(String)` and a terminal `StreamEvent::Completed { finish_reason, usage, .. }` (enforcing the same total request deadline and failing on premature EOF before `[DONE]`).
+- **Decorators & stubs (`Completer`)**: accept `Arc<dyn Completer>` in domain services instead of a concrete `LlmClient` to wrap calls with logging/metrics decorators or swap in a deterministic stub without API keys. Use `CompletionRequest::response_schema` with `Completer::complete` (then `serde_json::from_str::<T>(&completion.text)`) so structured calls also flow through decorators (`LlmClient::complete_json` and `LlmClient::stream` remain inherent methods on `LlmClient`):
+
+```rust
+use std::sync::Arc;
+use app::llm::{Completer, CompletionRequest, JsonSchema, Message};
+
+async fn analyze(llm: &Arc<dyn Completer>, text: &str, schema: JsonSchema) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let req = CompletionRequest::new(vec![Message::user(text)]).response_schema(schema);
+    let completion = llm.complete(&req).await?;
+    Ok(serde_json::from_str(&completion.text)?)
+}
+```
 
 
