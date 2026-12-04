@@ -21,7 +21,7 @@ make spec
 
 ## Tech Stack
 
-- **Backend**: Rust 2024 (`1.95+`), Axum `0.8`, SQLx `0.8` (PostgreSQL `18`), `utoipa` OpenAPI `3.1`, Argon2id cookie sessions + `pat_` personal access tokens, `rust-embed` single-binary SPA serving.
+- **Backend**: Rust 2024 (`1.95+`), Axum `0.8`, SQLx `0.8` (PostgreSQL `18`), `utoipa` OpenAPI `3.1`, Argon2id cookie sessions + `pat_` personal access tokens, `rust-embed` single-binary SPA serving, opt-in outbound LLM client (`app::llm`, OpenAI + OpenRouter).
 - **Frontend**: Solid `2.0`, Tailwind CSS `4` + DaisyUI `5`, Vite `8`, Vitest `5`, Bun `1.3`, `openapi-fetch` + `openapi-typescript`, installable offline-capable PWA (`manifest.webmanifest`, 192/512 PNG icons, build-time precached Service Worker, offline-aware auth, IndexedDB read cache + ordered mutation outbox, and server `Idempotency-Key` replay deduplication).
 - **MCP Server**: `rust-home-server-mcp` (`rmcp` over local `stdio`), reading credentials from `~/.config/rust-home-server.json` or `MCP_APP_URL` / `MCP_APP_TOKEN`.
 - **Deployment**: Nonroot distroless container (`ghcr.io/robert-crandall/rust-home-server:main`) with built-in healthcheck and Watchtower webhook promotion.
@@ -110,4 +110,32 @@ users:
 ```
 
 Changes to `users.yaml` hot-reload without restarting containers, override each matching user's display name, and serve cached authenticated avatars at `/api/users/{id}/avatar`.
+
+## Outbound LLM Client (`app::llm`)
+
+Downstream apps can call OpenAI and OpenRouter Chat Completions through `app::llm::LlmClient` without coupling base server startup or OpenAPI generation to LLM credentials:
+
+```rust
+use app::llm::{CompletionRequest, LlmClient, Message, ReasoningEffort};
+
+if let Some(llm) = LlmClient::from_env()? {
+    let req = CompletionRequest::new(vec![
+        Message::system("Summarize the entry concisely."),
+        Message::user(entry_text),
+    ])
+    .max_output_tokens(32_768)
+    .context_window(200_000)
+    .reasoning_effort(ReasoningEffort::Medium);
+
+    // Inspect resolved limits (e.g. effective.available_input_tokens()) before sending.
+    let effective = llm.resolve(&req)?;
+    let completion = llm.complete(&req).await?;
+}
+```
+
+- **Override precedence**: `CompletionRequest` -> per-provider (`OPENAI_*` / `OPENROUTER_*`) -> global (`LLM_*`) -> built-in defaults (`max_output_tokens = 16_384`, `context_window = 128_000`, `timeout = 120s`, `temperature` and `reasoning_effort` omitted, `gpt-4.1-mini` / `openai/gpt-4.1-mini`).
+- **Clearing inherited defaults**: pass `.without_temperature()` / `.without_reasoning_effort()` per request, or set `OPENAI_TEMPERATURE=unset` / `OPENAI_REASONING_EFFORT=unset` in the environment (useful when switching between reasoning and non-reasoning models).
+- **Provider wire mapping**: OpenAI receives `max_completion_tokens` and `reasoning_effort`; OpenRouter receives `max_tokens`, `reasoning.effort` (merged with any `extra_body.reasoning` fields such as `max_tokens` or `exclude`), and optional `HTTP-Referer` / `X-Title` headers (`OPENROUTER_APP_URL`, `OPENROUTER_APP_NAME`). `context_window` is caller-side budget metadata and is never sent on the wire.
+- **Forward-compatible parameters**: use `CompletionRequest::extra_param(key, value)` to pass additional provider parameters without waiting for a template update.
+
 
