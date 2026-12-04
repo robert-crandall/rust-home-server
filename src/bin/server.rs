@@ -65,10 +65,23 @@ async fn main() -> ExitCode {
 
     tracing::info!(addr = %cfg.listen_addr, "rust-home-server server listening");
 
-    if let Err(err) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let signal_tx = shutdown_tx.clone();
+    let signal_task = tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("shutdown signal received");
+        let _ = signal_tx.send(true);
+    });
+
+    // Clone `shutdown_rx` for any background workers spawned alongside the HTTP server.
+    let serve_result = axum::serve(listener, app)
+        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx))
+        .await;
+
+    let _ = shutdown_tx.send(true);
+    signal_task.abort();
+
+    if let Err(err) = serve_result {
         eprintln!("server error: {err}");
         return ExitCode::FAILURE;
     }
@@ -115,6 +128,7 @@ async fn serve_spa(uri: Uri) -> Response {
     if path == "api" || path.starts_with("api/") {
         return (
             StatusCode::NOT_FOUND,
+            [(CACHE_CONTROL, HeaderValue::from_static("private, no-store"))],
             axum::Json(ErrorBody {
                 error: "not found".to_string(),
             }),
@@ -175,6 +189,10 @@ async fn serve_spa(uri: Uri) -> Response {
         )
             .into_response(),
     }
+}
+
+async fn wait_for_shutdown(mut rx: tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&shutdown| shutdown).await;
 }
 
 async fn shutdown_signal() {
@@ -311,6 +329,40 @@ mod tests {
         );
         assert_eq!(sw.headers()[CACHE_CONTROL], "no-cache");
         assert_eq!(sw.headers()[X_CONTENT_TYPE_OPTIONS], "nosniff");
+
+        let api_not_found = serve_spa(Uri::from_static("/api/does-not-exist")).await;
+        assert_eq!(api_not_found.status(), StatusCode::NOT_FOUND);
+        assert_eq!(api_not_found.headers()[CACHE_CONTROL], "private, no-store");
+    }
+
+    #[tokio::test]
+    async fn wait_for_shutdown_notifies_all_subscribers_and_handles_early_signal() {
+        let (tx, rx1) = tokio::sync::watch::channel(false);
+        let rx2 = rx1.clone();
+
+        let t1 = tokio::spawn(wait_for_shutdown(rx1));
+        let t2 = tokio::spawn(wait_for_shutdown(rx2));
+        tx.send(true).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            t1.await.unwrap();
+            t2.await.unwrap();
+        })
+        .await
+        .expect("both subscribers should observe shutdown");
+
+        // Late subscriber observing an already-signaled channel returns immediately
+        let rx_late = tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(1), wait_for_shutdown(rx_late))
+            .await
+            .expect("already-signaled shutdown should resolve immediately");
+
+        // Dropped sender also releases waiters instead of hanging
+        let (drop_tx, drop_rx) = tokio::sync::watch::channel(false);
+        drop(drop_tx);
+        tokio::time::timeout(Duration::from_secs(1), wait_for_shutdown(drop_rx))
+            .await
+            .expect("dropped sender should release waiters");
     }
 
     #[test]
