@@ -35,7 +35,7 @@ const TYPED_EXTRA_KEYS: &[&str] = &[
     "max_completion_tokens",
     "temperature",
 ];
-const UNSUPPORTED_EXTRA_KEYS: &[&str] = &["stream", "stream_options", "response_format"];
+const STREAM_EXTRA_KEYS: &[&str] = &["stream", "stream_options"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -614,13 +614,19 @@ fn validate_extra_body(
             "extra_body key '{key}' is reserved; use the typed CompletionRequest field instead"
         )));
     }
-    if let Some(key) = UNSUPPORTED_EXTRA_KEYS
+    if let Some(key) = STREAM_EXTRA_KEYS
         .iter()
         .find(|k| extra_body.contains_key(**k))
     {
         return Err(LlmError::InvalidRequest(format!(
-            "extra_body key '{key}' is not supported by LlmClient::complete"
+            "extra_body key '{key}' is reserved; use LlmClient::stream instead"
         )));
+    }
+    if extra_body.contains_key("response_format") {
+        return Err(LlmError::InvalidRequest(
+            "extra_body key 'response_format' is reserved; use LlmClient::complete_json instead"
+                .into(),
+        ));
     }
 
     match provider {

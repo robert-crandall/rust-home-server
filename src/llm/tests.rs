@@ -250,16 +250,20 @@ fn rejects_invalid_request_limits_and_extra_body_collisions() {
     assert!(matches!(err, LlmError::InvalidRequest(_)));
     assert!(err.to_string().contains("typed CompletionRequest field"));
 
-    for unsupported in ["stream", "stream_options", "response_format"] {
+    for (key, expected_hint) in [
+        ("stream", "LlmClient::stream"),
+        ("stream_options", "LlmClient::stream"),
+        ("response_format", "LlmClient::complete_json"),
+    ] {
         let err = client
             .resolve(
                 &CompletionRequest::new(vec![Message::user("hi")])
                     .provider(ProviderId::OpenAi)
-                    .extra_param(unsupported, json!(true)),
+                    .extra_param(key, json!(true)),
             )
             .unwrap_err();
         assert!(matches!(err, LlmError::InvalidRequest(_)));
-        assert!(err.to_string().contains("not supported"));
+        assert!(err.to_string().contains(expected_hint));
         assert!(!err.to_string().contains("typed CompletionRequest field"));
     }
 
