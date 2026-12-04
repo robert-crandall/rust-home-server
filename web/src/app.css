@@ -53,11 +53,6 @@
 }
 
 @media (hover: none) and (pointer: coarse) {
-  html,
-  body {
-    overscroll-behavior: none;
-  }
-
   /* iOS Safari/PWA auto-zooms any form control with computed font-size < 16px. */
   input,
   textarea,

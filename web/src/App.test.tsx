@@ -903,41 +903,65 @@ describe("Rust Home Server SPA foundation", () => {
     }
   });
 
-  it("syncs theme-color meta tags in theme.js when switching between system, light, and dark", () => {
+  it("syncs theme-color content in theme.js across dark, light, and system preference changes", () => {
     const originalAppTheme = window.appTheme;
-    const lightMeta = document.createElement("meta");
-    lightMeta.name = "theme-color";
-    lightMeta.content = "#ffffff";
-    lightMeta.media = "(prefers-color-scheme: light)";
-    lightMeta.dataset.themeColor = "light";
+    const originalMatchMedia = window.matchMedia;
+    let systemDark = false;
+    const listeners: Array<() => void> = [];
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        get matches() {
+          return query === "(prefers-color-scheme: dark)" ? systemDark : false;
+        },
+        media: query,
+        onchange: null,
+        addListener: (cb: () => void) => listeners.push(cb),
+        removeListener: () => {},
+        addEventListener: (_event: string, cb: () => void) => listeners.push(cb),
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      })),
+    });
 
-    const darkMeta = document.createElement("meta");
-    darkMeta.name = "theme-color";
-    darkMeta.content = "#161d17";
-    darkMeta.media = "(prefers-color-scheme: dark)";
-    darkMeta.dataset.themeColor = "dark";
+    const themeMeta = document.createElement("meta");
+    themeMeta.name = "theme-color";
+    themeMeta.content = "#ffffff";
+    themeMeta.dataset.themeLight = "#ffffff";
+    themeMeta.dataset.themeDark = "#161d17";
+    document.head.append(themeMeta);
 
-    document.head.append(lightMeta, darkMeta);
     try {
       localStorage.setItem("theme", "dark");
       new Function(themeScript)();
 
       expect(document.documentElement.dataset.theme).toBe("dark");
-      expect(lightMeta.getAttribute("media")).toBe("not all");
-      expect(darkMeta.getAttribute("media")).toBe("all");
+      expect(themeMeta.getAttribute("content")).toBe("#161d17");
 
       window.appTheme?.set("light");
-      expect(lightMeta.getAttribute("media")).toBe("all");
-      expect(darkMeta.getAttribute("media")).toBe("not all");
+      expect(themeMeta.getAttribute("content")).toBe("#ffffff");
 
       window.appTheme?.set("system");
-      expect(lightMeta.getAttribute("media")).toBe("(prefers-color-scheme: light)");
-      expect(darkMeta.getAttribute("media")).toBe("(prefers-color-scheme: dark)");
+      expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+      expect(themeMeta.getAttribute("content")).toBe("#ffffff");
+
+      systemDark = true;
+      for (const listener of listeners) listener();
+      expect(themeMeta.getAttribute("content")).toBe("#161d17");
+
+      window.appTheme?.set("light");
+      expect(themeMeta.getAttribute("content")).toBe("#ffffff");
+      systemDark = true;
+      for (const listener of listeners) listener();
+      expect(themeMeta.getAttribute("content")).toBe("#ffffff");
     } finally {
       localStorage.removeItem("theme");
-      lightMeta.remove();
-      darkMeta.remove();
+      themeMeta.remove();
       window.appTheme = originalAppTheme;
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        value: originalMatchMedia,
+      });
     }
   });
 });
