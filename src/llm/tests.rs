@@ -1700,3 +1700,374 @@ async fn stream_keepalives_cannot_bypass_total_deadline_and_drop_closes_stream()
         .await
         .expect("server should observe connection close when CompletionStream is dropped");
 }
+
+#[tokio::test]
+async fn response_schema_on_request_maps_wire_validates_resolve_and_rejects_stream() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let capture = Capture::default();
+    let hits = Arc::new(AtomicUsize::new(0));
+
+    let app = Router::new()
+        .route(
+            "/ok/chat/completions",
+            post({
+                let hits = Arc::clone(&hits);
+                move |State(cap): State<Capture>, Json(body): Json<Value>| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        *cap.body.lock().unwrap() = Some(body);
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "model": "gpt-4.1-mini",
+                                "choices": [{
+                                    "message": { "content": r#"{"mood":"focused","highlights":["shipped"]}"# },
+                                    "finish_reason": "stop"
+                                }],
+                                "usage": { "prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18 }
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/truncated/chat/completions",
+            post({
+                let hits = Arc::clone(&hits);
+                move |State(cap): State<Capture>, Json(body): Json<Value>| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        *cap.body.lock().unwrap() = Some(body);
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "model": "gpt-4.1-mini",
+                                "choices": [{
+                                    "message": { "content": r#"{"mood":"foc"# },
+                                    "finish_reason": "length"
+                                }]
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .with_state(capture.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let schema = JsonSchema::new(
+        "journal_entry",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mood", "highlights"],
+            "properties": {
+                "mood": { "type": "string" },
+                "highlights": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    )
+    .with_description("Structured journal entry");
+
+    let openai = LlmClient::new(
+        LlmConfig::default().with_provider(
+            ProviderId::OpenAi,
+            ProviderConfig::openai(ApiKey::new("sk-openai").unwrap())
+                .with_base_url(format!("http://{addr}/ok")),
+        ),
+    )
+    .unwrap();
+
+    let openrouter = LlmClient::new(
+        LlmConfig::default().with_provider(
+            ProviderId::OpenRouter,
+            ProviderConfig::openrouter(ApiKey::new("sk-openrouter").unwrap())
+                .with_base_url(format!("http://{addr}/ok")),
+        ),
+    )
+    .unwrap();
+
+    // Invalid schema is rejected offline in resolve().
+    let bad_schema = JsonSchema::new("bad name!", json!({ "type": "object" }));
+    assert!(matches!(
+        openai
+            .resolve(&CompletionRequest::new(vec![Message::user("hi")]).response_schema(bad_schema))
+            .unwrap_err(),
+        LlmError::InvalidRequest(_)
+    ));
+
+    // OpenRouter resolve() rejects false, null, and non-bool require_parameters when structured,
+    // while allowing require_parameters=false on unstructured requests.
+    for conflicting in [json!(false), json!(null), json!("true")] {
+        let err = openrouter
+            .resolve(
+                &CompletionRequest::new(vec![Message::user("hi")])
+                    .response_schema(schema.clone())
+                    .extra_param("provider", json!({ "require_parameters": conflicting })),
+            )
+            .unwrap_err();
+        assert!(matches!(err, LlmError::InvalidRequest(_)));
+    }
+    openrouter
+        .resolve(
+            &CompletionRequest::new(vec![Message::user("hi")])
+                .response_schema(schema.clone())
+                .extra_param("provider", json!({ "require_parameters": true })),
+        )
+        .expect("structured request may explicitly pass require_parameters=true");
+    openrouter
+        .resolve(
+            &CompletionRequest::new(vec![Message::user("hi")])
+                .extra_param("provider", json!({ "require_parameters": false })),
+        )
+        .expect("unstructured request may explicitly pass require_parameters=false");
+
+    // stream() rejects response_schema before issuing any HTTP call.
+    let stream_err = openai
+        .stream(&CompletionRequest::new(vec![Message::user("hi")]).response_schema(schema.clone()))
+        .await
+        .unwrap_err();
+    assert!(matches!(stream_err, LlmError::InvalidRequest(_)));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // complete_json rejects mismatched request.response_schema before HTTP.
+    let other_schema = JsonSchema::new("other_schema", json!({ "type": "object" }));
+    let mismatch_err = openai
+        .complete_json::<Value>(
+            &CompletionRequest::new(vec![Message::user("hi")]).response_schema(other_schema),
+            &schema,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(mismatch_err, LlmError::InvalidRequest(_)));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // OpenAI complete() with response_schema sends response_format and no provider key.
+    let openai_completion = openai
+        .complete(
+            &CompletionRequest::new(vec![Message::user("hi")]).response_schema(schema.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&openai_completion.text).unwrap()["mood"],
+        json!("focused")
+    );
+    let sent_openai = capture.body();
+    assert!(sent_openai.get("provider").is_none());
+    assert_eq!(
+        sent_openai["response_format"],
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "journal_entry",
+                "description": "Structured journal entry",
+                "strict": true,
+                "schema": schema.schema
+            }
+        })
+    );
+
+    // OpenRouter complete() with response_schema merges provider.require_parameters=true.
+    let or_req = CompletionRequest::new(vec![Message::user("hi")])
+        .response_schema(schema.clone())
+        .extra_param("provider", json!({ "order": ["openai"] }));
+    let or_completion = openrouter.complete(&or_req).await.unwrap();
+    assert_eq!(or_completion.finish_reason, FinishReason::Stop);
+    let sent_or = capture.body();
+    assert_eq!(
+        sent_or["provider"],
+        json!({ "order": ["openai"], "require_parameters": true })
+    );
+    assert_eq!(sent_or["response_format"]["type"], json!("json_schema"));
+
+    // complete_json accepts a request that already carries the identical response_schema.
+    let typed = openrouter
+        .complete_json::<Value>(&or_req, &schema)
+        .await
+        .unwrap();
+    assert_eq!(typed.value["mood"], json!("focused"));
+
+    // complete() with response_schema enforces finish_reason == Stop.
+    let trunc_client = LlmClient::new(
+        LlmConfig::default().with_provider(
+            ProviderId::OpenAi,
+            ProviderConfig::openai(ApiKey::new("sk-openai").unwrap())
+                .with_base_url(format!("http://{addr}/truncated")),
+        ),
+    )
+    .unwrap();
+    let trunc_err = trunc_client
+        .complete(
+            &CompletionRequest::new(vec![Message::user("hi")])
+                .max_output_tokens(2000)
+                .response_schema(schema),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        trunc_err,
+        LlmError::IncompleteStructuredOutput {
+            finish_reason: Some(FinishReason::Length),
+            max_output_tokens: 2000,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn completer_trait_supports_arc_dyn_decorator_stub_and_tokio_spawn() {
+    use super::{Completer, Completion, CompletionFuture};
+
+    struct StubCompleter;
+
+    impl Completer for StubCompleter {
+        fn complete<'a>(&'a self, req: &'a CompletionRequest) -> CompletionFuture<'a> {
+            Box::pin(async move {
+                let text = match &req.response_schema {
+                    Some(schema) => json!({ "stubSchema": schema.name }).to_string(),
+                    None => "stub prose".to_string(),
+                };
+                Ok(Completion {
+                    provider: ProviderId::OpenAi,
+                    model: req.model.clone().unwrap_or_else(|| "stub-model".into()),
+                    text,
+                    finish_reason: FinishReason::Stop,
+                    usage: None,
+                })
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordedCall {
+        schema_name: Option<String>,
+        ok: bool,
+    }
+
+    struct RecordingCompleter {
+        inner: Arc<dyn Completer>,
+        calls: Arc<Mutex<Vec<RecordedCall>>>,
+    }
+
+    impl Completer for RecordingCompleter {
+        fn complete<'a>(&'a self, req: &'a CompletionRequest) -> CompletionFuture<'a> {
+            Box::pin(async move {
+                let res = self.inner.complete(req).await;
+                self.calls.lock().unwrap().push(RecordedCall {
+                    schema_name: req.response_schema.as_ref().map(|s| s.name.clone()),
+                    ok: res.is_ok(),
+                });
+                res
+            })
+        }
+    }
+
+    // 1. Credential-free stub behind Arc<dyn Completer> works across tokio::spawn (Send + Sync).
+    let stub: Arc<dyn Completer> = Arc::new(StubCompleter);
+    let schema = JsonSchema::new("stub_out", json!({ "type": "object" }));
+    let spawned = tokio::spawn({
+        let completer = Arc::clone(&stub);
+        let req = CompletionRequest::new(vec![Message::user("hi")]).response_schema(schema.clone());
+        async move { completer.complete(&req).await }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&spawned.text).unwrap(),
+        json!({ "stubSchema": "stub_out" })
+    );
+
+    // 2. Decorator wrapping real LlmClient records structured success and provider errors,
+    // and direct LlmClient::complete still resolves cleanly with Completer in scope.
+    let app = Router::new()
+        .route(
+            "/ok/chat/completions",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "model": "gpt-4.1-mini",
+                        "choices": [{
+                            "message": { "content": r#"{"ok":true}"# },
+                            "finish_reason": "stop"
+                        }]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/fail/chat/completions",
+            post(|| async { (StatusCode::BAD_GATEWAY, "upstream unavailable") }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ok_client = LlmClient::new(
+        LlmConfig::default().with_provider(
+            ProviderId::OpenAi,
+            ProviderConfig::openai(ApiKey::new("sk-real").unwrap())
+                .with_base_url(format!("http://{addr}/ok")),
+        ),
+    )
+    .unwrap();
+
+    // Inherent LlmClient::complete remains directly callable with Completer imported.
+    let direct = ok_client
+        .complete(&CompletionRequest::new(vec![Message::user("direct")]))
+        .await
+        .unwrap();
+    assert_eq!(direct.text, r#"{"ok":true}"#);
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let decorated_ok: Arc<dyn Completer> = Arc::new(RecordingCompleter {
+        inner: Arc::new(ok_client),
+        calls: Arc::clone(&calls),
+    });
+    let res = decorated_ok
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]).response_schema(schema))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&res.text).unwrap(),
+        json!({ "ok": true })
+    );
+
+    let fail_client = LlmClient::new(
+        LlmConfig::default().with_provider(
+            ProviderId::OpenAi,
+            ProviderConfig::openai(ApiKey::new("sk-real").unwrap())
+                .with_base_url(format!("http://{addr}/fail")),
+        ),
+    )
+    .unwrap();
+    let decorated_fail: Arc<dyn Completer> = Arc::new(RecordingCompleter {
+        inner: Arc::new(fail_client),
+        calls: Arc::clone(&calls),
+    });
+    let err = decorated_fail
+        .complete(&CompletionRequest::new(vec![Message::user("fail")]))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Http { status: 502, .. }));
+
+    let recorded = calls.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].schema_name.as_deref(), Some("stub_out"));
+    assert!(recorded[0].ok);
+    assert_eq!(recorded[1].schema_name, None);
+    assert!(!recorded[1].ok);
+}

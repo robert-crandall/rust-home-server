@@ -4,7 +4,8 @@ use super::{LlmError, ProviderId, Usage};
 
 const MAX_SCHEMA_NAME_LEN: usize = 64;
 
-/// JSON Schema specification for strict structured output (`LlmClient::complete_json`).
+/// JSON Schema specification for structured output (`CompletionRequest::response_schema` or
+/// `LlmClient::complete_json`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct JsonSchema {
     pub name: String,
