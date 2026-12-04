@@ -6,9 +6,9 @@ help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
 
-export MODULE NAME SLUG ICON
+export MODULE NAME SLUG ICON TEMPLATE_SHA
 
-init: ## Initialize template (MODULE=github.com/you/app NAME="My App" ICON=path/to/icon.png [SLUG=my-app])
+init: ## Initialize template (MODULE=github.com/you/app NAME="My App" ICON=path/to/icon.png [SLUG=my-app] [TEMPLATE_SHA=<sha>])
 	@scripts/init.sh "$${MODULE}" "$${NAME}" "$${SLUG}" "$${ICON}"
 
 icons: ## Regenerate PWA icons from a square PNG >= 512x512 (ICON=path/to/icon.png)
