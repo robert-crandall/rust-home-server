@@ -581,6 +581,7 @@ fn init_script_renames_template_cleanly() {
             "",
             custom_icon.to_str().expect("custom icon path"),
         ])
+        .env_remove("TEMPLATE_SHA")
         .current_dir(dir.path())
         .output()
         .expect("run scripts/init.sh");
@@ -922,77 +923,8 @@ fn init_script_writes_template_version() {
         format!("{head_sha}\n")
     );
 
-    // 3. Downstream origin (e.g. GitHub "Use this template") resolves upstream main via
-    // ls-remote instead of recording the downstream repo's own HEAD SHA.
-    let upstream_root = tempfile::tempdir().expect("upstream bare repo root");
-    let upstream_repo = upstream_root
-        .path()
-        .join("robert-crandall/rust-home-server.git");
-    std::fs::create_dir_all(&upstream_repo).unwrap();
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "-q", "--bare", "-b", "main"])
-            .current_dir(&upstream_repo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let seed_work = tempfile::tempdir().expect("seed work");
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "-q", "-b", "main"])
-            .current_dir(seed_work.path())
-            .status()
-            .unwrap()
-            .success()
-    );
-    std::fs::write(seed_work.path().join("README.md"), "upstream\n").unwrap();
-    assert!(
-        std::process::Command::new("git")
-            .args(["add", "README.md"])
-            .current_dir(seed_work.path())
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        std::process::Command::new("git")
-            .args([
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-q",
-                "-m",
-                "upstream main",
-            ])
-            .current_dir(seed_work.path())
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        std::process::Command::new("git")
-            .args(["push", "-q", upstream_repo.to_str().unwrap(), "main"])
-            .current_dir(seed_work.path())
-            .status()
-            .unwrap()
-            .success()
-    );
-    let upstream_sha = String::from_utf8(
-        std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(seed_work.path())
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
-    let upstream_sha = upstream_sha.trim();
-
+    // 3. Downstream origin (e.g. GitHub "Use this template") matches HEAD^{tree} against
+    // upstream main history so advancing upstream commits after repo creation are not skipped.
     let downstream_dir = copy_template_repo();
     assert!(
         std::process::Command::new("git")
@@ -1036,7 +968,91 @@ fn init_script_writes_template_version() {
     )
     .unwrap();
     let downstream_head = downstream_head.trim();
-    assert_ne!(downstream_head, upstream_sha);
+
+    // Build a local non-bare upstream repo whose first commit has the exact same tree as
+    // downstream_dir, followed by a newer upstream commit on main.
+    let upstream_root = tempfile::tempdir().expect("upstream repo root");
+    let upstream_repo = upstream_root
+        .path()
+        .join("robert-crandall/rust-home-server.git");
+    std::fs::create_dir_all(upstream_repo.parent().unwrap()).unwrap();
+    let upstream_copy = copy_template_repo();
+    std::fs::rename(upstream_copy.path(), &upstream_repo).expect("move upstream copy");
+    assert!(
+        std::process::Command::new("git")
+            .args(["config", "uploadpack.allowFilter", "true"])
+            .current_dir(&upstream_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["checkout", "-q", "-B", "main"])
+            .current_dir(&upstream_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Upstream",
+                "-c",
+                "user.email=upstream@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "template snapshot commit A",
+            ])
+            .current_dir(&upstream_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let commit_a_sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&upstream_repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let commit_a_sha = commit_a_sha.trim();
+    assert_ne!(downstream_head, commit_a_sha);
+
+    std::fs::write(upstream_repo.join("LATER.txt"), "newer upstream commit\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["add", "LATER.txt"])
+            .current_dir(&upstream_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Upstream",
+                "-c",
+                "user.email=upstream@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "later template commit B",
+            ])
+            .current_dir(&upstream_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
 
     let redirect = format!("file://{}/", upstream_root.path().display());
     let output = std::process::Command::new("bash")
@@ -1048,6 +1064,8 @@ fn init_script_writes_template_version() {
             custom_icon.to_str().unwrap(),
         ])
         .env_remove("TEMPLATE_SHA")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", format!("url.{redirect}.insteadOf"))
         .env("GIT_CONFIG_VALUE_0", "https://github.com/")
@@ -1062,11 +1080,50 @@ fn init_script_writes_template_version() {
     assert_eq!(
         std::fs::read_to_string(downstream_dir.path().join(".template-version"))
             .expect("read .template-version"),
-        format!("{upstream_sha}\n"),
-        "should record upstream template main SHA, not downstream HEAD"
+        format!("{commit_a_sha}\n"),
+        "should record matching upstream snapshot commit A, not newer commit B or downstream HEAD"
     );
 
-    // 4. Downstream origin with unreachable upstream warns and does NOT write downstream HEAD.
+    // 4. Missing origin remote does not record unrelated local HEAD.
+    let no_origin_dir = copy_template_repo();
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "local commit without origin",
+            ])
+            .current_dir(no_origin_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = std::process::Command::new("bash")
+        .args([
+            "scripts/init.sh",
+            "github.com/acme/chore-board",
+            "Chore Board",
+            "",
+            custom_icon.to_str().unwrap(),
+        ])
+        .env_remove("TEMPLATE_SHA")
+        .current_dir(no_origin_dir.path())
+        .output()
+        .expect("run scripts/init.sh without origin");
+    assert!(output.status.success());
+    assert!(
+        !no_origin_dir.path().join(".template-version").exists(),
+        "missing origin must not write unrelated local HEAD to .template-version"
+    );
+
+    // 5. Downstream origin with unreachable upstream warns and does NOT write downstream HEAD.
     let offline_dir = copy_template_repo();
     assert!(
         std::process::Command::new("git")
@@ -1109,6 +1166,8 @@ fn init_script_writes_template_version() {
             custom_icon.to_str().unwrap(),
         ])
         .env_remove("TEMPLATE_SHA")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_COUNT", "1")
         .env(
             "GIT_CONFIG_KEY_0",
