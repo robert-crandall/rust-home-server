@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -255,14 +256,24 @@ async fn read_error_snippet(mut resp: reqwest::Response, api_key: &str) -> Strin
     let mut raw = Vec::with_capacity(MAX_ERROR_BODY_BYTES + 1);
     let mut truncated = false;
 
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        let remaining = (MAX_ERROR_BODY_BYTES + 1).saturating_sub(raw.len());
-        let take = chunk.len().min(remaining);
-        raw.extend_from_slice(&chunk[..take]);
-        if raw.len() > MAX_ERROR_BODY_BYTES {
-            truncated = true;
-            raw.truncate(MAX_ERROR_BODY_BYTES);
-            break;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk
+                    .len()
+                    .min((MAX_ERROR_BODY_BYTES + 1).saturating_sub(raw.len()));
+                raw.extend_from_slice(&chunk[..take]);
+                if raw.len() > MAX_ERROR_BODY_BYTES {
+                    truncated = true;
+                    raw.truncate(MAX_ERROR_BODY_BYTES);
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
         }
     }
 
@@ -329,8 +340,11 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
         return Some(Duration::from_millis(ms));
     }
     let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    let secs = raw.parse::<u64>().ok()?;
-    Some(Duration::from_secs(secs))
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let target = DateTime::parse_from_rfc2822(raw).ok()?.to_utc();
+    Some((target - Utc::now()).to_std().unwrap_or(Duration::ZERO))
 }
 
 #[derive(Debug, Deserialize)]

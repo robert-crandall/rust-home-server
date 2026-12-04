@@ -557,10 +557,14 @@ fn validate_extra_body(
                         "extra_body.reasoning must be a JSON object for OpenRouter".into(),
                     )
                 })?;
-                if reasoning_effort.is_some() && obj.contains_key("effort") {
-                    return Err(LlmError::InvalidRequest(
-                        "extra_body.reasoning.effort collides with resolved reasoning_effort; use without_reasoning_effort() or drop extra_body.reasoning.effort".into(),
-                    ));
+                if reasoning_effort.is_some()
+                    && let Some(key) = ["effort", "max_tokens"]
+                        .into_iter()
+                        .find(|k| obj.contains_key(*k))
+                {
+                    return Err(LlmError::InvalidRequest(format!(
+                        "extra_body.reasoning.{key} collides with resolved reasoning_effort; use without_reasoning_effort() or drop extra_body.reasoning.{key}"
+                    )));
                 }
             }
             if let Some(provider_obj) = extra_body.get("provider")

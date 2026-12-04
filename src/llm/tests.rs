@@ -257,6 +257,32 @@ fn rejects_invalid_request_limits_and_extra_body_collisions() {
         .unwrap_err();
     assert!(matches!(err, LlmError::InvalidRequest(_)));
 
+    // OpenRouter reasoning.max_tokens also collides with resolved reasoning_effort (including
+    // inherited defaults) and succeeds once cleared via without_reasoning_effort().
+    let inherited_or = LlmClient::from_map(&env_map(&[
+        ("OPENROUTER_API_KEY", "sk-or"),
+        ("LLM_REASONING_EFFORT", "medium"),
+    ]))
+    .unwrap()
+    .unwrap();
+    let err = inherited_or
+        .resolve(
+            &CompletionRequest::new(vec![Message::user("hi")])
+                .extra_param("reasoning", json!({ "max_tokens": 2000 })),
+        )
+        .unwrap_err();
+    assert!(matches!(err, LlmError::InvalidRequest(_)));
+    assert!(err.to_string().contains("without_reasoning_effort"));
+    assert!(
+        inherited_or
+            .resolve(
+                &CompletionRequest::new(vec![Message::user("hi")])
+                    .without_reasoning_effort()
+                    .extra_param("reasoning", json!({ "max_tokens": 2000 })),
+            )
+            .is_ok()
+    );
+
     // Unrepresentable timeout rejected instead of panicking on deadline calculation.
     let err = client
         .resolve(
@@ -768,6 +794,158 @@ async fn caps_oversized_http_error_body_and_scrubs_split_key_end_to_end() {
         }
         other => panic!("expected Http error, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn scrubs_partial_key_when_small_error_body_disconnects_mid_secret() {
+    let secret = "sk-interrupted-secret-key-98765";
+    let partial = &secret[..secret.len() - 1];
+    let payload = format!("upstream rejected {partial}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{payload}\r\n",
+                payload.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.flush().await;
+            // Drop socket without terminating chunk to simulate disconnect mid-secret.
+        }
+    });
+
+    let client = LlmClient::new(
+        LlmConfig::default().with_provider(
+            ProviderId::OpenAi,
+            ProviderConfig::openai(ApiKey::new(secret).unwrap())
+                .with_base_url(format!("http://{addr}/v1")),
+        ),
+    )
+    .unwrap();
+
+    let err = client
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap_err();
+    match err {
+        LlmError::Http { status, body, .. } => {
+            assert_eq!(status, 502);
+            assert!(!body.contains("sk-inter"));
+            assert_eq!(body, "upstream rejected");
+        }
+        other => panic!("expected Http error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn parses_http_date_retry_after_and_clamps_past_dates() {
+    let future_date = (chrono::Utc::now() + chrono::TimeDelta::seconds(60))
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+
+    let app = Router::new()
+        .route(
+            "/future/chat/completions",
+            post(move || {
+                let date = future_date.clone();
+                async move {
+                    Response::builder()
+                        .status(StatusCode::PAYMENT_REQUIRED)
+                        .header(header::RETRY_AFTER, date)
+                        .body(Body::from("try later"))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/past/chat/completions",
+            post(|| async {
+                Response::builder()
+                    .status(StatusCode::PAYMENT_REQUIRED)
+                    .header(header::RETRY_AFTER, "Wed, 21 Oct 2015 07:28:00 GMT")
+                    .body(Body::from("past date"))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/invalid/chat/completions",
+            post(|| async {
+                Response::builder()
+                    .status(StatusCode::PAYMENT_REQUIRED)
+                    .header(header::RETRY_AFTER, "not-a-valid-retry-after")
+                    .body(Body::from("invalid date"))
+                    .unwrap()
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let make_client = |path: &str| {
+        LlmClient::new(
+            LlmConfig::default().with_provider(
+                ProviderId::OpenRouter,
+                ProviderConfig::openrouter(ApiKey::new("sk-or-test").unwrap())
+                    .with_base_url(format!("http://{addr}/{path}")),
+            ),
+        )
+        .unwrap()
+    };
+
+    let future_err = make_client("future")
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap_err();
+    assert!(future_err.is_retryable());
+    match future_err {
+        LlmError::Http {
+            status,
+            retry_after: Some(delay),
+            ..
+        } => {
+            assert_eq!(status, 402);
+            assert!(delay > Duration::ZERO && delay <= Duration::from_secs(60));
+        }
+        other => panic!("expected Http 402 with future retry_after, got {other:?}"),
+    }
+
+    let past_err = make_client("past")
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap_err();
+    assert!(past_err.is_retryable());
+    match past_err {
+        LlmError::Http {
+            status,
+            retry_after,
+            ..
+        } => {
+            assert_eq!(status, 402);
+            assert_eq!(retry_after, Some(Duration::ZERO));
+        }
+        other => panic!("expected Http 402 with zero retry_after, got {other:?}"),
+    }
+
+    let invalid_err = make_client("invalid")
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap_err();
+    assert!(!invalid_err.is_retryable());
+    assert!(matches!(
+        invalid_err,
+        LlmError::Http {
+            status: 402,
+            retry_after: None,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
