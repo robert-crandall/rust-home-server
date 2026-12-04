@@ -125,7 +125,8 @@ pub(crate) async fn complete(
     req: &CompletionRequest,
 ) -> Result<Completion, LlmError> {
     let body = build_request_body(params, req);
-    execute_blocking(http, provider_cfg, params, &body).await
+    let (completion, _) = execute_blocking(http, provider_cfg, params, &body).await?;
+    Ok(completion)
 }
 
 pub(crate) async fn complete_json<T: DeserializeOwned>(
@@ -157,12 +158,13 @@ pub(crate) async fn complete_json<T: DeserializeOwned>(
         provider_obj.insert("require_parameters".into(), Value::Bool(true));
     }
 
-    let completion = execute_blocking(http, provider_cfg, params, &body).await?;
-    if completion.finish_reason != FinishReason::Stop {
+    let (completion, raw_finish_reason) =
+        execute_blocking(http, provider_cfg, params, &body).await?;
+    if raw_finish_reason != Some(FinishReason::Stop) {
         return Err(LlmError::IncompleteStructuredOutput {
             provider: completion.provider,
             model: completion.model,
-            finish_reason: completion.finish_reason,
+            finish_reason: raw_finish_reason,
             max_output_tokens: params.max_output_tokens,
             reasoning_tokens: completion.usage.and_then(|u| u.reasoning_tokens),
         });
@@ -223,7 +225,7 @@ async fn execute_blocking(
     provider_cfg: &ProviderConfig,
     params: &EffectiveParams,
     body: &Map<String, Value>,
-) -> Result<Completion, LlmError> {
+) -> Result<(Completion, Option<FinishReason>), LlmError> {
     let resp = post_json(
         http,
         params.provider,
@@ -281,7 +283,7 @@ async fn execute_blocking(
         });
     }
 
-    let finish_raw = choice.finish_reason.as_deref().unwrap_or("");
+    let finish_raw = choice.finish_reason.as_deref().map(str::trim).unwrap_or("");
     if finish_raw == "error" {
         return Err(LlmError::Provider {
             provider: params.provider,
@@ -313,11 +315,8 @@ async fn execute_blocking(
 
     let usage = parsed.usage.map(WireUsage::into_usage);
 
-    let finish_reason = if finish_raw.is_empty() {
-        FinishReason::Stop
-    } else {
-        FinishReason::from_wire(finish_raw)
-    };
+    let raw_finish_reason = (!finish_raw.is_empty()).then(|| FinishReason::from_wire(finish_raw));
+    let finish_reason = raw_finish_reason.clone().unwrap_or(FinishReason::Stop);
 
     let text = choice
         .message
@@ -340,13 +339,16 @@ async fn execute_blocking(
         });
     }
 
-    Ok(Completion {
-        provider: params.provider,
-        model,
-        text,
-        finish_reason,
-        usage,
-    })
+    Ok((
+        Completion {
+            provider: params.provider,
+            model,
+            text,
+            finish_reason,
+            usage,
+        },
+        raw_finish_reason,
+    ))
 }
 
 async fn read_error_snippet(mut resp: reqwest::Response, api_key: &str) -> String {

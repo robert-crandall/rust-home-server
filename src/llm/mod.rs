@@ -263,7 +263,7 @@ pub enum LlmError {
     IncompleteStructuredOutput {
         provider: ProviderId,
         model: String,
-        finish_reason: FinishReason,
+        finish_reason: Option<FinishReason>,
         max_output_tokens: u32,
         reasoning_tokens: Option<u32>,
     },
@@ -380,18 +380,25 @@ impl fmt::Display for LlmError {
                 finish_reason,
                 max_output_tokens,
                 reasoning_tokens,
-            } => match reasoning_tokens {
-                Some(reasoning) if *reasoning > 0 && *finish_reason == FinishReason::Length => {
-                    write!(
+            } => {
+                let reason = finish_reason
+                    .as_ref()
+                    .map_or("missing", FinishReason::as_str);
+                match reasoning_tokens {
+                    Some(reasoning)
+                        if *reasoning > 0 && *finish_reason == Some(FinishReason::Length) =>
+                    {
+                        write!(
+                            f,
+                            "structured LLM response on {provider} ({model}) did not complete: finish_reason={reason} after {reasoning} reasoning tokens (max_output_tokens={max_output_tokens}); raise max_output_tokens or lower reasoning_effort"
+                        )
+                    }
+                    _ => write!(
                         f,
-                        "structured LLM response on {provider} ({model}) did not complete: finish_reason={finish_reason} after {reasoning} reasoning tokens (max_output_tokens={max_output_tokens}); raise max_output_tokens or lower reasoning_effort"
-                    )
+                        "structured LLM response on {provider} ({model}) did not complete: finish_reason={reason} (max_output_tokens={max_output_tokens})"
+                    ),
                 }
-                _ => write!(
-                    f,
-                    "structured LLM response on {provider} ({model}) did not complete: finish_reason={finish_reason} (max_output_tokens={max_output_tokens})"
-                ),
-            },
+            }
             Self::InvalidStructuredOutput {
                 provider,
                 model,

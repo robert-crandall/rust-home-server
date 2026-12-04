@@ -1081,6 +1081,50 @@ async fn complete_json_openrouter_merges_provider_and_enforces_stop_and_schema()
                 }))
             }),
         )
+        .route(
+            "/missing-finish/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "model": "openai/gpt-4.1-mini",
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "{\"mood\":\"calm\",\"highlights\":[]}"
+                        }
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/null-finish/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "model": "openai/gpt-4.1-mini",
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "{\"mood\":\"calm\",\"highlights\":[]}"
+                        },
+                        "finish_reason": null
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/empty-finish/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "model": "openai/gpt-4.1-mini",
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "{\"mood\":\"calm\",\"highlights\":[]}"
+                        },
+                        "finish_reason": ""
+                    }]
+                }))
+            }),
+        )
         .with_state(capture.clone());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1177,12 +1221,41 @@ async fn complete_json_openrouter_merges_provider_and_enforces_stop_and_schema()
     assert!(matches!(
         trunc_err,
         LlmError::IncompleteStructuredOutput {
-            finish_reason: FinishReason::Length,
+            finish_reason: Some(FinishReason::Length),
             max_output_tokens: 4000,
             reasoning_tokens: Some(3990),
             ..
         }
     ));
+
+    // Missing, null, or empty finish_reason is rejected for structured output even with valid JSON,
+    // while prose complete() preserves the FinishReason::Stop fallback.
+    for path in ["missing-finish", "null-finish", "empty-finish"] {
+        let missing_err = make_client(path)
+            .complete_json::<JournalSummary>(
+                &CompletionRequest::new(vec![Message::user("hi")]),
+                &schema,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                missing_err,
+                LlmError::IncompleteStructuredOutput {
+                    finish_reason: None,
+                    ..
+                }
+            ),
+            "case {path}: {missing_err:?}"
+        );
+        assert!(missing_err.to_string().contains("finish_reason=missing"));
+
+        let prose = make_client(path)
+            .complete(&CompletionRequest::new(vec![Message::user("hi")]))
+            .await
+            .unwrap();
+        assert_eq!(prose.finish_reason, FinishReason::Stop);
+    }
 
     // Malformed JSON despite finish_reason=stop returns scrubbed InvalidStructuredOutput.
     let bad_json_err = make_client("bad-json")
