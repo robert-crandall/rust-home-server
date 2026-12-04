@@ -257,6 +257,36 @@ fn rejects_invalid_request_limits_and_extra_body_collisions() {
         .unwrap_err();
     assert!(matches!(err, LlmError::InvalidRequest(_)));
 
+    // Unrepresentable timeout rejected instead of panicking on deadline calculation.
+    let err = client
+        .resolve(
+            &CompletionRequest::new(vec![Message::user("hi")])
+                .provider(ProviderId::OpenAi)
+                .timeout(Duration::MAX),
+        )
+        .unwrap_err();
+    assert!(matches!(err, LlmError::InvalidRequest(_)));
+
+    // OpenRouter 402 with Retry-After is retryable; plain 402 without Retry-After is permanent.
+    assert!(
+        LlmError::Http {
+            provider: ProviderId::OpenRouter,
+            status: 402,
+            retry_after: Some(Duration::from_secs(5)),
+            body: String::new(),
+        }
+        .is_retryable()
+    );
+    assert!(
+        !LlmError::Http {
+            provider: ProviderId::OpenRouter,
+            status: 402,
+            retry_after: None,
+            body: String::new(),
+        }
+        .is_retryable()
+    );
+
     // Consecutive user messages and system-only prompts are allowed.
     let ok = client.resolve(
         &CompletionRequest::new(vec![
@@ -392,7 +422,7 @@ async fn openrouter_complete_maps_max_tokens_merges_reasoning_and_sends_attribut
     let req = CompletionRequest::new(vec![Message::user("Summarize my entry")])
         .max_output_tokens(32_768)
         .reasoning_effort(ReasoningEffort::XHigh)
-        .extra_param("reasoning", json!({ "max_tokens": 8192, "exclude": true }))
+        .extra_param("reasoning", json!({ "exclude": true }))
         .extra_param("provider", json!({ "zdr": true }));
 
     let resp = client.complete(&req).await.unwrap();
@@ -411,7 +441,7 @@ async fn openrouter_complete_maps_max_tokens_merges_reasoning_and_sends_attribut
     assert!(sent.get("context_window").is_none());
     assert_eq!(
         sent["reasoning"],
-        json!({ "effort": "xhigh", "max_tokens": 8192, "exclude": true })
+        json!({ "effort": "xhigh", "exclude": true })
     );
     assert_eq!(sent["provider"], json!({ "zdr": true }));
 }
@@ -599,13 +629,15 @@ async fn handles_inband_errors_refusal_content_filter_and_budget_exhaustion() {
         .unwrap()
     };
 
-    // HTTP 200 in-band error is scrubbed and surfaced as Provider error.
+    // HTTP 200 in-band error preserves retryable code and is scrubbed.
     let err = make_client("inband")
         .complete(&CompletionRequest::new(vec![Message::user("hi")]))
         .await
         .unwrap_err();
+    assert!(err.is_retryable());
     match &err {
-        LlmError::Provider { message, .. } => {
+        LlmError::Provider { code, message, .. } => {
+            assert_eq!(*code, Some(502));
             assert!(!message.contains(secret));
             assert!(message.contains("[REDACTED]"));
             assert!(message.contains("DeepInfra"));

@@ -19,7 +19,7 @@ pub use config::{
     ReasoningEffort,
 };
 
-use config::{resolve_override, validate_temperature};
+use config::{resolve_override, validate_temperature, validate_timeout};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -235,6 +235,7 @@ pub enum LlmError {
     },
     Provider {
         provider: ProviderId,
+        code: Option<u16>,
         message: String,
     },
     Refusal {
@@ -262,10 +263,27 @@ impl LlmError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Timeout { .. } | Self::Transport { .. } => true,
-            Self::Http { status, .. } => matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529),
+            Self::Http {
+                provider,
+                status,
+                retry_after,
+                ..
+            } => {
+                is_retryable_status(*status)
+                    || (*provider == ProviderId::OpenRouter
+                        && *status == 402
+                        && retry_after.is_some())
+            }
+            Self::Provider {
+                code: Some(status), ..
+            } => is_retryable_status(*status),
             _ => false,
         }
     }
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
 }
 
 impl fmt::Display for LlmError {
@@ -298,7 +316,9 @@ impl fmt::Display for LlmError {
                 }
                 Ok(())
             }
-            Self::Provider { provider, message } => {
+            Self::Provider {
+                provider, message, ..
+            } => {
                 write!(f, "LLM provider error ({provider}): {message}")
             }
             Self::Refusal {
@@ -470,11 +490,7 @@ impl LlmClient {
             .or(provider_cfg.defaults.timeout)
             .or(cfg.defaults.timeout)
             .unwrap_or_else(|| Duration::from_secs(DEFAULT_TIMEOUT_SECS));
-        if timeout.is_zero() {
-            return Err(LlmError::InvalidRequest(
-                "timeout must be greater than 0".into(),
-            ));
-        }
+        validate_timeout(timeout).map_err(LlmError::InvalidRequest)?;
 
         validate_messages(&req.messages)?;
         validate_extra_body(provider, reasoning_effort, &req.extra_body)?;

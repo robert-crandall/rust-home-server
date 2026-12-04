@@ -3,7 +3,6 @@ use std::time::Duration;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::time::{Instant, timeout_at};
 
 use super::config::{ProviderConfig, ProviderId};
 use super::{Completion, CompletionRequest, EffectiveParams, FinishReason, LlmError, Usage};
@@ -61,7 +60,6 @@ pub(crate) async fn post_json(
     provider_cfg: &ProviderConfig,
     body: &Map<String, Value>,
     accept: &'static str,
-    deadline: Instant,
     timeout: Duration,
 ) -> Result<reqwest::Response, LlmError> {
     let endpoint = format!("{}/chat/completions", provider_cfg.base_url);
@@ -90,31 +88,21 @@ pub(crate) async fn post_json(
         }
     }
 
-    let resp = timeout_at(
-        deadline,
-        http.post(&endpoint).headers(headers).json(body).send(),
-    )
-    .await
-    .map_err(|_| LlmError::Timeout {
-        provider: provider_id,
-        timeout,
-    })?
-    .map_err(|err| LlmError::Transport {
-        provider: provider_id,
-        message: scrub_text(&err.to_string(), provider_cfg.api_key.expose()),
-    })?;
+    let resp = http
+        .post(&endpoint)
+        .headers(headers)
+        .timeout(timeout)
+        .json(body)
+        .send()
+        .await
+        .map_err(|err| {
+            map_reqwest_error(err, provider_id, timeout, provider_cfg.api_key.expose())
+        })?;
 
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let retry_after = parse_retry_after(resp.headers());
-        let snippet = read_error_snippet(
-            resp,
-            provider_id,
-            provider_cfg.api_key.expose(),
-            deadline,
-            timeout,
-        )
-        .await?;
+        let snippet = read_error_snippet(resp, provider_cfg.api_key.expose()).await;
         return Err(LlmError::Http {
             provider: provider_id,
             status,
@@ -132,7 +120,6 @@ pub(crate) async fn complete(
     params: &EffectiveParams,
     req: &CompletionRequest,
 ) -> Result<Completion, LlmError> {
-    let deadline = Instant::now() + params.timeout;
     let body = build_request_body(params, req);
     let resp = post_json(
         http,
@@ -140,25 +127,23 @@ pub(crate) async fn complete(
         provider_cfg,
         &body,
         "application/json",
-        deadline,
         params.timeout,
     )
     .await?;
 
-    let bytes = timeout_at(deadline, resp.bytes())
-        .await
-        .map_err(|_| LlmError::Timeout {
-            provider: params.provider,
-            timeout: params.timeout,
-        })?
-        .map_err(|err| LlmError::Transport {
-            provider: params.provider,
-            message: scrub_text(&err.to_string(), provider_cfg.api_key.expose()),
-        })?;
+    let bytes = resp.bytes().await.map_err(|err| {
+        map_reqwest_error(
+            err,
+            params.provider,
+            params.timeout,
+            provider_cfg.api_key.expose(),
+        )
+    })?;
 
     let parsed: WireResponse =
         serde_json::from_slice(&bytes).map_err(|err| LlmError::Provider {
             provider: params.provider,
+            code: None,
             message: format!(
                 "failed to decode response JSON: {}",
                 scrub_text(&err.to_string(), provider_cfg.api_key.expose())
@@ -168,6 +153,7 @@ pub(crate) async fn complete(
     if let Some(error) = parsed.error {
         return Err(LlmError::Provider {
             provider: params.provider,
+            code: error.numeric_code(),
             message: scrub_text(&error.format_message(), provider_cfg.api_key.expose()),
         });
     }
@@ -187,6 +173,7 @@ pub(crate) async fn complete(
     if let Some(error) = choice.error {
         return Err(LlmError::Provider {
             provider: params.provider,
+            code: error.numeric_code(),
             message: scrub_text(&error.format_message(), provider_cfg.api_key.expose()),
         });
     }
@@ -195,6 +182,7 @@ pub(crate) async fn complete(
     if finish_raw == "error" {
         return Err(LlmError::Provider {
             provider: params.provider,
+            code: None,
             message: "upstream returned finish_reason=error".into(),
         });
     }
@@ -263,29 +251,11 @@ pub(crate) async fn complete(
     })
 }
 
-async fn read_error_snippet(
-    mut resp: reqwest::Response,
-    provider: ProviderId,
-    api_key: &str,
-    deadline: Instant,
-    timeout: Duration,
-) -> Result<String, LlmError> {
+async fn read_error_snippet(mut resp: reqwest::Response, api_key: &str) -> String {
     let mut raw = Vec::with_capacity(MAX_ERROR_BODY_BYTES + 1);
     let mut truncated = false;
 
-    loop {
-        let next = timeout_at(deadline, resp.chunk())
-            .await
-            .map_err(|_| LlmError::Timeout { provider, timeout })?
-            .map_err(|err| LlmError::Transport {
-                provider,
-                message: scrub_text(&err.to_string(), api_key),
-            })?;
-
-        let Some(chunk) = next else {
-            break;
-        };
-
+    while let Ok(Some(chunk)) = resp.chunk().await {
         let remaining = (MAX_ERROR_BODY_BYTES + 1).saturating_sub(raw.len());
         let take = chunk.len().min(remaining);
         raw.extend_from_slice(&chunk[..take]);
@@ -296,7 +266,23 @@ async fn read_error_snippet(
         }
     }
 
-    Ok(scrub_error_bytes(&raw, truncated, api_key))
+    scrub_error_bytes(&raw, truncated, api_key)
+}
+
+pub(crate) fn map_reqwest_error(
+    err: reqwest::Error,
+    provider: ProviderId,
+    timeout: Duration,
+    api_key: &str,
+) -> LlmError {
+    if err.is_timeout() {
+        LlmError::Timeout { provider, timeout }
+    } else {
+        LlmError::Transport {
+            provider,
+            message: scrub_text(&err.to_string(), api_key),
+        }
+    }
 }
 
 pub(crate) fn scrub_error_bytes(raw: &[u8], truncated: bool, api_key: &str) -> String {
@@ -335,6 +321,13 @@ fn trim_trailing_key_prefix(mut body: String, api_key: &str) -> String {
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return Some(Duration::from_millis(ms));
+    }
     let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     let secs = raw.parse::<u64>().ok()?;
     Some(Duration::from_secs(secs))
@@ -394,6 +387,14 @@ struct WireErrorMetadata {
 }
 
 impl WireError {
+    fn numeric_code(&self) -> Option<u16> {
+        match self.code.as_ref()? {
+            Value::Number(n) => n.as_u64().and_then(|v| u16::try_from(v).ok()),
+            Value::String(s) => s.trim().parse::<u16>().ok(),
+            _ => None,
+        }
+    }
+
     fn format_message(&self) -> String {
         let mut parts = Vec::new();
         if let Some(code) = &self.code {

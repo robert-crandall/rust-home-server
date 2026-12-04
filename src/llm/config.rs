@@ -217,12 +217,9 @@ impl LlmDefaults {
             validate_temperature(temp)
                 .map_err(|msg| LlmError::InvalidConfig(format!("{scope}: {msg}")))?;
         }
-        if let Some(timeout) = self.timeout
-            && timeout.is_zero()
-        {
-            return Err(LlmError::InvalidConfig(format!(
-                "{scope}: timeout must be greater than 0"
-            )));
+        if let Some(timeout) = self.timeout {
+            validate_timeout(timeout)
+                .map_err(|msg| LlmError::InvalidConfig(format!("{scope}: {msg}")))?;
         }
         Ok(())
     }
@@ -617,6 +614,16 @@ pub(crate) fn validate_temperature(value: f64) -> Result<(), String> {
         return Err(format!(
             "temperature must be finite and between {MIN_TEMPERATURE} and {MAX_TEMPERATURE} (got {value})"
         ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_timeout(timeout: Duration) -> Result<(), String> {
+    if timeout.is_zero() {
+        return Err("timeout must be greater than 0".into());
+    }
+    if tokio::time::Instant::now().checked_add(timeout).is_none() {
+        return Err("timeout is too large to schedule".into());
     }
     Ok(())
 }
