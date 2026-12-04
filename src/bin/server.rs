@@ -241,6 +241,16 @@ mod tests {
             html.contains(r#"name="apple-mobile-web-app-capable" content="yes""#),
             "index.html must declare apple-mobile-web-app-capable"
         );
+        assert!(
+            !html.contains(r#"name="apple-mobile-web-app-status-bar-style""#),
+            "index.html must omit legacy apple-mobile-web-app-status-bar-style so iOS matches the page theme"
+        );
+        assert!(
+            html.contains(r#"name="theme-color""#)
+                && html.contains("data-theme-light=")
+                && html.contains("data-theme-dark="),
+            "index.html must declare a theme-color meta tag with light and dark colors"
+        );
 
         let manifest_asset =
             WebAssets::get("manifest.webmanifest").expect("manifest.webmanifest embedded");

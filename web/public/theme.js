@@ -7,18 +7,25 @@
     { value: "dark", label: "Dark" },
   ];
   let preference = "system";
+  const darkQuery =
+    typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: dark)")
+      : null;
+
+  function resolvedScheme() {
+    if (preference !== "system") return preference;
+    return darkQuery && darkQuery.matches ? "dark" : "light";
+  }
 
   function syncThemeColor() {
-    const metas = document.querySelectorAll(
-      'meta[name="theme-color"][data-theme-color]',
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (!meta) return;
+    const scheme = resolvedScheme();
+    const color = meta.getAttribute(
+      scheme === "dark" ? "data-theme-dark" : "data-theme-light",
     );
-    for (const meta of metas) {
-      const scheme = meta.getAttribute("data-theme-color");
-      if (preference === "system") {
-        meta.setAttribute("media", `(prefers-color-scheme: ${scheme})`);
-      } else {
-        meta.setAttribute("media", scheme === preference ? "all" : "not all");
-      }
+    if (color) {
+      meta.setAttribute("content", color);
     }
   }
 
@@ -29,6 +36,19 @@
       document.documentElement.dataset.theme = preference;
     }
     syncThemeColor();
+  }
+
+  if (darkQuery) {
+    const onSystemThemeChange = () => {
+      if (preference === "system") {
+        syncThemeColor();
+      }
+    };
+    if (typeof darkQuery.addEventListener === "function") {
+      darkQuery.addEventListener("change", onSystemThemeChange);
+    } else if (typeof darkQuery.addListener === "function") {
+      darkQuery.addListener(onSystemThemeChange);
+    }
   }
 
   try {
