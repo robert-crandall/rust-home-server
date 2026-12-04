@@ -1358,6 +1358,25 @@ fn sse_parser_handles_byte_by_byte_multibyte_utf8_crlf_and_comments() {
         ]
     );
 
+    // A leading UTF-8 BOM split across chunks is stripped on the first line only.
+    let mut bom_parser = SseParser::default();
+    let bom_stream = concat!(
+        "\u{FEFF}data: first\n\n",
+        "\u{FEFF}data: ignored-second-bom\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mut bom_frames = Vec::new();
+    for &byte in bom_stream.as_bytes() {
+        bom_parser.push_bytes(&[byte]).unwrap();
+        while let Some(frame) = bom_parser.pop_frame() {
+            bom_frames.push(frame);
+        }
+    }
+    assert_eq!(
+        bom_frames,
+        vec![SseFrame::Data("first".into()), SseFrame::Done]
+    );
+
     // Oversized SSE event (> 1 MiB) is rejected instead of growing unboundedly.
     let mut oversized = SseParser::default();
     let chunk = vec![b'a'; 1024 * 1024 + 16];

@@ -35,6 +35,7 @@ pub(crate) struct SseParser {
     data_lines: Vec<String>,
     event_bytes: usize,
     pending_cr: bool,
+    started: bool,
     frames: VecDeque<SseFrame>,
 }
 
@@ -69,7 +70,11 @@ impl SseParser {
         self.frames.pop_front()
     }
 
-    fn process_line(&mut self, raw: &[u8]) -> Result<(), String> {
+    fn process_line(&mut self, mut raw: &[u8]) -> Result<(), String> {
+        if !self.started {
+            self.started = true;
+            raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);
+        }
         if raw.is_empty() {
             self.flush_event();
             return Ok(());
