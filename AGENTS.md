@@ -69,6 +69,13 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
 - **Backend `Idempotency-Key` Middleware (`src/idempotency.rs`, `migrations/0003_idempotency_keys.sql`)**: Layered inside `security_middleware` on authenticated unsafe `/api/*` routes (excluding `/api/auth/*` and `/api/tokens*`). Caches `2xx` and permanent `4xx` responses for 7 days per `(user_id, key)`; never caches `401`, `403`, `408`, `425`, `429`, or `5xx`; returns `422` on payload mismatch and `503` (`Retry-After: 1`) on concurrent in-flight duplicates.
 - **`scripts/init.sh` naming invariant**: Keep any new template storage/cache prefixes in lowercase `rust-home-server` so `make init` renames them cleanly with zero leftover hits. `make init` also writes `.template-version` (40-char template commit SHA) in initialized downstream repos so automated sync tasks can diff template updates from that baseline.
 
+## Outbound LLM Client (`src/llm/`)
+
+- `app::llm` (`src/llm/mod.rs`, `src/llm/config.rs`, `src/llm/wire.rs`) is an opt-in Chat Completions client supporting OpenAI and OpenRouter without coupling base server `Config` or `AppState` to LLM credentials.
+- Resolution order is strictly `CompletionRequest` -> per-provider (`OPENAI_*` / `OPENROUTER_*`) -> global (`LLM_*`) -> built-in defaults (`max_output_tokens = 16_384`, `context_window = 128_000`, `timeout = 120s`, `temperature` and `reasoning_effort` omitted). Use `ParamOverride::Unset` (or `=unset` in env) to clear inherited optional defaults.
+- `timeout` is always a total request deadline across headers and body consumption, redirects are disabled (`redirect::Policy::none()`), and error bodies are capped at 4 KiB before API key redaction and trailing partial-key trimming.
+
+
 ## Commands
 
 - `make init MODULE=github.com/you/app NAME="My App" ICON=path/to/icon.png` - rename all template references and generate new PWA icons (`web/public/icon-192.png`, `web/public/icon-512.png`) from a square PNG (`>= 512x512`, distinct from the default template icon).
