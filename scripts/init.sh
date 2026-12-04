@@ -60,8 +60,6 @@ if [[ -z "$TEMPLATE_SHA" ]]; then
   if [[ "$ORIGIN_URL_LOWER" =~ ^(https?://([^/@]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)${OLD_REPO}(\.git)?/?$ ]]; then
     if git rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
       TEMPLATE_SHA="$(git merge-base HEAD refs/remotes/origin/main 2>/dev/null || true)"
-    else
-      TEMPLATE_SHA="$(git rev-parse --verify -q HEAD 2>/dev/null || true)"
     fi
   elif [[ -n "$ORIGIN_URL_LOWER" ]]; then
     ROOT_TREE="$(git rev-parse --verify -q 'HEAD^{tree}' 2>/dev/null || true)"
