@@ -11,13 +11,13 @@
 | Authentication | Argon2id (`m=19 MiB, t=2, p=1`), 30-day sliding cookie sessions, `pat_` bearer tokens | Direct homelab exposure without an auth proxy today; per-user accounts, sessions, and API tokens work out of the box for both single-user and multi-user apps. |
 | MCP server | `rust-home-server-mcp` (`rmcp 3.11` over `stdio`) | Matches `go-home-server` ergonomics: `<slug>-mcp token` mints and stores `~/.config/<slug>.json` (`0600`), and `<slug>-mcp serve` runs locally in any MCP client. |
 | Frontend | Solid `2.0` (`solid-js@2.0.0-rc`), Tailwind CSS `4` + DaisyUI `5`, Vite `8`, Vitest `5`, Bun `1.3`, `openapi-fetch`, `marked` + `dompurify` | Fine-grained reactivity with strict LLM-targeted diagnostics (`@solidjs/diagnostics`), semantic DaisyUI 5 themes (`light`/`dark`), generated API types (`web/src/lib/api/schema.d.ts`), and sanitized GitHub-Flavored Markdown (`<Markdown>`). |
-| Container & CD | Multi-stage `Dockerfile` -> `gcr.io/distroless/cc-debian12:nonroot`, GHCR | Single binary with embedded `web/build`, built-in `["/app", "healthcheck"]` probe, immutable `:sha-<40hex>` tags, and serialized `:main` promotion. |
+| Container & CD | Multi-stage `Dockerfile` (`cargo-chef` dependency layer) -> `gcr.io/distroless/cc-debian12:nonroot`, GHCR | Single binary with embedded `web/build`, cached third-party crate builds, built-in `["/app", "healthcheck"]` probe, immutable `:sha-<40hex>` tags, and serialized `:main` promotion. |
 
 ## Key Invariants
 
 ### 1. Decoupled OpenAPI Generation (`src/bin/openapi.rs`)
 
-`src/bin/server.rs` owns `#[derive(Embed)] #[folder = "web/build"]`, while `src/routes.rs` owns `build_openapi_router()`. Because `src/bin/openapi.rs` calls `split_for_parts()` on `build_openapi_router()` without touching `rust-embed` or `PgPool`, `make spec` runs cleanly with neither `web/build` nor `DATABASE_URL`. CI's `spec` job enforces zero contract drift on every PR.
+`src/bin/server.rs` owns `#[derive(Embed)] #[folder = "web/build"]`, while `src/routes.rs` owns `build_openapi_router()`. Because `src/bin/openapi.rs` calls `split_for_parts()` on `build_openapi_router()` without touching `rust-embed` or `PgPool`, `make spec` runs cleanly with neither `web/build` nor `DATABASE_URL`. CI's `test` job runs `make spec` before building `web/build` and without `DATABASE_URL` to enforce zero contract drift on every PR.
 
 ### 2. Edge Auth by Default & Optional Local Auth
 

@@ -21,7 +21,7 @@ Guidance for AI coding agents working in `robert-crandall/rust-home-server`.
 
 1. Add or update Axum handlers and request/response `#[derive(ToSchema)]` structs in `src/routes.rs` (or domain route modules wired into `routes::build_openapi_router`).
 2. Run `make spec` to regenerate both `docs/openapi.json` and `web/src/lib/api/schema.d.ts`.
-3. Never hand-edit `docs/openapi.json` or `web/src/lib/api/schema.d.ts`. CI's `spec` job runs `make spec` without Postgres or `web/build` and fails on any diff.
+3. Never hand-edit `docs/openapi.json` or `web/src/lib/api/schema.d.ts`. CI's `test` job runs `make spec` before `web/build` exists and without `DATABASE_URL`, failing on any diff.
 4. Keep `#[derive(Embed)]` isolated to `src/bin/server.rs` so `cargo run --bin openapi` never depends on `web/build`.
 5. Keep `[profile.release.build-override] debug = 1` in `Cargo.toml` so macOS `ld`/`dyld` links `sqlx-macros` cleanly during `--release` builds without changing the stripped release binaries.
 
