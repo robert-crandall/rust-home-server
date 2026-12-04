@@ -1645,15 +1645,66 @@ async fn production_requires_edge_auth_unless_local_auth_enabled() {
         let _ = axum::serve(listener, build_router(prod_cf_state)).await;
     });
     let client = reqwest::Client::new();
-    let app_info: Value = client
+    let app_info_resp = client
         .get(format!("http://{addr}/api/app"))
         .send()
         .await
-        .unwrap()
-        .json()
+        .unwrap();
+    assert_eq!(
+        app_info_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    let app_info: Value = app_info_resp.json().await.unwrap();
+    assert_eq!(app_info["registrationOpen"], json!(false));
+
+    let healthz_resp = client
+        .get(format!("http://{addr}/healthz"))
+        .send()
         .await
         .unwrap();
-    assert_eq!(app_info["registrationOpen"], json!(false));
+    assert_eq!(healthz_resp.status(), StatusCode::OK);
+    assert!(
+        healthz_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .is_none(),
+        "/healthz should not receive forced /api/* Cache-Control header"
+    );
+
+    // Production (secure_cookies=true) rejects same-host http:// Origin on unsafe requests,
+    // while allowing same-host https:// Origin.
+    let http_origin_logout = client
+        .post(format!("http://{addr}/api/auth/logout"))
+        .header(ORIGIN, format!("http://{addr}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_origin_logout.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        http_origin_logout
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+
+    let https_origin_logout = client
+        .post(format!("http://{addr}/api/auth/logout"))
+        .header(ORIGIN, format!("https://{addr}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(https_origin_logout.status(), StatusCode::OK);
+    assert_eq!(
+        https_origin_logout
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
 
     let reg = client
         .post(format!("http://{addr}/api/auth/register"))
@@ -2379,6 +2430,13 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
     assert_eq!(
         avatar_resp
             .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=3600")
+    );
+    assert_eq!(
+        avatar_resp
+            .headers()
             .get(reqwest::header::X_CONTENT_TYPE_OPTIONS)
             .and_then(|v| v.to_str().ok()),
         Some("nosniff")
@@ -2514,7 +2572,10 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
             state.clone(),
             app::idempotency::idempotency_middleware,
         ))
-        .layer(middleware::from_fn(app::auth::security_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            app::auth::security_middleware,
+        ))
         .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

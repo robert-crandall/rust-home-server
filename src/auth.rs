@@ -4,12 +4,12 @@ use std::time::{Duration as StdDuration, Instant};
 use argon2::Argon2;
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use axum::extract::{FromRef, FromRequestParts, Request};
-use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::extract::{FromRef, FromRequestParts, Request, State};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
 use serde::{Deserialize, Serialize};
@@ -826,13 +826,28 @@ where
     }
 }
 
-pub async fn security_middleware(mut req: Request, next: Next) -> Result<Response, ApiError> {
+fn is_api_path(path: &str) -> bool {
+    path == "/api" || path.starts_with("/api/")
+}
+
+pub async fn security_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let is_api = is_api_path(req.uri().path());
     let is_safe = matches!(
         *req.method(),
         Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
     );
-    if !is_safe {
-        enforce_same_origin(req.headers())?;
+    if !is_safe && let Err(err) = enforce_same_origin(req.headers(), state.secure_cookies) {
+        let mut response = err.into_response();
+        if is_api && !response.headers().contains_key(CACHE_CONTROL) {
+            response
+                .headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+        }
+        return response;
     }
 
     let slot = RenewedCookieSlot::default();
@@ -844,10 +859,15 @@ pub async fn security_middleware(mut req: Request, next: Next) -> Result<Respons
     {
         response.headers_mut().append(SET_COOKIE, cookie);
     }
-    Ok(response)
+    if is_api && !response.headers().contains_key(CACHE_CONTROL) {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    }
+    response
 }
 
-fn enforce_same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
+fn enforce_same_origin(headers: &HeaderMap, require_https_origin: bool) -> Result<(), ApiError> {
     if let Some(sec_fetch_site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
         && sec_fetch_site.eq_ignore_ascii_case("cross-site")
     {
@@ -860,6 +880,13 @@ fn enforce_same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
             .map_err(|_| ApiError::forbidden("invalid Origin header"))?;
         let origin_url =
             Url::parse(origin_str).map_err(|_| ApiError::forbidden("invalid Origin header"))?;
+        if require_https_origin {
+            if origin_url.scheme() != "https" {
+                return Err(ApiError::forbidden("cross-origin requests are not allowed"));
+            }
+        } else if !matches!(origin_url.scheme(), "http" | "https") {
+            return Err(ApiError::forbidden("invalid Origin header"));
+        }
         let origin_host = match (origin_url.host_str(), origin_url.port()) {
             (Some(h), Some(p)) => format!("{h}:{p}"),
             (Some(h), None) => h.to_string(),
@@ -1325,5 +1352,71 @@ mod tests {
             HeaderValue::from_str(&secret).unwrap(),
         );
         assert!(fa.verify_headers(&bad_email).is_err());
+    }
+
+    #[test]
+    fn enforce_same_origin_requires_https_when_secure_cookies_enabled() {
+        let headers_with = |origin: &str, host: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(ORIGIN, HeaderValue::from_str(origin).unwrap());
+            h.insert(HOST, HeaderValue::from_str(host).unwrap());
+            h
+        };
+
+        // Development (require_https_origin = false): http and https same-host Origins pass
+        assert!(
+            enforce_same_origin(
+                &headers_with("http://localhost:8080", "localhost:8080"),
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            enforce_same_origin(
+                &headers_with("https://app.example.com", "app.example.com"),
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            enforce_same_origin(
+                &headers_with("ftp://localhost:8080", "localhost:8080"),
+                false
+            )
+            .is_err()
+        );
+
+        // Production (require_https_origin = true): same-host http:// Origin is rejected
+        assert!(
+            enforce_same_origin(
+                &headers_with("http://app.example.com", "app.example.com"),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            enforce_same_origin(
+                &headers_with("https://app.example.com", "app.example.com"),
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            enforce_same_origin(
+                &headers_with("https://evil.example.com", "app.example.com"),
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn is_api_path_matches_only_api_namespace() {
+        assert!(is_api_path("/api"));
+        assert!(is_api_path("/api/app"));
+        assert!(is_api_path("/api/users/123/avatar"));
+        assert!(!is_api_path("/healthz"));
+        assert!(!is_api_path("/apiv2"));
+        assert!(!is_api_path("/assets/api.js"));
     }
 }

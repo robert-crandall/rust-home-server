@@ -230,7 +230,10 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             crate::idempotency::idempotency_middleware,
         ))
-        .layer(middleware::from_fn(security_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_middleware,
+        ))
         .with_state(state)
 }
 
