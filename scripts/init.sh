@@ -57,7 +57,7 @@ python3 -B scripts/render-icons.py --reject-sha256 "$TEMPLATE_ICON_SHA256" -- "$
 if [[ -z "$TEMPLATE_SHA" ]]; then
   ORIGIN_URL="$(git remote get-url origin 2>/dev/null || true)"
   ORIGIN_URL_LOWER="$(printf '%s' "$ORIGIN_URL" | tr '[:upper:]' '[:lower:]')"
-  if [[ "$ORIGIN_URL_LOWER" =~ (^|[:/])${OLD_REPO}(\.git)?/?$ ]]; then
+  if [[ "$ORIGIN_URL_LOWER" =~ ^(https?://([^/@]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)${OLD_REPO}(\.git)?/?$ ]]; then
     if git rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
       TEMPLATE_SHA="$(git merge-base HEAD refs/remotes/origin/main 2>/dev/null || true)"
     else

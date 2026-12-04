@@ -856,7 +856,7 @@ fn init_script_writes_template_version() {
         format!("{pinned_sha}\n")
     );
 
-    // 2. Direct clone of template origin records HEAD commit SHA automatically.
+    // 2. Direct clone of template origin records merge-base with origin/main (ignoring local commits).
     let cloned_dir = copy_template_repo();
     assert!(
         std::process::Command::new("git")
@@ -890,7 +890,7 @@ fn init_script_writes_template_version() {
             .unwrap()
             .success()
     );
-    let head_sha = String::from_utf8(
+    let template_base_sha = String::from_utf8(
         std::process::Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(cloned_dir.path())
@@ -899,7 +899,43 @@ fn init_script_writes_template_version() {
             .stdout,
     )
     .unwrap();
-    let head_sha = head_sha.trim();
+    let template_base_sha = template_base_sha.trim();
+    assert!(
+        std::process::Command::new("git")
+            .args(["update-ref", "refs/remotes/origin/main", template_base_sha,])
+            .current_dir(cloned_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(cloned_dir.path().join("LOCAL.txt"), "local work\n").unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["add", "LOCAL.txt"])
+            .current_dir(cloned_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "unpushed local commit",
+            ])
+            .current_dir(cloned_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
     let output = std::process::Command::new("bash")
         .args([
             "scripts/init.sh",
@@ -920,7 +956,7 @@ fn init_script_writes_template_version() {
     assert_eq!(
         std::fs::read_to_string(cloned_dir.path().join(".template-version"))
             .expect("read .template-version"),
-        format!("{head_sha}\n")
+        format!("{template_base_sha}\n")
     );
 
     // 3. Downstream origin (e.g. GitHub "Use this template") matches HEAD^{tree} against
