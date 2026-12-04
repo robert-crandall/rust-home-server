@@ -8,6 +8,8 @@ mod wire;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,6 +86,7 @@ pub struct CompletionRequest {
     pub temperature: ParamOverride<f64>,
     pub reasoning_effort: ParamOverride<ReasoningEffort>,
     pub timeout: Option<Duration>,
+    pub response_schema: Option<JsonSchema>,
     pub extra_body: Map<String, Value>,
 }
 
@@ -137,6 +140,11 @@ impl CompletionRequest {
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    pub fn response_schema(mut self, schema: JsonSchema) -> Self {
+        self.response_schema = Some(schema);
         self
     }
 
@@ -425,9 +433,30 @@ struct ClientInner {
     http: reqwest::Client,
 }
 
+/// Boxed future returned by [`Completer::complete`].
+pub type CompletionFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Completion, LlmError>> + Send + 'a>>;
+
+/// Object-safe async completion seam implemented by [`LlmClient`].
+///
+/// Downstream apps can accept `Arc<dyn Completer>` to wrap `LlmClient` in
+/// decorators (for example, prompt/response/latency logging) or substitute a
+/// deterministic stub in tests and local demos without real API keys.
+/// Requests with [`CompletionRequest::response_schema`] travel through this
+/// single method.
+pub trait Completer: Send + Sync {
+    fn complete<'a>(&'a self, req: &'a CompletionRequest) -> CompletionFuture<'a>;
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     inner: Arc<ClientInner>,
+}
+
+impl Completer for LlmClient {
+    fn complete<'a>(&'a self, req: &'a CompletionRequest) -> CompletionFuture<'a> {
+        Box::pin(LlmClient::complete(self, req))
+    }
 }
 
 impl fmt::Debug for LlmClient {
@@ -552,7 +581,15 @@ impl LlmClient {
         validate_timeout(timeout).map_err(LlmError::InvalidRequest)?;
 
         validate_messages(&req.messages)?;
-        validate_extra_body(provider, reasoning_effort, &req.extra_body)?;
+        if let Some(schema) = &req.response_schema {
+            schema.validate()?;
+        }
+        validate_extra_body(
+            provider,
+            reasoning_effort,
+            req.response_schema.is_some(),
+            &req.extra_body,
+        )?;
 
         Ok(EffectiveParams {
             provider,
@@ -578,14 +615,51 @@ impl LlmClient {
         req: &CompletionRequest,
         schema: &JsonSchema,
     ) -> Result<StructuredCompletion<T>, LlmError> {
-        schema.validate()?;
-        let params = self.resolve(req)?;
-        let provider_cfg = &self.inner.config.providers[&params.provider];
-        wire::complete_json(&self.inner.http, provider_cfg, &params, req, schema).await
+        let owned_req;
+        let effective_req = match &req.response_schema {
+            Some(existing) if existing != schema => {
+                return Err(LlmError::InvalidRequest(
+                    "CompletionRequest::response_schema conflicts with the schema passed to complete_json"
+                        .into(),
+                ));
+            }
+            Some(_) => req,
+            None => {
+                owned_req = req.clone().response_schema(schema.clone());
+                &owned_req
+            }
+        };
+
+        let completion = self.complete(effective_req).await?;
+        let api_key = self.inner.config.providers[&completion.provider]
+            .api_key
+            .expose();
+        let value = serde_json::from_str::<T>(&completion.text).map_err(|err| {
+            LlmError::InvalidStructuredOutput {
+                provider: completion.provider,
+                model: completion.model.clone(),
+                schema_name: schema.name.clone(),
+                message: wire::scrub_text(&err.to_string(), api_key),
+            }
+        })?;
+
+        Ok(StructuredCompletion {
+            provider: completion.provider,
+            model: completion.model,
+            value,
+            raw_text: completion.text,
+            usage: completion.usage,
+        })
     }
 
     /// Starts a streaming Chat Completions request and returns a pull-based `CompletionStream`.
     pub async fn stream(&self, req: &CompletionRequest) -> Result<CompletionStream, LlmError> {
+        if req.response_schema.is_some() {
+            return Err(LlmError::InvalidRequest(
+                "CompletionRequest::response_schema is not supported with LlmClient::stream; use complete or complete_json instead"
+                    .into(),
+            ));
+        }
         let params = self.resolve(req)?;
         let provider_cfg = &self.inner.config.providers[&params.provider];
         wire::stream(&self.inner.http, provider_cfg, &params, req).await
@@ -611,6 +685,7 @@ fn validate_messages(messages: &[Message]) -> Result<(), LlmError> {
 fn validate_extra_body(
     provider: ProviderId,
     reasoning_effort: Option<ReasoningEffort>,
+    structured: bool,
     extra_body: &Map<String, Value>,
 ) -> Result<(), LlmError> {
     if let Some(key) = TYPED_EXTRA_KEYS
@@ -631,7 +706,7 @@ fn validate_extra_body(
     }
     if extra_body.contains_key("response_format") {
         return Err(LlmError::InvalidRequest(
-            "extra_body key 'response_format' is reserved; use LlmClient::complete_json instead"
+            "extra_body key 'response_format' is reserved; use CompletionRequest::response_schema or LlmClient::complete_json instead"
                 .into(),
         ));
     }
@@ -661,12 +736,21 @@ fn validate_extra_body(
                     )));
                 }
             }
-            if let Some(provider_obj) = extra_body.get("provider")
-                && !provider_obj.is_object()
-            {
-                return Err(LlmError::InvalidRequest(
-                    "extra_body.provider must be a JSON object for OpenRouter".into(),
-                ));
+            if let Some(provider_val) = extra_body.get("provider") {
+                let provider_obj = provider_val.as_object().ok_or_else(|| {
+                    LlmError::InvalidRequest(
+                        "extra_body.provider must be a JSON object for OpenRouter".into(),
+                    )
+                })?;
+                if structured
+                    && let Some(existing) = provider_obj.get("require_parameters")
+                    && existing != &Value::Bool(true)
+                {
+                    return Err(LlmError::InvalidRequest(
+                        "extra_body.provider.require_parameters conflicts with structured output (must be true or omitted)"
+                            .into(),
+                    ));
+                }
             }
         }
     }
