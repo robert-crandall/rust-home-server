@@ -7,10 +7,10 @@
 FROM --platform=$BUILDPLATFORM oven/bun:1.4-slim AS web-build
 WORKDIR /src/web
 
-COPY web/package.json web/bun.lock web/bunfig.toml ./
+COPY template/web/package.json template/web/bun.lock template/web/bunfig.toml ./
 RUN bun install --frozen-lockfile
 
-COPY web/ ./
+COPY template/web/ ./
 RUN bun run build
 
 # --- 2. Rust toolchain + cargo-chef ---
@@ -38,26 +38,28 @@ FROM chef AS planner
 COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
-# --- 4. Cook third-party dependencies, then build the server binary ---
+# --- 4. Cook third-party dependencies, then build the template server binary ---
 # Keep /usr/local/cargo/registry and target in image layers (not --mount=type=cache)
 # because BuildKit's type=gha exporter does not persist cache mounts across runners.
 FROM chef AS rust-build
 COPY --from=planner /src/recipe.json recipe.json
-RUN cargo chef cook --locked --release --bin rust-home-server --recipe-path recipe.json
+RUN cargo chef cook --locked --release -p home-app --bin home-app --recipe-path recipe.json
 
 COPY Cargo.toml Cargo.lock ./
-COPY migrations ./migrations
-COPY src ./src
+COPY crates ./crates
+COPY template/Cargo.toml template/build.rs ./template/
+COPY template/migrations ./template/migrations
+COPY template/src ./template/src
 
-# .dockerignore excludes web/build so the embedded SPA always comes from stage 1.
-COPY --from=web-build /src/web/build ./web/build
+# .dockerignore excludes template/web/build so the embedded SPA always comes from stage 1.
+COPY --from=web-build /src/web/build ./template/web/build
 
 # Remove target after copying /out/app so this layer exports only ~15 MB instead
 # of a ~450 MB target/ delta on every commit (cooked deps stay in the cook layer).
 RUN mkdir -p /out \
-    && cargo build --locked --release --bin rust-home-server \
-    && strip target/release/rust-home-server \
-    && cp target/release/rust-home-server /out/app \
+    && cargo build --locked --release -p home-app --bin home-app \
+    && strip target/release/home-app \
+    && cp target/release/home-app /out/app \
     && rm -rf target
 
 # --- 5. Distroless nonroot runtime ---

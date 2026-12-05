@@ -3,8 +3,12 @@
 target
 bin
 .bin
-web/node_modules
-web/build
+template/bin
+template/.bin
+template/web/node_modules
+template/web/build
 .env
 .env.*
+template/.env
+template/.env.*
 .DS_Store

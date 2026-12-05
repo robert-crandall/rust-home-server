@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "home-app": { "command": "home-app-mcp", "args": ["serve"] }
+  }
+}

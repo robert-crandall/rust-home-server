@@ -1,61 +1,6 @@
-[package]
-name = "rust-home-server"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.95"
-default-run = "rust-home-server"
-
-[lib]
-name = "app"
-path = "src/lib.rs"
-
-[[bin]]
-name = "rust-home-server"
-path = "src/bin/server.rs"
-
-[[bin]]
-name = "openapi"
-path = "src/bin/openapi.rs"
-
-[[bin]]
-name = "rust-home-server-mcp"
-path = "src/bin/mcp.rs"
-
-[dependencies]
-argon2 = { version = "0.5", features = ["std"] }
-axum = { version = "0.8", features = ["macros", "multipart"] }
-base64 = "0.23"
-chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10.4"
-dotenvy = "0.15"
-hex = "0.4"
-image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
-jsonwebtoken = { version = "12", features = ["rust_crypto"] }
-mime_guess = "2"
-reqwest = { version = "0.12", default-features = false, features = ["cookies", "json", "rustls-tls"] }
-ring = "0.17"
-rmcp = { version = "3.11", features = ["macros", "server", "transport-io"] }
-rpassword = "7"
-rust-embed = "8"
-schemars = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_yaml_ng = "0.10"
-sha2 = "0.11"
-sqlx = { version = "0.8", default-features = false, features = ["chrono", "macros", "migrate", "postgres", "runtime-tokio-rustls", "uuid"] }
-subtle = "2"
-tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["io"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-url = "2"
-utoipa = { version = "6", features = ["axum_extras", "chrono", "uuid"] }
-utoipa-axum = "0.3"
-uuid = { version = "1", features = ["serde", "v4"] }
-
-[dev-dependencies]
-rsa = { version = "0.9", features = ["pem"] }
-tempfile = "3"
+[workspace]
+resolver = "3"
+members = ["crates/rust-home-server", "template"]
 
 # Keep line-table debuginfo on host proc-macros/build-scripts during release builds so
 # newer Apple ld/dyld versions do not emit a mis-aligned Mach-O LINKEDIT string pool

@@ -18,7 +18,7 @@ updates:
       default-days: 7
 
   - package-ecosystem: "bun"
-    directory: "/web"
+    directory: "/template/web"
     multi-ecosystem-group: "dependencies"
     patterns:
       - "*"
@@ -41,7 +41,9 @@ updates:
       default-days: 7
 
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/template"
     multi-ecosystem-group: "dependencies"
     patterns:
       - "*"
