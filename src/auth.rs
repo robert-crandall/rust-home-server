@@ -49,16 +49,42 @@ static DUMMY_PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| {
         .expect("dummy Argon2id password hash must build")
 });
 
+fn default_timezone_name() -> String {
+    crate::timezone::DEFAULT_TIMEZONE_NAME.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct User {
     pub id: Uuid,
     pub email: String,
     pub name: String,
+    #[serde(default = "default_timezone_name")]
+    #[schema(required = true)]
+    pub timezone: String,
     #[sqlx(skip)]
     #[serde(default)]
     pub avatar_url: Option<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(default = "Utc::now")]
+    #[schema(required = true)]
+    pub updated_at: DateTime<Utc>,
+}
+
+impl User {
+    pub fn timezone_tz(&self) -> crate::timezone::Tz {
+        match crate::timezone::parse_timezone(&self.timezone) {
+            Ok(tz) => tz,
+            Err(err) => {
+                tracing::warn!(
+                    timezone = %self.timezone,
+                    %err,
+                    "unrecognized stored timezone; falling back to UTC"
+                );
+                crate::timezone::DEFAULT_TIMEZONE
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema, PartialEq, Eq)]
@@ -185,9 +211,26 @@ pub fn normalize_display_name(raw: Option<&str>, fallback_email: &str) -> Result
     if trimmed.chars().count() > MAX_NAME_LEN {
         return Err(ApiError::bad_request("name must be at most 120 characters"));
     }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("name contains invalid characters"));
+    }
     if trimmed.is_empty() {
         let local = fallback_email.split('@').next().unwrap_or("User");
         return Ok(local.to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_updated_display_name(raw: &str) -> Result<String, ApiError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("name contains invalid characters"));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("name must not be empty"));
+    }
+    if trimmed.chars().count() > MAX_NAME_LEN {
+        return Err(ApiError::bad_request("name must be at most 120 characters"));
     }
     Ok(trimmed.to_string())
 }
@@ -482,7 +525,7 @@ fn single_header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
 
 async fn find_or_provision_edge_user(state: &AppState, email: &str) -> Result<User, ApiError> {
     if let Some(existing) = sqlx::query_as::<_, User>(
-        "SELECT id, email, name, created_at FROM users WHERE lower(email) = $1",
+        "SELECT id, email, name, timezone, created_at, updated_at FROM users WHERE lower(email) = $1",
     )
     .bind(email)
     .fetch_optional(&state.pool)
@@ -494,19 +537,16 @@ async fn find_or_provision_edge_user(state: &AppState, email: &str) -> Result<Us
         return Ok(existing);
     }
 
-    let household_name = match &state.household {
-        Some(h) => h.display_name_for_async(email.to_string()).await,
-        None => None,
-    };
-    let name = normalize_display_name(household_name.as_deref(), email)?;
+    let (name, timezone) = state.resolve_provisioning_defaults(email, None).await?;
     if let Some(created) = sqlx::query_as::<_, User>(
-        "INSERT INTO users (email, password_hash, name)
-         VALUES ($1, NULL, $2)
+        "INSERT INTO users (email, password_hash, name, timezone)
+         VALUES ($1, NULL, $2, $3)
          ON CONFLICT (lower(email)) DO NOTHING
-         RETURNING id, email, name, created_at",
+         RETURNING id, email, name, timezone, created_at, updated_at",
     )
     .bind(email)
     .bind(&name)
+    .bind(timezone)
     .fetch_optional(&state.pool)
     .await
     .map_err(|err| {
@@ -517,7 +557,7 @@ async fn find_or_provision_edge_user(state: &AppState, email: &str) -> Result<Us
     }
 
     sqlx::query_as::<_, User>(
-        "SELECT id, email, name, created_at FROM users WHERE lower(email) = $1",
+        "SELECT id, email, name, timezone, created_at, updated_at FROM users WHERE lower(email) = $1",
     )
     .bind(email)
     .fetch_one(&state.pool)
@@ -587,6 +627,7 @@ pub async fn register_user_with_session(
     email: &str,
     password_hash: &str,
     name: &str,
+    timezone: &str,
 ) -> Result<(User, String), ApiError> {
     let mut tx = pool.begin().await.map_err(|err| {
         tracing::error!(?err, "failed to begin registration transaction");
@@ -594,13 +635,14 @@ pub async fn register_user_with_session(
     })?;
 
     let user = sqlx::query_as::<_, User>(
-        "INSERT INTO users (email, password_hash, name)
-         VALUES ($1, $2, $3)
-         RETURNING id, email, name, created_at",
+        "INSERT INTO users (email, password_hash, name, timezone)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, email, name, timezone, created_at, updated_at",
     )
     .bind(email)
     .bind(password_hash)
     .bind(name)
+    .bind(timezone)
     .fetch_one(&mut *tx)
     .await
     .map_err(|err| {
@@ -641,7 +683,9 @@ struct SessionLookupRow {
     id: Uuid,
     email: String,
     name: String,
+    timezone: String,
     created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
 }
 
@@ -656,7 +700,7 @@ async fn authenticate_session_cookie(
     let now = Utc::now();
 
     let row = sqlx::query_as::<_, SessionLookupRow>(
-        "SELECT u.id, u.email, u.name, u.created_at, s.expires_at
+        "SELECT u.id, u.email, u.name, u.timezone, u.created_at, u.updated_at, s.expires_at
          FROM sessions s
          JOIN users u ON u.id = s.user_id
          WHERE s.token_hash = $1 AND s.expires_at > $2",
@@ -691,8 +735,10 @@ async fn authenticate_session_cookie(
         id: row.id,
         email: row.email,
         name: row.name,
+        timezone: row.timezone,
         avatar_url: None,
         created_at: row.created_at,
+        updated_at: row.updated_at,
     })
 }
 
@@ -702,7 +748,9 @@ struct TokenLookupRow {
     user_id: Uuid,
     email: String,
     name: String,
+    timezone: String,
     created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
 }
 
 async fn authenticate_bearer_token(
@@ -736,7 +784,7 @@ async fn authenticate_bearer_token(
     let token_id = Uuid::parse_str(id_str).map_err(|_| ApiError::unauthorized("invalid token"))?;
 
     let row = sqlx::query_as::<_, TokenLookupRow>(
-        "SELECT t.secret_hash, u.id AS user_id, u.email, u.name, u.created_at
+        "SELECT t.secret_hash, u.id AS user_id, u.email, u.name, u.timezone, u.created_at, u.updated_at
          FROM api_tokens t
          JOIN users u ON u.id = t.user_id
          WHERE t.id = $1",
@@ -767,8 +815,10 @@ async fn authenticate_bearer_token(
         id: row.user_id,
         email: row.email,
         name: row.name,
+        timezone: row.timezone,
         avatar_url: None,
         created_at: row.created_at,
+        updated_at: row.updated_at,
     })
 }
 
@@ -927,6 +977,38 @@ mod tests {
         assert!(validate_password("🔐🔐").is_err());
         assert!(validate_password("🔐🔐🔐🔐🔐🔐🔐🔐").is_ok());
         assert!(validate_password(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn user_timezone_tz_parses_valid_and_falls_back_to_utc() {
+        let now = Utc::now();
+        let mut user = User {
+            id: Uuid::new_v4(),
+            email: "a@example.com".to_string(),
+            name: "Alice".to_string(),
+            timezone: "America/New_York".to_string(),
+            avatar_url: None,
+            created_at: now,
+            updated_at: now,
+        };
+        assert_eq!(user.timezone_tz(), chrono_tz::America::New_York);
+
+        user.timezone = "Not/A_Zone".to_string();
+        assert_eq!(user.timezone_tz(), chrono_tz::UTC);
+    }
+
+    #[test]
+    fn normalize_display_name_trims_and_rejects_control_characters() {
+        assert_eq!(
+            normalize_display_name(Some("  Alice  "), "alice@example.com").unwrap(),
+            "Alice"
+        );
+        assert_eq!(
+            normalize_display_name(Some("   "), "alice@example.com").unwrap(),
+            "alice"
+        );
+        assert!(normalize_display_name(Some("Bad\x07Name"), "alice@example.com").is_err());
+        assert!(normalize_display_name(Some("Bad\nName"), "alice@example.com").is_err());
     }
 
     fn make_rsa_jwk_and_key(kid: &str) -> (JwkSet, jsonwebtoken::EncodingKey) {

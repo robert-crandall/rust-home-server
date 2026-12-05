@@ -10,7 +10,9 @@ const DEMO_USER: User = {
   id: "00000000-0000-0000-0000-0000000000aa",
   email: "robert@example.com",
   name: "Robert",
+  timezone: "UTC",
   createdAt: "2026-04-20T00:00:00Z",
+  updatedAt: "2026-04-20T00:00:00.000000Z",
 };
 
 function jsonResp(body: unknown, status = 200): Response {
@@ -475,5 +477,129 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       expect(resultsA).toEqual([{ saved: 42 }]);
       expect(resultsB).toEqual([{ saved: 42 }]);
     });
+  });
+
+  it("normalizes legacy auth snapshots missing timezone to UTC offline without logging the user out", async () => {
+    localStorage.setItem(
+      "rust-home-server:auth:v1",
+      JSON.stringify({
+        user: {
+          id: DEMO_USER.id,
+          email: DEMO_USER.email,
+          name: DEMO_USER.name,
+          createdAt: DEMO_USER.createdAt,
+        },
+        registrationOpen: false,
+        cloudflareAccessEnabled: false,
+      }),
+    );
+
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("Failed to fetch"));
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+    flush();
+
+    expect(host.querySelector("h1")?.textContent).toBe("Ready for Rust Home Server");
+
+    (host.querySelector('button[aria-label="Account settings for Robert"]') as HTMLButtonElement).click();
+    await waitFor(() => {
+      const select = host.querySelector("#account-timezone") as HTMLSelectElement | null;
+      expect(select).not.toBeNull();
+      expect(select?.value).toBe("UTC");
+    });
+  });
+
+  it("handles 401 and Cloudflare Access redirect on PATCH /api/auth/me while preserving queued outbox items", async () => {
+    localStorage.setItem(
+      "rust-home-server:auth:v1",
+      JSON.stringify({
+        user: DEMO_USER,
+        registrationOpen: false,
+        cloudflareAccessEnabled: true,
+      }),
+    );
+
+    const storage = await openOfflineStorage(DEMO_USER.id);
+    await storage.putOutbox({
+      id: "ob-tz-preserve",
+      seq: 1,
+      lane: "global",
+      method: "POST",
+      path: "/api/items",
+      body: { title: "Keep me" },
+      label: "Create item",
+      idempotencyKey: "idem-tz-preserve",
+      status: "pending",
+      attempts: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    let patchMode: "cf" | "401" = "cf";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === "/api/app") {
+        return jsonResp({ registrationOpen: false, cloudflareAccessEnabled: true });
+      }
+      if (url.pathname === "/api/auth/me" && req.method === "GET") {
+        return jsonResp(DEMO_USER);
+      }
+      if (url.pathname === "/api/tokens") {
+        return jsonResp([]);
+      }
+      if (url.pathname === "/api/auth/me" && req.method === "PATCH") {
+        if (patchMode === "cf") {
+          return {
+            type: "opaqueredirect",
+            status: 0,
+            ok: false,
+            headers: new Headers(),
+            text: async () => "",
+          } as unknown as Response;
+        }
+        return jsonResp({ error: "authentication required" }, 401);
+      }
+      return jsonResp({ ok: true });
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    await waitFor(() => {
+      expect(host.querySelector('button[aria-label="Account settings for Robert"]')).not.toBeNull();
+    });
+    (host.querySelector('button[aria-label="Account settings for Robert"]') as HTMLButtonElement).click();
+
+    let select!: HTMLSelectElement;
+    await waitFor(() => {
+      select = host.querySelector("#account-timezone") as HTMLSelectElement;
+      expect(select).not.toBeNull();
+    });
+
+    // Cloudflare Access redirect on PATCH flags cfAccessExpired without dropping user or outbox.
+    select.value = "America/Los_Angeles";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await waitFor(() => {
+      expect(host.querySelector('a[href="/api/auth/reauth"]')).not.toBeNull();
+      expect(select.value).toBe("UTC");
+    });
+    expect(await storage.listOutbox()).toHaveLength(1);
+
+    // Real 401 on PATCH clears auth while preserving queued outbox.
+    patchMode = "401";
+    select.value = "Europe/Paris";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await waitFor(() => {
+      expect(host.querySelector("h1")?.textContent).toBe("Sign in");
+    });
+    expect(await storage.listOutbox()).toHaveLength(1);
   });
 });
