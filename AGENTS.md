@@ -67,7 +67,7 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
   - Use `useOffline().cache()` (`buildCacheKey` + `swr`) for user-scoped stale-while-revalidate reads. When a lane has pending outbox items, re-apply optimistic local state on top of cached or fresh reads.
   - Use `useOffline().enqueue(...)` for offline-capable mutations. Every item persists to IndexedDB before network send with a UUIDv4 `Idempotency-Key` header and replays FIFO per `lane` (`resourceKey`). `409` or permanent `4xx` pauses only that lane and surfaces Retry (minting a fresh `Idempotency-Key`) and Discard inside `OfflineStatusBar`.
   - Commit-first mutations still apply online: only show an undo toast after confirmed `2xx` (never pretend an offline-queued write is server-confirmed).
-- **Backend `Idempotency-Key` Middleware (`src/idempotency.rs`, `migrations/0003_idempotency_keys.sql`)**: Layered inside `security_middleware` on authenticated unsafe `/api/*` routes (excluding `/api/auth/*` and `/api/tokens*`). Caches `2xx` and permanent `4xx` responses for 7 days per `(user_id, key)`; never caches `401`, `403`, `408`, `425`, `429`, or `5xx`; returns `422` on payload mismatch and `503` (`Retry-After: 1`) on concurrent in-flight duplicates.
+- **Backend `Idempotency-Key` Middleware (`src/idempotency.rs`, `migrations/20261201074209_idempotency_keys.sql`)**: Layered inside `security_middleware` on authenticated unsafe `/api/*` routes (excluding `/api/auth/*` and `/api/tokens*`). Caches `2xx` and permanent `4xx` responses for 7 days per `(user_id, key)`; never caches `401`, `403`, `408`, `425`, `429`, or `5xx`; returns `422` on payload mismatch and `503` (`Retry-After: 1`) on concurrent in-flight duplicates.
 - **`scripts/init.sh` naming invariant**: Keep any new template storage/cache prefixes in lowercase `rust-home-server` so `make init` renames them cleanly with zero leftover hits. `make init` also writes `.template-version` (40-char template commit SHA) in initialized downstream repos so automated sync tasks can diff template updates from that baseline.
 
 ## Outbound LLM Client (`src/llm/`)
@@ -77,10 +77,16 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
 - `timeout` is always a total request deadline across headers and body consumption, redirects are disabled (`redirect::Policy::none()`), and error bodies are capped at 4 KiB before API key redaction and trailing partial-key trimming.
 
 
+## Database Migrations (`migrations/`)
+
+- Always prefix new SQL migrations with a 14-digit UTC timestamp (`YYYYMMDDHHMMSS_<snake_case>.sql`, created via `make migration NAME=<snake_case>`). Never use sequential `0001_`/`0004_` prefixes, which collide in `_sqlx_migrations` when syncing template migrations into downstream apps.
+- Never rename or edit a migration that has already run against a database (`sqlx::migrate!` verifies both version and SHA-384 checksum). When syncing template updates into an older downstream app that still has sequential `000N_` files, compare template migrations by schema/content: keep already-applied files untouched (listing them in `LEGACY_SEQUENTIAL_MIGRATIONS` in `tests/integration.rs`), skip any timestamped template migration whose SQL was already applied under an earlier filename, and pull only template migrations the app does not have yet.
+
 ## Commands
 
 - `make init MODULE=github.com/you/app NAME="My App" ICON=path/to/icon.png` - rename all template references and generate new PWA icons (`web/public/icon-192.png`, `web/public/icon-512.png`) from a square PNG (`>= 512x512`, distinct from the default template icon).
 - `make icons ICON=path/to/icon.png` - regenerate `web/public/icon-192.png` and `web/public/icon-512.png` from a square PNG (`>= 512x512`).
+- `make migration NAME=add_items` - create a new empty UTC timestamped migration (`migrations/YYYYMMDDHHMMSS_add_items.sql`).
 - `make setup` - install frontend dependencies, copy `.env` if absent, and build `web/build`.
 - `make dev` - start the Rust API server on `:8080` and Vite HMR on `:5173`.
 - `make spec` - regenerate `docs/openapi.json` and `web/src/lib/api/schema.d.ts`.
