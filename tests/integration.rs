@@ -120,6 +120,7 @@ fn make_migration_creates_valid_timestamped_file_and_rejects_invalid_names() {
     }
 
     let output = std::process::Command::new("make")
+        .arg("--no-print-directory")
         .arg("-f")
         .arg(&makefile)
         .arg("migration")
@@ -134,9 +135,9 @@ fn make_migration_creates_valid_timestamped_file_and_rejects_invalid_names() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     let rel_path = stdout
-        .trim()
-        .strip_prefix("created ")
-        .expect("stdout starts with 'created '");
+        .lines()
+        .find_map(|line| line.strip_prefix("created "))
+        .expect("stdout includes 'created <path>'");
     let file_name = rel_path
         .strip_prefix("migrations/")
         .expect("file created under migrations/");
