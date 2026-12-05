@@ -1,40 +1,62 @@
-<img src="web/public/icon-192.png" width="64" height="64" alt="">
+<img src="template/web/public/icon-192.png" width="64" height="64" alt="">
 
 # Rust Home Server
 
-Single-repo starter template for self-hosted homelab web portals and local `stdio` MCP servers built with **Rust** (`axum`, `sqlx`, `utoipa`, `rmcp`) and **Solid 2.0** (`solid-js@2.0.0-rc`, Vite 8, Vitest 5, Bun 1.3).
+Single-repository Cargo workspace providing both:
 
-Unlike the two-repo `go-home-server` + `go-home-template` split, this template includes the complete runtime foundation directly in one repository (`src/auth.rs`, `src/db.rs`, `src/config.rs`, `src/apiclient.rs`, `src/routes.rs`, `src/bin/server.rs`, `src/bin/mcp.rs`, and `src/bin/openapi.rs`). See architecture details in [`docs/tech-stack.md`](docs/tech-stack.md).
+1. **A versioned Rust library crate (`crates/rust-home-server`, `rust_home_server`)** that downstream homelab apps depend on via Git tag or commit (`rust-home-server = { git = "https://github.com/robert-crandall/rust-home-server", tag = "v..." }`), so new features (like LLM models, auth hardening, file uploads, or push fixes) flow down with a version bump.
+2. **A runnable starter template (`template/`, package `home-app`)** with thin server/OpenAPI/MCP binaries and an **app-owned Solid 2.0 frontend** (`template/web/`). Apps own their UI and layout freely while sharing the Rust backend runtime.
+
+See architecture details in [`docs/tech-stack.md`](docs/tech-stack.md).
 
 ## Creating a New App from This Template
 
-1. Create a new repository from `robert-crandall/rust-home-server` on GitHub (or clone it directly).
-2. Prepare a new square PNG icon for your app (at least `512x512`, full-bleed artwork works best on iOS/Android home screens).
-3. Rename all identifiers, crate names, database names, MCP binary names, and PWA icons in one step:
+1. Prepare a new square PNG icon for your app (at least `512x512`; full-bleed artwork works best on iOS/Android home screens).
+2. Scaffold a standalone repository from `template/`:
 
 ```bash
-make init MODULE=github.com/you/my-app NAME="My App" ICON=path/to/my-icon.png
-make spec
+make scaffold DEST=../my-app MODULE=github.com/you/my-app NAME="My App" ICON=path/to/my-icon.png
 ```
 
-`make init` rejects the default template icon so every new app ships with its own artwork, generating `web/public/icon-192.png` and `web/public/icon-512.png` automatically. It also writes `.template-version` with the 40-character template commit SHA (pass `TEMPLATE_SHA=<sha>` to pin explicitly) so downstream template sync knows the baseline commit. To update the icon later, run `make icons ICON=path/to/new-icon.png`.
+Optional overrides:
+- `SLUG=my-app` - custom slug/binary/cookie prefix (defaults to `basename $MODULE`).
+- `CORE_TAG=v0.1.0` or `CORE_REV=<40-char-sha>` - pin the `rust-home-server` Git dependency explicitly (defaults to an exact `v*` tag on `HEAD`, otherwise `rev = "<HEAD SHA>"`).
+
+`scripts/scaffold.sh` copies tracked `template/` files into a staging directory, validates and renders `web/public/icon-192.png` and `web/public/icon-512.png` (rejecting the default template icon), rewrites the workspace path dependency into a pinned Git dependency, substitutes app placeholders in a single non-cascading pass, writes `.template-version`, generates a standalone `Cargo.lock`, and initializes a fresh Git repository at `DEST`.
+
+## Upgrading Downstream Apps
+
+### Routine updates (after adopting the crate)
+
+```bash
+# 1. Bump the tag or rev on `rust-home-server` in Cargo.toml
+cargo update -p rust-home-server
+make spec && make check && make test
+```
+
+### Migrating an older vendored app to the crate
+
+1. Add `rust-home-server = { git = "https://github.com/robert-crandall/rust-home-server", tag = "v..." }` to `Cargo.toml`, define `pub const META: AppMeta`, and switch `src/bin/{server,openapi,mcp}.rs` to compose `core_openapi_router(&META, ...)` + `finalize_router(...)`.
+2. Delete the vendored core modules (`apiclient`, `auth`, `config`, `db`, `files`, `household`, `idempotency`, `llm`, `notify`, `timezone`) and core route handlers from `src/`.
+3. **Database migrations (`migrations/`)** - choose the path matching your existing `_sqlx_migrations` history:
+   - **Timestamped core copies (matching versions `20261122024740`..`20261205024407`)**: verify byte-for-byte equality with `crates/rust-home-server/migrations/`, then remove the duplicate copies from your app's `migrations/` directory so `CORE_MIGRATOR` owns them without duplicate-version errors.
+   - **Frozen legacy sequential files (`0001_...`..`0003_...`)**: keep those already-applied files untouched in your app's `migrations/` directory (removing them causes SQLx `VersionMissing`) and list the equivalent timestamped core version numbers in `LEGACY_SKIP_CORE_MIGRATIONS` passed to `rust_home_server::db::connect_and_migrate_with`.
 
 ## Tech Stack
 
-- **Backend**: Rust 2024 (`1.95+`), Axum `0.8`, SQLx `0.8` (PostgreSQL `18`), `utoipa` OpenAPI `3.1`, Argon2id cookie sessions + `pat_` personal access tokens, `rust-embed` single-binary SPA serving, opt-in outbound LLM client (`app::llm`, OpenAI + OpenRouter).
-- **Frontend**: Solid `2.0`, Tailwind CSS `4` + DaisyUI `5`, Vite `8`, Vitest `5`, Bun `1.3`, `openapi-fetch` + `openapi-typescript`, installable offline-capable PWA (`manifest.webmanifest`, 192/512 PNG icons, build-time precached Service Worker, offline-aware auth, IndexedDB read cache + ordered mutation outbox, and server `Idempotency-Key` replay deduplication).
-- **MCP Server**: `rust-home-server-mcp` (`rmcp` over local `stdio`), reading credentials from `~/.config/rust-home-server.json` or `MCP_APP_URL` / `MCP_APP_TOKEN`.
-- **Deployment**: Nonroot distroless container (`ghcr.io/robert-crandall/rust-home-server:main`) with built-in healthcheck and serialized GHCR `:main` promotion.
+- **Library Crate (`crates/rust-home-server`)**: Rust 2024 (`1.95+`), Axum `0.8`, SQLx `0.8` (PostgreSQL `18`), `utoipa` OpenAPI `3.1`, Argon2id cookie sessions + `pat_` personal access tokens, trusted proxy `forward_auth` + Cloudflare Access JWTs, shared household profiles, embedded `chrono-tz` IANA timezones, optional file uploads + thumbnails, optional Web Push (VAPID), `Idempotency-Key` deduplication, and opt-in outbound LLM client (`rust_home_server::llm`, OpenAI + OpenRouter).
+- **Starter App (`template/`)**: Thin `home-app` (`rust-embed` SPA server), `openapi` (credential-free spec generator), and `home-app-mcp` (`rmcp` over local `stdio`) binaries, plus an app-owned Solid `2.0` frontend (`template/web/`: Tailwind CSS `4` + DaisyUI `5`, Vite `8`, Vitest `5`, Bun `1.3+`, `openapi-fetch` + `openapi-typescript`, installable offline-capable PWA).
+- **Deployment**: Nonroot distroless container with built-in healthcheck and serialized GHCR `:main` promotion.
 
-## Local Development
+## Local Development (Workspace)
 
-Prerequisites: Rust `1.95+`, Bun `1.3+`, Python `3` (stdlib only, for `make init` / `make icons`), and PostgreSQL `18+`.
+Prerequisites: Rust `1.95+`, Bun `1.3+`, Python `3` (stdlib only, for `make icons` / `make scaffold`), and PostgreSQL `18+`.
 
 ```bash
-# 1. Install frontend packages, initialize .env, and build web/build once
+# 1. Install template frontend packages, initialize template/.env, and build template/web/build once
 make setup
 
-# 2. Point DATABASE_URL in .env at a local Postgres database, then start HMR + API
+# 2. Point DATABASE_URL in template/.env at a local Postgres database, then start HMR + API
 make dev
 ```
 
@@ -42,13 +64,13 @@ Vite serves on `http://localhost:5173` and proxies `/api` and `/healthz` to the 
 
 ### Useful Make Targets
 
-- `make init MODULE=github.com/you/my-app NAME="My App" ICON=path/to/icon.png` - rename the template and install your app's PWA icons.
-- `make icons ICON=path/to/icon.png` - regenerate `web/public/icon-192.png` and `web/public/icon-512.png` from a square PNG (`>= 512x512`).
-- `make migration NAME=add_items` - create a new empty UTC timestamped SQL migration (`migrations/YYYYMMDDHHMMSS_add_items.sql`).
-- `make spec` - regenerate `docs/openapi.json` and `web/src/lib/api/schema.d.ts` from Rust route definitions.
-- `make check` - run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `tsc --noEmit`.
-- `make test` - run Rust tests (`TEST_DATABASE_URL` enables Postgres integration tests) and frontend Vitest tests.
-- `make build` - produce the standalone release binary at `bin/rust-home-server`.
+- `make scaffold DEST=../my-app MODULE=github.com/you/app NAME="My App" ICON=path/to/icon.png` - extract `template/` into a standalone Git-pinned app repository.
+- `make icons ICON=path/to/icon.png` - regenerate `template/web/public/icon-192.png` and `icon-512.png`.
+- `make migration NAME=add_items` - create a new empty UTC timestamped core SQL migration in `crates/rust-home-server/migrations/`.
+- `make spec` - regenerate `template/docs/openapi.json` and `template/web/src/lib/api/schema.d.ts` from Rust route definitions.
+- `make check` - run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `tsc --noEmit`.
+- `make test` - run workspace Rust tests (`TEST_DATABASE_URL` enables Postgres integration tests) and template frontend Vitest tests.
+- `make build` - produce the standalone template release binary at `bin/home-app`.
 
 ## Local MCP Server (`rust-home-server-mcp`)
 
@@ -112,16 +134,16 @@ users:
 ```
 
 Changes to `users.yaml` hot-reload without restarting containers, override each matching user's display name, and serve cached authenticated avatars at `/api/users/{id}/avatar`. Optional per-user `timezone` values seed newly provisioned users without overriding saved preferences later.
-- **Per-user IANA timezones (`app::timezone`)**: Users have a validated IANA `timezone` stored on `users` (defaulting to `UTC`, seeded on new-user creation from `users.yaml` -> `DEFAULT_TIMEZONE` -> valid IANA `TZ` -> `UTC`) and editable in **Settings -> Account** or via `PATCH /api/auth/me`. `src/timezone.rs` uses embedded `chrono-tz` rules (no container OS tzdata required) and exposes `parse_timezone`, `validate_timezone`, `today_in_tz`, `date_in_tz`, `start_of_day_in_tz`, and DST-safe `civil_day_bounds`.
-- **Optional file uploads & image thumbnails (`app::files`)**: Set `UPLOAD_DIR` to an existing writable directory (for the nonroot distroless container, `chown 65532` the mounted volume) and optionally `UPLOAD_MAX_BYTES` (default `26214400` / 25 MiB). If `UPLOAD_DIR` is unset, missing, or unwritable, the server logs a warning (when set), boots cleanly with uploads disabled, exposes `uploadsEnabled: false` on `GET /api/app`, and returns `503 Service Unavailable` on `/api/files` endpoints. When enabled, authenticated users can upload (`POST /api/files`, multipart field `file`), download (`GET /api/files/{id}`), fetch thumbnails (`GET /api/files/{id}/thumbnail`), and delete (`DELETE /api/files/{id}`) their own files with `Cache-Control: private, no-cache`. JPEG, PNG, GIF, and WebP uploads automatically generate 512px max-edge JPEG thumbnails (honoring JPEG EXIF orientation and capping decoded pixels at 50 MP); undecodable or oversized images still store the original with `hasThumbnail: false`. Back up `UPLOAD_DIR` alongside Postgres, since database cascades do not unlink files on disk.
-- **Optional Web Push (VAPID) notifications (`app::notify`)**: Set `VAPID_PUBLIC_KEY` (base64url 65-byte uncompressed P-256 public key), `VAPID_PRIVATE_KEY` (base64url 32-byte private scalar), and `VAPID_SUBJECT` (`mailto:` or `https://` URI) to enable Web Push. Leaving all three unset cleanly disables push; partial, malformed, or mismatched keypairs fail startup loudly. Browser-session endpoints (`SessionUser` only, rejecting bearer PATs) live at `/api/push/vapid-public-key`, `GET /api/push/subscriptions`, `POST /api/push/subscribe`, `POST /api/push/unsubscribe` (remains active even if VAPID is later disabled so devices can clean up stale rows), and `POST /api/push/test`. Outbound delivery (`app::notify::PushService::send_to_user`) encrypts payloads with RFC 8291 `aes128gcm`, signs RFC 8292 VAPID ES256 JWTs, enforces an atomic 20-subscription cap per user, validates endpoints/keys at save and send time with a dial-time SSRF IP blocklist and redirects disabled, and prunes expired `404`/`410` endpoints. The shared Service Worker (`/sw.js`) handles `push` (dropping late pushes past `expiresAt` and omitting empty `body` for iOS) and `notificationclick`, while `web/src/lib/push.ts` and `web/src/lib/auth.tsx` manage browser subscriptions and clean them up on logout and `401`. Note that iOS Safari requires the PWA to be installed to the Home Screen over HTTPS before push permission can be granted.
+- **Per-user IANA timezones (`rust_home_server::timezone`)**: Users have a validated IANA `timezone` stored on `users` (defaulting to `UTC`, seeded on new-user creation from `users.yaml` -> `DEFAULT_TIMEZONE` -> valid IANA `TZ` -> `UTC`) and editable in **Settings -> Account** or via `PATCH /api/auth/me`. `crates/rust-home-server/src/timezone.rs` uses embedded `chrono-tz` rules (no container OS tzdata required) and exposes `parse_timezone`, `validate_timezone`, `today_in_tz`, `date_in_tz`, `start_of_day_in_tz`, and DST-safe `civil_day_bounds`.
+- **Optional file uploads & image thumbnails (`rust_home_server::files`)**: Set `UPLOAD_DIR` to an existing writable directory (for the nonroot distroless container, `chown 65532` the mounted volume) and optionally `UPLOAD_MAX_BYTES` (default `26214400` / 25 MiB). If `UPLOAD_DIR` is unset, missing, or unwritable, the server logs a warning (when set), boots cleanly with uploads disabled, exposes `uploadsEnabled: false` on `GET /api/app`, and returns `503 Service Unavailable` on `/api/files` endpoints. When enabled, authenticated users can upload (`POST /api/files`, multipart field `file`), download (`GET /api/files/{id}`), fetch thumbnails (`GET /api/files/{id}/thumbnail`), and delete (`DELETE /api/files/{id}`) their own files with `Cache-Control: private, no-cache`. JPEG, PNG, GIF, and WebP uploads automatically generate 512px max-edge JPEG thumbnails (honoring JPEG EXIF orientation and capping decoded pixels at 50 MP); undecodable or oversized images still store the original with `hasThumbnail: false`. Back up `UPLOAD_DIR` alongside Postgres, since database cascades do not unlink files on disk.
+- **Optional Web Push (VAPID) notifications (`rust_home_server::notify`)**: Set `VAPID_PUBLIC_KEY` (base64url 65-byte uncompressed P-256 public key), `VAPID_PRIVATE_KEY` (base64url 32-byte private scalar), and `VAPID_SUBJECT` (`mailto:` or `https://` URI) to enable Web Push. Leaving all three unset cleanly disables push; partial, malformed, or mismatched keypairs fail startup loudly. Browser-session endpoints (`SessionUser` only, rejecting bearer PATs) live at `/api/push/vapid-public-key`, `GET /api/push/subscriptions`, `POST /api/push/subscribe`, `POST /api/push/unsubscribe` (remains active even if VAPID is later disabled so devices can clean up stale rows), and `POST /api/push/test`. Outbound delivery (`rust_home_server::notify::PushService::send_to_user`) encrypts payloads with RFC 8291 `aes128gcm`, signs RFC 8292 VAPID ES256 JWTs, enforces an atomic 20-subscription cap per user, validates endpoints/keys at save and send time with a dial-time SSRF IP blocklist and redirects disabled, and prunes expired `404`/`410` endpoints. The starter Service Worker (`/sw.js`) handles `push` (dropping late pushes past `expiresAt` and omitting empty `body` for iOS) and `notificationclick`, while `template/web/src/lib/push.ts` and `template/web/src/lib/auth.tsx` manage browser subscriptions and clean them up on logout and `401`. Note that iOS Safari requires the PWA to be installed to the Home Screen over HTTPS before push permission can be granted.
 
-## Outbound LLM Client (`app::llm`)
+## Outbound LLM Client (`rust_home_server::llm`)
 
-Downstream apps can call OpenAI and OpenRouter Chat Completions through `app::llm::LlmClient` without coupling base server startup or OpenAPI generation to LLM credentials:
+Downstream apps can call OpenAI and OpenRouter Chat Completions through `rust_home_server::llm::LlmClient` without coupling base server startup or OpenAPI generation to LLM credentials:
 
 ```rust
-use app::llm::{CompletionRequest, LlmClient, Message};
+use rust_home_server::llm::{CompletionRequest, LlmClient, Message};
 
 if let Some(llm) = LlmClient::from_env()? {
     let req = CompletionRequest::new(vec![
@@ -140,13 +162,13 @@ if let Some(llm) = LlmClient::from_env()? {
 - **Override precedence**: `CompletionRequest` -> per-provider (`OPENAI_*` / `OPENROUTER_*`) -> global (`LLM_*`) -> built-in defaults (`max_output_tokens = 16_384`, `context_window = 128_000`, `timeout = 120s`, `temperature` and `reasoning_effort` omitted, `gpt-4.1-mini` / `openai/gpt-4.1-mini`).
 - **Clearing inherited defaults**: pass `.without_temperature()` / `.without_reasoning_effort()` per request, or set `OPENAI_TEMPERATURE=unset` / `OPENAI_REASONING_EFFORT=unset` in the environment (useful when switching between reasoning and non-reasoning models).
 - **Provider wire mapping**: OpenAI receives `max_completion_tokens` and `reasoning_effort`; OpenRouter receives `max_tokens`, `reasoning.effort` (merged with compatible `extra_body.reasoning` fields such as `exclude`), and optional `HTTP-Referer` / `X-Title` headers (`OPENROUTER_APP_URL`, `OPENROUTER_APP_NAME`). `context_window` is caller-side budget metadata and is never sent on the wire.
-- **Forward-compatible parameters**: use `CompletionRequest::extra_param(key, value)` to pass additional provider parameters without waiting for a template update.
+- **Forward-compatible parameters**: use `CompletionRequest::extra_param(key, value)` to pass additional provider parameters without waiting for a crate update.
 - **Structured JSON output & SSE streaming**: set `.response_schema(JsonSchema::new(name, schema))` on `CompletionRequest` or call `llm.complete_json::<T>(&req, &schema)` for `json_schema` responses (automatically merging OpenRouter `provider.require_parameters = true` while preserving caller routing fields and requiring `finish_reason == Stop`), or call `llm.stream(&req)` for a pull-based `CompletionStream` yielding `StreamEvent::Delta(String)` and a terminal `StreamEvent::Completed { finish_reason, usage, .. }` (enforcing the same total request deadline and failing on premature EOF before `[DONE]`).
 - **Decorators & stubs (`Completer`)**: accept `Arc<dyn Completer>` in domain services instead of a concrete `LlmClient` to wrap calls with logging/metrics decorators or swap in a deterministic stub without API keys. Use `CompletionRequest::response_schema` with `Completer::complete` (then `serde_json::from_str::<T>(&completion.text)`) so structured calls also flow through decorators (`LlmClient::complete_json` and `LlmClient::stream` remain inherent methods on `LlmClient`):
 
 ```rust
 use std::sync::Arc;
-use app::llm::{Completer, CompletionRequest, JsonSchema, Message};
+use rust_home_server::llm::{Completer, CompletionRequest, JsonSchema, Message};
 
 async fn analyze(llm: &Arc<dyn Completer>, text: &str, schema: JsonSchema) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let req = CompletionRequest::new(vec![Message::user(text)]).response_schema(schema);

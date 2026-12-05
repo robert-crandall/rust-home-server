@@ -1,5 +1,0 @@
-{
-  "mcpServers": {
-    "rust-home-server": { "command": "rust-home-server-mcp", "args": ["serve"] }
-  }
-}
