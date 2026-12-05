@@ -294,9 +294,22 @@ pub async fn upload_file(
         let filename = sanitize_filename(field.file_name().unwrap_or("upload"));
         let storage_key = generate_storage_key(&filename);
         let tmp_path = store.temp_path(&storage_key);
-        let guard = TempFileGuard::new(tmp_path.clone());
 
-        let mut file = create_private_async(&tmp_path).await.map_err(|err| {
+        // Pair blocking file creation with TempFileGuard inside one spawned task so a disconnect
+        // while `open` is queued still unlinks the temp file once creation finishes.
+        let create_path = tmp_path.clone();
+        let (mut file, guard) = tokio::spawn(async move {
+            let guard = TempFileGuard::new(create_path.clone());
+            create_private_async(&create_path)
+                .await
+                .map(|file| (file, guard))
+        })
+        .await
+        .map_err(|err| {
+            tracing::error!(?err, "upload temp file creation task failed");
+            ApiError::internal("failed to store uploaded file")
+        })?
+        .map_err(|err| {
             tracing::error!(?err, "failed to create temporary upload file");
             ApiError::internal("failed to store uploaded file")
         })?;
@@ -430,6 +443,8 @@ pub async fn upload_file(
             false
         };
 
+        sync_dir_best_effort(commit_store.dir()).await;
+
         let inserted = sqlx::query_as::<_, UploadedFile>(
             "INSERT INTO files (user_id, storage_key, filename, content_type, size, has_thumbnail)
              VALUES ($1, $2, $3, $4, $5, $6)
@@ -448,9 +463,13 @@ pub async fn upload_file(
             Ok(file) => Ok(file),
             Err(err) => {
                 tracing::error!(?err, "failed inserting uploaded file metadata");
-                remove_file_best_effort(&final_path).await;
-                if has_thumbnail {
-                    remove_file_best_effort(&thumb_dst).await;
+                // Only unlink finalized blobs when Postgres definitively rejected the INSERT;
+                // transport/pool errors may occur after autocommit succeeded.
+                if matches!(err, sqlx::Error::Database(_)) {
+                    remove_file_best_effort(&final_path).await;
+                    if has_thumbnail {
+                        remove_file_best_effort(&thumb_dst).await;
+                    }
                 }
                 Err(ApiError::internal("failed to store uploaded file"))
             }
@@ -581,19 +600,60 @@ pub async fn delete_file(
         return Err(ApiError::not_found("file not found"));
     };
 
-    // Unlink before committing so transient filesystem errors roll back metadata and stay
-    // retryable (500 is never cached by idempotency middleware).
-    remove_file_checked(&store.original_path(&deleted.storage_key)).await?;
-    if deleted.has_thumbnail {
-        remove_file_checked(&store.thumbnail_path(&deleted.storage_key)).await?;
-    }
+    // Stage reversible renames + DB commit inside one spawned task so a mid-flight client
+    // disconnect cannot roll back the DB transaction without restoring staged renames.
+    let commit_store = store.clone();
+    let orig_path = commit_store.original_path(&deleted.storage_key);
+    let orig_staged = commit_store
+        .dir()
+        .join(format!(".del-{}", deleted.storage_key));
+    let thumb_path = commit_store.thumbnail_path(&deleted.storage_key);
+    let thumb_staged = commit_store
+        .dir()
+        .join(format!(".del-{}", thumbnail_name(&deleted.storage_key)));
 
-    tx.commit().await.map_err(|err| {
-        tracing::error!(?err, "failed committing file delete transaction");
+    let has_thumbnail = deleted.has_thumbnail;
+    let commit_handle = tokio::spawn(async move {
+        let orig_moved = stage_delete_rename(&orig_path, &orig_staged).await?;
+        let thumb_moved = if has_thumbnail {
+            match stage_delete_rename(&thumb_path, &thumb_staged).await {
+                Ok(moved) => moved,
+                Err(err) => {
+                    if orig_moved {
+                        let _ = tokio::fs::rename(&orig_staged, &orig_path).await;
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            false
+        };
+
+        if let Err(err) = tx.commit().await {
+            tracing::error!(?err, "failed committing file delete transaction");
+            if thumb_moved {
+                let _ = tokio::fs::rename(&thumb_staged, &thumb_path).await;
+            }
+            if orig_moved {
+                let _ = tokio::fs::rename(&orig_staged, &orig_path).await;
+            }
+            return Err(ApiError::internal("failed to delete file"));
+        }
+
+        if orig_moved {
+            remove_file_best_effort(&orig_staged).await;
+        }
+        if thumb_moved {
+            remove_file_best_effort(&thumb_staged).await;
+        }
+
+        Ok(StatusCode::NO_CONTENT)
+    });
+
+    commit_handle.await.map_err(|err| {
+        tracing::error!(?err, "file delete commit task panicked");
         ApiError::internal("failed to delete file")
-    })?;
-
-    Ok(StatusCode::NO_CONTENT)
+    })?
 }
 
 fn require_uploads(state: &AppState) -> Result<&UploadStore, ApiError> {
@@ -663,14 +723,33 @@ async fn stream_disk_file(
     Ok(resp)
 }
 
-async fn remove_file_checked(path: &Path) -> Result<(), ApiError> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+async fn stage_delete_rename(src: &Path, dst: &Path) -> Result<bool, ApiError> {
+    match tokio::fs::rename(src, dst).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
         Err(err) => {
-            tracing::error!(?err, path = %path.display(), "failed removing uploaded file from disk");
+            tracing::error!(?err, path = %src.display(), "failed staging uploaded file for deletion");
             Err(ApiError::internal("failed to delete file"))
         }
+    }
+}
+
+async fn sync_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
+    {
+        let dir = dir.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(handle) = std::fs::File::open(&dir)
+                && let Err(err) = handle.sync_all()
+            {
+                tracing::warn!(?err, path = %dir.display(), "failed syncing upload directory");
+            }
+        })
+        .await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
     }
 }
 
@@ -967,6 +1046,10 @@ fn generate_thumbnail_temp(
     writer
         .flush()
         .map_err(|err| format!("flush jpeg thumb: {err}"))?;
+    writer
+        .get_ref()
+        .sync_all()
+        .map_err(|err| format!("sync jpeg thumb: {err}"))?;
     drop(writer);
 
     Ok(Some(guard))
@@ -995,7 +1078,9 @@ fn validate_webp_bounds(file: &mut std::fs::File) -> Result<bool, String> {
     if riff_end > file_len {
         return Err("webp RIFF size exceeds file length".to_string());
     }
-    validate_webp_chunks(file, 12, riff_end, 0)
+    // Scan all the way to EOF (not just `riff_end`) because `image-webp` scans past a short RIFF
+    // length header when locating VP8/VP8L chunks.
+    validate_webp_chunks(file, 12, file_len, 0)
 }
 
 fn validate_webp_chunks(
@@ -1414,6 +1499,22 @@ mod tests {
             "mismatched oversized inner VP8 frame must be skipped before decoding"
         );
         assert!(!webp_tmp.exists());
+
+        // 3b. Same VP8 bomb with RIFF size artificially shortened to 22 (covering only VP8X) so
+        //     the oversized VP8 chunk sits in trailing bytes that image-webp still scans.
+        let mut short_riff_bomb = webp_vp8_bomb.clone();
+        short_riff_bomb[4..8].copy_from_slice(&22u32.to_le_bytes());
+        let short_riff_src = tmp.path().join("vp8-short-riff-bomb.webp");
+        let short_riff_tmp = tmp.path().join(".tmp-vp8-short-riff-bomb.thumb.jpg");
+        std::fs::write(&short_riff_src, &short_riff_bomb).unwrap();
+        assert!(
+            matches!(
+                generate_thumbnail_temp(&short_riff_src, ImageFormat::WebP, &short_riff_tmp),
+                Ok(None)
+            ),
+            "oversized VP8 chunk trailing a short RIFF header must be skipped before decoding"
+        );
+        assert!(!short_riff_tmp.exists());
 
         // 4. Hostile WebP declaring an EXIF chunk extending past EOF must be rejected without allocating.
         let mut webp_exif_bomb = Vec::new();

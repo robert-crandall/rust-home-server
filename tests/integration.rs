@@ -3922,7 +3922,36 @@ async fn files_upload_download_thumbnail_delete_isolation_and_limits() {
         );
     }
 
-    // 9. DELETE removes DB row and unlinks both original + thumbnail; supports idempotent replay.
+    // 9. DELETE fails cleanly with 500 if UPLOAD_DIR becomes unwritable, preserving metadata +
+    //    blob so the file stays downloadable and a retry succeeds once writable again.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let creator_uid = std::fs::metadata(upload_dir.path()).unwrap().uid();
+        if creator_uid != 0 {
+            std::fs::set_permissions(upload_dir.path(), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            let failed_del = client_a
+                .delete(format!("{base_url}/api/files/{png_id}"))
+                .header("Idempotency-Key", "delete-png-readonly-retry")
+                .send()
+                .await
+                .unwrap();
+            std::fs::set_permissions(upload_dir.path(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert_eq!(failed_del.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+            // Original is still intact and downloadable after the rolled-back delete.
+            let still_ok = client_a
+                .get(format!("{base_url}/api/files/{png_id}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(still_ok.status(), StatusCode::OK);
+        }
+    }
+
+    // 10. DELETE removes DB row and unlinks both original + thumbnail; supports idempotent replay.
     let del_key = "delete-png-idem-key";
     let del_first = client_a
         .delete(format!("{base_url}/api/files/{png_id}"))

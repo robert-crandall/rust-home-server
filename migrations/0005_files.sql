@@ -10,4 +10,4 @@ CREATE TABLE files (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE INDEX files_user_id_created_at_idx ON files (user_id, created_at DESC, id DESC);
+CREATE INDEX files_user_id_idx ON files (user_id);
