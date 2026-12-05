@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HeaderName, SET_COOKIE,
     X_CONTENT_TYPE_OPTIONS,
@@ -26,9 +26,10 @@ use crate::auth::{
     normalize_display_name, random_hex_secret, register_user_with_session, security_middleware,
     sha256_bytes, validate_password, validate_updated_display_name, verify_password,
 };
+use crate::files::{UploadStore, default_upload_body_limit};
 use crate::household::HouseholdProfiles;
 use crate::idempotency::{EXPECTED_USER_ID_HEADER, USER_MISMATCH_HEADER};
-use crate::timezone::{Tz, validate_timezone};
+use crate::timezone::{DEFAULT_TIMEZONE, Tz, validate_timezone};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -39,9 +40,29 @@ pub struct AppState {
     pub forward_auth: Option<ForwardAuth>,
     pub household: Option<HouseholdProfiles>,
     pub default_timezone: Tz,
+    pub uploads: Option<UploadStore>,
 }
 
 impl AppState {
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            pool,
+            secure_cookies: false,
+            allow_local_auth: false,
+            cf_access: None,
+            forward_auth: None,
+            household: None,
+            default_timezone: DEFAULT_TIMEZONE,
+            uploads: None,
+        }
+    }
+
+    pub fn upload_body_limit(&self) -> usize {
+        self.uploads
+            .as_ref()
+            .map_or_else(default_upload_body_limit, UploadStore::body_limit)
+    }
+
     pub fn local_auth_enabled(&self) -> bool {
         self.forward_auth.is_none() && (!self.secure_cookies || self.allow_local_auth)
     }
@@ -126,6 +147,20 @@ impl ApiError {
         }
     }
 
+    pub fn payload_too_large(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            message: msg.into(),
+        }
+    }
+
+    pub fn service_unavailable(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: msg.into(),
+        }
+    }
+
     pub fn internal(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -159,6 +194,8 @@ pub struct AppInfo {
     pub cloudflare_access_enabled: bool,
     #[serde(default)]
     pub forward_auth_enabled: bool,
+    #[serde(default)]
+    pub uploads_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -235,12 +272,21 @@ impl Modify for SecurityAddon {
     tags(
         (name = "system", description = "Health and bootstrap metadata"),
         (name = "auth", description = "Email + password authentication"),
-        (name = "tokens", description = "Personal access tokens for local MCP clients")
+        (name = "tokens", description = "Personal access tokens for local MCP clients"),
+        (name = "files", description = "Optional user-scoped file uploads and image thumbnails")
     )
 )]
 pub struct ApiDoc;
 
 pub fn build_openapi_router() -> OpenApiRouter<AppState> {
+    build_openapi_router_with(default_upload_body_limit())
+}
+
+pub fn build_openapi_router_with(upload_body_limit: usize) -> OpenApiRouter<AppState> {
+    let upload_router = OpenApiRouter::new()
+        .routes(routes!(crate::files::upload_file))
+        .layer(DefaultBodyLimit::max(upload_body_limit));
+
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(healthz))
         .routes(routes!(get_app_info))
@@ -252,6 +298,12 @@ pub fn build_openapi_router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_user_avatar))
         .routes(routes!(list_tokens, create_token))
         .routes(routes!(delete_token))
+        .merge(upload_router)
+        .routes(routes!(
+            crate::files::download_file,
+            crate::files::delete_file
+        ))
+        .routes(routes!(crate::files::download_thumbnail))
 }
 
 pub fn openapi_spec() -> utoipa::openapi::OpenApi {
@@ -260,7 +312,7 @@ pub fn openapi_spec() -> utoipa::openapi::OpenApi {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let (router, _) = build_openapi_router().split_for_parts();
+    let (router, _) = build_openapi_router_with(state.upload_body_limit()).split_for_parts();
     router
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -321,6 +373,7 @@ async fn get_app_info(State(state): State<AppState>) -> Result<Json<AppInfo>, Ap
         registration_open: state.local_auth_enabled(),
         cloudflare_access_enabled: state.cf_access.is_some(),
         forward_auth_enabled: state.forward_auth.is_some(),
+        uploads_enabled: state.uploads.is_some(),
     }))
 }
 

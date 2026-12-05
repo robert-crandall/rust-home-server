@@ -50,6 +50,7 @@ pub fn should_apply_idempotency(method: &Method, path: &str) -> bool {
         || path.starts_with("/api/auth/")
         || path == "/api/tokens"
         || path.starts_with("/api/tokens/")
+        || (*method == Method::POST && path == "/api/files")
     {
         return false;
     }
@@ -536,6 +537,11 @@ mod tests {
         assert!(!should_apply_idempotency(
             &Method::DELETE,
             "/api/tokens/abc"
+        ));
+        assert!(!should_apply_idempotency(&Method::POST, "/api/files"));
+        assert!(should_apply_idempotency(
+            &Method::DELETE,
+            "/api/files/550e8400-e29b-41d4-a716-446655440000"
         ));
     }
 
