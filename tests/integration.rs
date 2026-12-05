@@ -3286,7 +3286,7 @@ async fn user_timezone_provisioning_and_patch_me() {
         return;
     };
 
-    // 1. Pre-existing users (omitting timezone on INSERT) default to UTC via migration 0004.
+    // 1. Pre-existing users (omitting timezone on INSERT) default to UTC via the user_timezone migration.
     let legacy_tz: String = sqlx::query_scalar(
         "INSERT INTO users (email, password_hash, name)
          VALUES ('legacy@example.com', NULL, 'Legacy')
