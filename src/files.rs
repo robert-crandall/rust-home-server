@@ -1,5 +1,5 @@
 use std::fs::OpenOptions;
-use std::io::{self, BufReader, BufWriter, ErrorKind, Write as _};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -330,6 +330,10 @@ pub async fn upload_file(
             tracing::error!(?err, "failed flushing uploaded file");
             ApiError::internal("failed to store uploaded file")
         })?;
+        file.sync_all().await.map_err(|err| {
+            tracing::error!(?err, "failed syncing uploaded file");
+            ApiError::internal("failed to store uploaded file")
+        })?;
         drop(file);
 
         if total_bytes == 0 {
@@ -346,80 +350,119 @@ pub async fn upload_file(
         });
     }
 
-    let mut staged =
+    let staged =
         staged.ok_or_else(|| ApiError::bad_request("missing required multipart field 'file'"))?;
 
-    let final_path = store.original_path(&staged.storage_key);
-    tokio::fs::rename(&staged.tmp_path, &final_path)
-        .await
-        .map_err(|err| {
-            tracing::error!(?err, "failed finalizing uploaded file");
-            ApiError::internal("failed to store uploaded file")
-        })?;
-    staged.guard.disarm();
-
     let content_type = sniff_content_type(&staged.sniff_buf);
-    let has_thumbnail = if let Some(format) = thumbnailable_format(content_type) {
+    let thumb_tmp_path = store.temp_path(&thumbnail_name(&staged.storage_key));
+
+    // Generate the thumbnail from the still-guarded temp file before renaming so a client
+    // disconnect during semaphore wait or decoding cleans up both temp files automatically.
+    let thumb_guard: Option<TempFileGuard> = if let Some(format) =
+        thumbnailable_format(content_type)
+    {
         let permit = store.inner.thumb_permits.clone().acquire_owned().await.ok();
         match permit {
             Some(permit) => {
-                let src = final_path.clone();
-                let thumb_tmp = store.temp_path(&thumbnail_name(&staged.storage_key));
-                let thumb_dst = store.thumbnail_path(&staged.storage_key);
+                let src = staged.tmp_path.clone();
+                let thumb_tmp = thumb_tmp_path.clone();
                 match tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    generate_thumbnail_file(&src, format, &thumb_tmp, &thumb_dst)
+                    generate_thumbnail_temp(&src, format, &thumb_tmp)
                 })
                 .await
                 {
-                    Ok(Ok(created)) => created,
+                    Ok(Ok(guard)) => guard,
                     Ok(Err(err)) => {
                         tracing::warn!(%err, content_type, "thumbnail generation failed; storing original without thumbnail");
-                        false
+                        None
                     }
                     Err(err) => {
                         tracing::warn!(
                             ?err,
                             "thumbnail worker task panicked; storing original without thumbnail"
                         );
-                        false
+                        None
                     }
                 }
             }
-            None => false,
+            None => None,
         }
     } else {
-        false
+        None
     };
 
     let size_i64 = i64::try_from(staged.size)
         .map_err(|_| ApiError::payload_too_large("file exceeds maximum upload size"))?;
 
-    let inserted = sqlx::query_as::<_, UploadedFile>(
-        "INSERT INTO files (user_id, storage_key, filename, content_type, size, has_thumbnail)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING id, filename, content_type, size, has_thumbnail, created_at",
-    )
-    .bind(user.id)
-    .bind(&staged.storage_key)
-    .bind(&staged.filename)
-    .bind(content_type)
-    .bind(size_i64)
-    .bind(has_thumbnail)
-    .fetch_one(&state.pool)
-    .await;
+    // Commit renames + DB insert in a detached task so a client disconnect mid-commit cannot
+    // interrupt cleanup and leave an unowned file on disk.
+    let commit_store = store.clone();
+    let commit_pool = state.pool.clone();
+    let user_id = user.id;
+    let commit_handle = tokio::spawn(async move {
+        let mut staged = staged;
+        let final_path = commit_store.original_path(&staged.storage_key);
+        tokio::fs::rename(&staged.tmp_path, &final_path)
+            .await
+            .map_err(|err| {
+                tracing::error!(?err, "failed finalizing uploaded file");
+                ApiError::internal("failed to store uploaded file")
+            })?;
+        staged.guard.disarm();
 
-    match inserted {
-        Ok(file) => Ok((StatusCode::CREATED, Json(file))),
-        Err(err) => {
-            tracing::error!(?err, "failed inserting uploaded file metadata");
-            remove_file_best_effort(&final_path).await;
-            if has_thumbnail {
-                remove_file_best_effort(&store.thumbnail_path(&staged.storage_key)).await;
+        let thumb_dst = commit_store.thumbnail_path(&staged.storage_key);
+        let has_thumbnail = if let Some(mut tg) = thumb_guard {
+            match tokio::fs::rename(&thumb_tmp_path, &thumb_dst).await {
+                Ok(()) => {
+                    tg.disarm();
+                    true
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        "failed finalizing thumbnail; storing original without thumbnail"
+                    );
+                    false
+                }
             }
-            Err(ApiError::internal("failed to store uploaded file"))
+        } else {
+            false
+        };
+
+        let inserted = sqlx::query_as::<_, UploadedFile>(
+            "INSERT INTO files (user_id, storage_key, filename, content_type, size, has_thumbnail)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             RETURNING id, filename, content_type, size, has_thumbnail, created_at",
+        )
+        .bind(user_id)
+        .bind(&staged.storage_key)
+        .bind(&staged.filename)
+        .bind(content_type)
+        .bind(size_i64)
+        .bind(has_thumbnail)
+        .fetch_one(&commit_pool)
+        .await;
+
+        match inserted {
+            Ok(file) => Ok(file),
+            Err(err) => {
+                tracing::error!(?err, "failed inserting uploaded file metadata");
+                remove_file_best_effort(&final_path).await;
+                if has_thumbnail {
+                    remove_file_best_effort(&thumb_dst).await;
+                }
+                Err(ApiError::internal("failed to store uploaded file"))
+            }
         }
-    }
+    });
+
+    let uploaded = commit_handle.await.map_err(|err| {
+        tracing::error!(?err, "upload commit task panicked");
+        ApiError::internal("failed to store uploaded file")
+    })??;
+
+    Ok((StatusCode::CREATED, Json(uploaded)))
 }
 
 #[utoipa::path(
@@ -516,6 +559,11 @@ pub async fn delete_file(
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     let store = require_uploads(&state)?;
+    let mut tx = state.pool.begin().await.map_err(|err| {
+        tracing::error!(?err, "failed starting file delete transaction");
+        ApiError::internal("failed to delete file")
+    })?;
+
     let Some(deleted) = sqlx::query_as::<_, DeletedFileRow>(
         "DELETE FROM files
          WHERE id = $1 AND user_id = $2
@@ -523,7 +571,7 @@ pub async fn delete_file(
     )
     .bind(id)
     .bind(user.id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|err| {
         tracing::error!(?err, "failed deleting file metadata");
@@ -533,10 +581,17 @@ pub async fn delete_file(
         return Err(ApiError::not_found("file not found"));
     };
 
-    remove_file_best_effort(&store.original_path(&deleted.storage_key)).await;
+    // Unlink before committing so transient filesystem errors roll back metadata and stay
+    // retryable (500 is never cached by idempotency middleware).
+    remove_file_checked(&store.original_path(&deleted.storage_key)).await?;
     if deleted.has_thumbnail {
-        remove_file_best_effort(&store.thumbnail_path(&deleted.storage_key)).await;
+        remove_file_checked(&store.thumbnail_path(&deleted.storage_key)).await?;
     }
+
+    tx.commit().await.map_err(|err| {
+        tracing::error!(?err, "failed committing file delete transaction");
+        ApiError::internal("failed to delete file")
+    })?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -606,6 +661,17 @@ async fn stream_disk_file(
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     Ok(resp)
+}
+
+async fn remove_file_checked(path: &Path) -> Result<(), ApiError> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            tracing::error!(?err, path = %path.display(), "failed removing uploaded file from disk");
+            Err(ApiError::internal("failed to delete file"))
+        }
+    }
 }
 
 async fn remove_file_best_effort(path: &Path) {
@@ -726,7 +792,10 @@ fn sniff_ftyp_mime(bytes: &[u8]) -> Option<&'static str> {
     if major == b"qt  " {
         return Some("video/quicktime");
     }
-    if has_brand(&[b"isom", b"iso2", b"mp41", b"mp42", b"M4V ", b"M4A "]) {
+    if has_brand(&[b"M4A "]) {
+        return Some("audio/mp4");
+    }
+    if has_brand(&[b"isom", b"iso2", b"mp41", b"mp42", b"M4V "]) {
         return Some("video/mp4");
     }
     None
@@ -816,16 +885,25 @@ fn thumbnailable_format(content_type: &str) -> Option<ImageFormat> {
 }
 
 /// Generates a bounded JPEG thumbnail (max 512px edge, quality 80, white alpha background)
-/// honoring EXIF orientation. Returns `Ok(false)` without failing the upload when declared
-/// dimensions exceed the pixel safety cap (note: 16-bit PNGs above ~33 MP may also hit the
-/// 256 MiB decoder allocation cap and safely fall back to `has_thumbnail = false`).
-fn generate_thumbnail_file(
+/// into `thumb_tmp_path`, returning an armed `TempFileGuard` on success.
+///
+/// Honors JPEG EXIF orientation (`1..=8`) and enforces pixel (`<= 50 MP`), dimension, and
+/// decoded-buffer (`<= 256 MiB`) caps before allocating pixel buffers. Returns `Ok(None)`
+/// without failing the upload when an image exceeds those safety caps.
+fn generate_thumbnail_temp(
     src_path: &Path,
     format: ImageFormat,
     thumb_tmp_path: &Path,
-    thumb_dst_path: &Path,
-) -> Result<bool, String> {
-    let file = std::fs::File::open(src_path).map_err(|err| format!("open original: {err}"))?;
+) -> Result<Option<TempFileGuard>, String> {
+    let mut file = std::fs::File::open(src_path).map_err(|err| format!("open original: {err}"))?;
+    if format == ImageFormat::WebP {
+        if !validate_webp_bounds(&mut file)? {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|err| format!("rewind webp: {err}"))?;
+    }
+
     let mut reader = ImageReader::with_format(BufReader::new(file), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_THUMB_DIMENSION);
@@ -845,10 +923,27 @@ fn generate_thumbnail_file(
             pixels,
             "skipping thumbnail for image exceeding pixel budget"
         );
-        return Ok(false);
+        return Ok(None);
     }
 
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    // `DynamicImage::from_decoder` allocates `decoder.total_bytes()` directly without checking
+    // `Limits::max_alloc`, so enforce the output buffer cap explicitly before decoding.
+    let decoded_bytes = decoder.total_bytes();
+    if decoded_bytes == 0 || decoded_bytes > MAX_THUMB_ALLOC_BYTES {
+        tracing::warn!(
+            width,
+            height,
+            decoded_bytes,
+            "skipping thumbnail for image exceeding decoded byte budget"
+        );
+        return Ok(None);
+    }
+
+    let orientation = if format == ImageFormat::Jpeg {
+        decoder.orientation().unwrap_or(Orientation::NoTransforms)
+    } else {
+        Orientation::NoTransforms
+    };
     let img = DynamicImage::from_decoder(decoder).map_err(|err| format!("decode image: {err}"))?;
 
     // Downscaling into a square bounding box before applying EXIF orientation preserves exact
@@ -862,7 +957,7 @@ fn generate_thumbnail_file(
 
     let rgb = flatten_to_white_rgb(&resized);
 
-    let mut guard = TempFileGuard::new(thumb_tmp_path.to_path_buf());
+    let guard = TempFileGuard::new(thumb_tmp_path.to_path_buf());
     let tmp_file =
         create_private_sync(thumb_tmp_path).map_err(|err| format!("create thumb temp: {err}"))?;
     let mut writer = BufWriter::new(tmp_file);
@@ -874,10 +969,127 @@ fn generate_thumbnail_file(
         .map_err(|err| format!("flush jpeg thumb: {err}"))?;
     drop(writer);
 
-    std::fs::rename(thumb_tmp_path, thumb_dst_path)
-        .map_err(|err| format!("rename thumb: {err}"))?;
-    guard.disarm();
+    Ok(Some(guard))
+}
+
+/// Validates WebP RIFF chunk extents and inner VP8/VP8L/ANMF frame dimensions before handing
+/// the file to `image-webp`, whose wrapper does not forward `Limits::max_alloc` and allocates
+/// inner VP8 frame buffers before comparing them against the VP8X canvas size.
+fn validate_webp_bounds(file: &mut std::fs::File) -> Result<bool, String> {
+    let file_len = file
+        .metadata()
+        .map_err(|err| format!("stat webp: {err}"))?
+        .len();
+    if file_len < 12 {
+        return Err("truncated webp header".to_string());
+    }
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header)
+        .map_err(|err| format!("read webp header: {err}"))?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WEBP" {
+        return Err("invalid webp header".to_string());
+    }
+    let riff_end = 8u64.saturating_add(u64::from(u32::from_le_bytes([
+        header[4], header[5], header[6], header[7],
+    ])));
+    if riff_end > file_len {
+        return Err("webp RIFF size exceeds file length".to_string());
+    }
+    validate_webp_chunks(file, 12, riff_end, 0)
+}
+
+fn validate_webp_chunks(
+    file: &mut std::fs::File,
+    mut pos: u64,
+    end: u64,
+    depth: u8,
+) -> Result<bool, String> {
+    if depth > 1 {
+        return Ok(true);
+    }
+    while pos < end {
+        if end - pos < 8 {
+            return Err("truncated webp chunk header".to_string());
+        }
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|err| format!("seek webp chunk: {err}"))?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr)
+            .map_err(|err| format!("read webp chunk header: {err}"))?;
+        let tag = &hdr[0..4];
+        let chunk_len = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(chunk_len) else {
+            return Err("webp chunk length overflow".to_string());
+        };
+        if data_end > end {
+            return Err("webp chunk exceeds container length".to_string());
+        }
+
+        match tag {
+            b"VP8 " => {
+                if chunk_len < 10 {
+                    return Err("truncated VP8 frame".to_string());
+                }
+                let mut vp8 = [0u8; 10];
+                file.read_exact(&mut vp8)
+                    .map_err(|err| format!("read VP8 header: {err}"))?;
+                if (vp8[0] & 1) == 0 && vp8[3..6] == [0x9d, 0x01, 0x2a] {
+                    let w = u32::from(u16::from_le_bytes([vp8[6], vp8[7]]) & 0x3fff);
+                    let h = u32::from(u16::from_le_bytes([vp8[8], vp8[9]]) & 0x3fff);
+                    if !dimensions_within_thumb_budget(w, h) {
+                        return Ok(false);
+                    }
+                }
+            }
+            b"VP8L" => {
+                if chunk_len < 5 {
+                    return Err("truncated VP8L frame".to_string());
+                }
+                let mut vp8l = [0u8; 5];
+                file.read_exact(&mut vp8l)
+                    .map_err(|err| format!("read VP8L header: {err}"))?;
+                if vp8l[0] == 0x2f {
+                    let bits = u32::from_le_bytes([vp8l[1], vp8l[2], vp8l[3], vp8l[4]]);
+                    let w = (bits & 0x3fff) + 1;
+                    let h = ((bits >> 14) & 0x3fff) + 1;
+                    if !dimensions_within_thumb_budget(w, h) {
+                        return Ok(false);
+                    }
+                }
+            }
+            b"ANMF" => {
+                if chunk_len < 16 {
+                    return Err("truncated ANMF chunk".to_string());
+                }
+                let mut anmf = [0u8; 16];
+                file.read_exact(&mut anmf)
+                    .map_err(|err| format!("read ANMF header: {err}"))?;
+                let w = u32::from_le_bytes([anmf[6], anmf[7], anmf[8], 0]) + 1;
+                let h = u32::from_le_bytes([anmf[9], anmf[10], anmf[11], 0]) + 1;
+                if !dimensions_within_thumb_budget(w, h) {
+                    return Ok(false);
+                }
+                if !validate_webp_chunks(file, data_start + 16, data_end, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
+
+        // RIFF chunks are padded to an even byte boundary.
+        let padded_len = chunk_len.saturating_add(chunk_len & 1);
+        pos = data_start.saturating_add(padded_len);
+    }
     Ok(true)
+}
+
+fn dimensions_within_thumb_budget(width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 || width > MAX_THUMB_DIMENSION || height > MAX_THUMB_DIMENSION {
+        return false;
+    }
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    pixels <= MAX_THUMB_PIXELS && pixels.saturating_mul(4) <= MAX_THUMB_ALLOC_BYTES
 }
 
 fn flatten_to_white_rgb(img: &DynamicImage) -> RgbImage {
@@ -933,14 +1145,15 @@ mod tests {
         // Read-only directory disables uploads cleanly (skipped if running as root).
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
             let ro_dir = tmp.path().join("readonly");
             std::fs::create_dir(&ro_dir).unwrap();
+            let creator_uid = std::fs::metadata(&ro_dir).unwrap().uid();
             std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
             let opened = UploadStore::open_optional(Some(&ro_dir), 1024);
             std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             // Root ignores 0555 permissions on POSIX; only assert when non-root.
-            if std::env::var("USER").as_deref() != Ok("root") {
+            if creator_uid != 0 {
                 assert!(opened.is_none());
             }
         }
@@ -982,6 +1195,14 @@ mod tests {
         assert_eq!(
             sniff_content_type(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"),
             "image/heic"
+        );
+        assert_eq!(
+            sniff_content_type(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00isommp42"),
+            "audio/mp4"
+        );
+        assert_eq!(
+            sniff_content_type(b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42"),
+            "video/mp4"
         );
         assert_eq!(sniff_content_type(b"%PDF-1.7\n"), "application/pdf");
         assert_eq!(
@@ -1053,15 +1274,13 @@ mod tests {
 
         let src = tmp.path().join("photo.jpg");
         let thumb_tmp = tmp.path().join(".tmp-photo.thumb.jpg");
-        let thumb_dst = tmp.path().join("photo.thumb.jpg");
         std::fs::write(&src, &exif_jpeg).unwrap();
 
-        let created =
-            generate_thumbnail_file(&src, ImageFormat::Jpeg, &thumb_tmp, &thumb_dst).unwrap();
-        assert!(created);
-        assert!(!thumb_tmp.exists());
+        let guard = generate_thumbnail_temp(&src, ImageFormat::Jpeg, &thumb_tmp)
+            .unwrap()
+            .expect("expected JPEG thumbnail");
 
-        let decoded = image::open(&thumb_dst).unwrap().to_rgb8();
+        let decoded = image::open(&thumb_tmp).unwrap().to_rgb8();
         assert_eq!(decoded.dimensions(), (256, 512));
         // After 90° CW rotation, top (red) becomes right side and bottom (blue) becomes left side.
         let right_px = decoded.get_pixel(220, 256).0;
@@ -1074,20 +1293,23 @@ mod tests {
             left_px[2] > 180 && left_px[0] < 80,
             "expected blue on left, got {left_px:?}"
         );
+        drop(guard);
+        assert!(
+            !thumb_tmp.exists(),
+            "dropping armed TempFileGuard must unlink temp thumb"
+        );
 
         // 2. Transparent PNG (60x40, smaller than 512 so not upscaled) composites over white.
         let mut png_img: RgbaImage = ImageBuffer::from_pixel(60, 40, Rgba([0, 0, 0, 0]));
         png_img.put_pixel(30, 20, Rgba([200, 0, 0, 255]));
         let png_src = tmp.path().join("alpha.png");
         let png_thumb_tmp = tmp.path().join(".tmp-alpha.thumb.jpg");
-        let png_thumb_dst = tmp.path().join("alpha.thumb.jpg");
         png_img.save(&png_src).unwrap();
 
-        let created =
-            generate_thumbnail_file(&png_src, ImageFormat::Png, &png_thumb_tmp, &png_thumb_dst)
-                .unwrap();
-        assert!(created);
-        let decoded_png_thumb = image::open(&png_thumb_dst).unwrap().to_rgb8();
+        let _png_guard = generate_thumbnail_temp(&png_src, ImageFormat::Png, &png_thumb_tmp)
+            .unwrap()
+            .expect("expected PNG thumbnail");
+        let decoded_png_thumb = image::open(&png_thumb_tmp).unwrap().to_rgb8();
         assert_eq!(decoded_png_thumb.dimensions(), (60, 40));
         let corner = decoded_png_thumb.get_pixel(2, 2).0;
         assert!(
@@ -1102,24 +1324,24 @@ mod tests {
         ] {
             let src_path = tmp.path().join(name);
             let tmp_path = tmp.path().join(format!(".tmp-{name}.thumb.jpg"));
-            let dst_path = tmp.path().join(format!("{name}.thumb.jpg"));
             let sample = RgbImage::from_pixel(640, 320, image::Rgb([40, 160, 80]));
             let mut buf = Vec::new();
             sample.write_to(&mut Cursor::new(&mut buf), format).unwrap();
             std::fs::write(&src_path, &buf).unwrap();
 
-            let ok = generate_thumbnail_file(&src_path, format, &tmp_path, &dst_path).unwrap();
-            assert!(ok, "expected thumbnail for {name}");
-            let thumb = image::open(&dst_path).unwrap().to_rgb8();
+            let _guard = generate_thumbnail_temp(&src_path, format, &tmp_path)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected thumbnail for {name}"));
+            let thumb = image::open(&tmp_path).unwrap().to_rgb8();
             assert_eq!(thumb.dimensions(), (512, 256));
         }
     }
 
     #[test]
-    fn skips_thumbnail_for_oversized_pixel_header_and_corrupt_bytes() {
+    fn skips_thumbnail_for_oversized_pixel_header_webp_bombs_and_corrupt_bytes() {
         let tmp = tempfile::tempdir().unwrap();
 
-        // Craft a tiny PNG header declaring 10000x10000 = 100 MP (> 50 MP cap).
+        // 1. Tiny PNG header declaring 10000x10000 = 100 MP (> 50 MP cap).
         let mut valid_png = Vec::new();
         RgbImage::new(1, 1)
             .write_to(&mut Cursor::new(&mut valid_png), ImageFormat::Png)
@@ -1132,24 +1354,91 @@ mod tests {
 
         let bomb_src = tmp.path().join("bomb.png");
         let bomb_tmp = tmp.path().join(".tmp-bomb.thumb.jpg");
-        let bomb_dst = tmp.path().join("bomb.thumb.jpg");
         std::fs::write(&bomb_src, &valid_png).unwrap();
 
-        let res = generate_thumbnail_file(&bomb_src, ImageFormat::Png, &bomb_tmp, &bomb_dst);
+        let res = generate_thumbnail_temp(&bomb_src, ImageFormat::Png, &bomb_tmp);
         assert!(
-            matches!(res, Ok(false) | Err(_)),
+            matches!(res, Ok(None) | Err(_)),
             "100 MP image must not produce a thumbnail"
         );
-        assert!(!bomb_dst.exists());
         assert!(!bomb_tmp.exists());
 
-        // Corrupt bytes return Err without leaving temp files.
+        // 2. Tiny 16-bit RGBA PNG declaring 7000x7000 (49 MP <= 50 MP, but 392 MB > 256 MiB cap).
+        let mut rgba16_png = Vec::new();
+        image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(1, 1)
+            .write_to(&mut Cursor::new(&mut rgba16_png), ImageFormat::Png)
+            .unwrap();
+        rgba16_png[16..20].copy_from_slice(&7_000u32.to_be_bytes());
+        rgba16_png[20..24].copy_from_slice(&7_000u32.to_be_bytes());
+        let crc = crc32_ieee(&rgba16_png[12..29]);
+        rgba16_png[29..33].copy_from_slice(&crc.to_be_bytes());
+
+        let rgba16_src = tmp.path().join("rgba16-bomb.png");
+        let rgba16_tmp = tmp.path().join(".tmp-rgba16-bomb.thumb.jpg");
+        std::fs::write(&rgba16_src, &rgba16_png).unwrap();
+        assert!(
+            matches!(
+                generate_thumbnail_temp(&rgba16_src, ImageFormat::Png, &rgba16_tmp),
+                Ok(None) | Err(_)
+            ),
+            "392 MB RGBA16 PNG must not bypass the 256 MiB decoded byte cap"
+        );
+        assert!(!rgba16_tmp.exists());
+
+        // 3. Hostile WebP with 1x1 VP8X canvas + inner VP8 keyframe declaring 16383x16383 (268 MP).
+        let mut webp_vp8_bomb = Vec::new();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"WEBP");
+        // VP8X chunk (10 bytes): flags=0, width-1=0 (1px), height-1=0 (1px).
+        payload.extend_from_slice(b"VP8X");
+        payload.extend_from_slice(&10u32.to_le_bytes());
+        payload.extend_from_slice(&[0u8; 10]);
+        // VP8 chunk (10 bytes): keyframe start code 9d 01 2a + 16383x16383.
+        payload.extend_from_slice(b"VP8 ");
+        payload.extend_from_slice(&10u32.to_le_bytes());
+        payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a]);
+        payload.extend_from_slice(&16_383u16.to_le_bytes());
+        payload.extend_from_slice(&16_383u16.to_le_bytes());
+        webp_vp8_bomb.extend_from_slice(b"RIFF");
+        webp_vp8_bomb.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        webp_vp8_bomb.extend_from_slice(&payload);
+
+        let webp_src = tmp.path().join("vp8-bomb.webp");
+        let webp_tmp = tmp.path().join(".tmp-vp8-bomb.thumb.jpg");
+        std::fs::write(&webp_src, &webp_vp8_bomb).unwrap();
+        assert!(
+            matches!(
+                generate_thumbnail_temp(&webp_src, ImageFormat::WebP, &webp_tmp),
+                Ok(None)
+            ),
+            "mismatched oversized inner VP8 frame must be skipped before decoding"
+        );
+        assert!(!webp_tmp.exists());
+
+        // 4. Hostile WebP declaring an EXIF chunk extending past EOF must be rejected without allocating.
+        let mut webp_exif_bomb = Vec::new();
+        webp_exif_bomb.extend_from_slice(b"RIFF");
+        webp_exif_bomb.extend_from_slice(&28u32.to_le_bytes());
+        webp_exif_bomb.extend_from_slice(b"WEBP");
+        webp_exif_bomb.extend_from_slice(b"VP8X");
+        webp_exif_bomb.extend_from_slice(&10u32.to_le_bytes());
+        webp_exif_bomb.extend_from_slice(&[0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        webp_exif_bomb.extend_from_slice(b"EXIF");
+        webp_exif_bomb.extend_from_slice(&(1024u32 * 1024 * 1024).to_le_bytes());
+
+        let webp_exif_src = tmp.path().join("exif-bomb.webp");
+        let webp_exif_tmp = tmp.path().join(".tmp-exif-bomb.thumb.jpg");
+        std::fs::write(&webp_exif_src, &webp_exif_bomb).unwrap();
+        assert!(
+            generate_thumbnail_temp(&webp_exif_src, ImageFormat::WebP, &webp_exif_tmp).is_err()
+        );
+        assert!(!webp_exif_tmp.exists());
+
+        // 5. Corrupt bytes return Err without leaving temp files.
         let bad_src = tmp.path().join("corrupt.jpg");
         let bad_tmp = tmp.path().join(".tmp-corrupt.thumb.jpg");
-        let bad_dst = tmp.path().join("corrupt.thumb.jpg");
         std::fs::write(&bad_src, [0xff, 0xd8, 0xff, 0x00, 0x11, 0x22]).unwrap();
-        assert!(generate_thumbnail_file(&bad_src, ImageFormat::Jpeg, &bad_tmp, &bad_dst).is_err());
-        assert!(!bad_dst.exists());
+        assert!(generate_thumbnail_temp(&bad_src, ImageFormat::Jpeg, &bad_tmp).is_err());
         assert!(!bad_tmp.exists());
     }
 

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import themeScript from "../public/theme.js?raw";
 import { App } from "./App";
 import type { ApiToken, User } from "./lib/api/client";
+import { AuthProvider, useAuth } from "./lib/auth";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -39,6 +40,7 @@ describe("Rust Home Server SPA foundation", () => {
   let registrationOpen: boolean;
   let cloudflareAccessEnabled: boolean;
   let forwardAuthEnabled: boolean;
+  let uploadsEnabled: boolean;
   let simulateEdgeRedirect: boolean;
   let logoutUrl: string | null;
   let tokens: ApiToken[];
@@ -71,6 +73,7 @@ describe("Rust Home Server SPA foundation", () => {
     registrationOpen = true;
     cloudflareAccessEnabled = false;
     forwardAuthEnabled = false;
+    uploadsEnabled = false;
     simulateEdgeRedirect = false;
     logoutUrl = null;
     tokens = [];
@@ -121,6 +124,7 @@ describe("Rust Home Server SPA foundation", () => {
           registrationOpen,
           cloudflareAccessEnabled,
           forwardAuthEnabled,
+          uploadsEnabled,
         });
       }
 
@@ -1659,6 +1663,90 @@ describe("Rust Home Server SPA foundation", () => {
     expect(patchMePayloads[1]).toEqual({
       timezone: "Europe/Paris",
       expectedUpdatedAt: "2026-04-20T00:00:00.000001Z",
+    });
+  });
+
+  it("hydrates, persists, and updates uploadsEnabled from /api/app", async () => {
+    const userId = "00000000-0000-4000-8000-000000000099";
+    currentUser = {
+      id: userId,
+      email: "uploads@example.com",
+      name: "Upload User",
+      timezone: "UTC",
+      createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00Z",
+    };
+
+    // Legacy snapshot without uploadsEnabled defaults to false before bootstrap completes.
+    localStorage.setItem(
+      "rust-home-server:auth:v1",
+      JSON.stringify({
+        user: currentUser,
+        registrationOpen: false,
+        cloudflareAccessEnabled: false,
+        forwardAuthEnabled: false,
+      }),
+    );
+
+    let authRef: ReturnType<typeof useAuth> | null = null;
+    function Probe() {
+      const auth = useAuth();
+      authRef = auth;
+      return <span data-uploads={String(auth.uploadsEnabled())} />;
+    }
+
+    uploadsEnabled = true;
+    failAppBootstrap = true;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(
+      () => (
+        <AuthProvider>
+          <Probe />
+        </AuthProvider>
+      ),
+      host,
+    );
+
+    await waitFor(() => {
+      expect(host.querySelector('[data-uploads="false"]')).not.toBeNull();
+    });
+
+    // Revalidating with uploadsEnabled=true updates the signal and persists to snapshot.
+    failAppBootstrap = false;
+    await authRef!.revalidate();
+    await waitFor(() => {
+      expect(host.querySelector('[data-uploads="true"]')).not.toBeNull();
+    });
+    const saved = JSON.parse(localStorage.getItem("rust-home-server:auth:v1") ?? "{}") as {
+      uploadsEnabled?: boolean;
+    };
+    expect(saved.uploadsEnabled).toBe(true);
+    dispose();
+    host.remove();
+
+    // Cold offline launch hydrates uploadsEnabled=true from the persisted snapshot, then flips
+    // back to false when server revalidation reports uploads disabled.
+    failAppBootstrap = true;
+    const host2 = document.createElement("div");
+    document.body.appendChild(host2);
+    dispose = render(
+      () => (
+        <AuthProvider>
+          <Probe />
+        </AuthProvider>
+      ),
+      host2,
+    );
+    await waitFor(() => {
+      expect(host2.querySelector('[data-uploads="true"]')).not.toBeNull();
+    });
+
+    failAppBootstrap = false;
+    uploadsEnabled = false;
+    await authRef!.revalidate();
+    await waitFor(() => {
+      expect(host2.querySelector('[data-uploads="false"]')).not.toBeNull();
     });
   });
 });

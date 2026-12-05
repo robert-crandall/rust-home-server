@@ -3852,6 +3852,28 @@ async fn files_upload_download_thumbnail_delete_isolation_and_limits() {
         .unwrap();
     assert_eq!(over_up.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
+    // 7b. Total multipart body exceeding route DefaultBodyLimit (max_bytes + 64 KiB) via extra
+    //     fields also fails with 413 Payload Too Large and leaves no stray temp files.
+    let extra_pad = vec![b'x'; max_bytes + 65 * 1024];
+    let over_route_body = build_multipart_body(
+        "----route-limit",
+        &[
+            ("file", Some("small.txt"), b"ok"),
+            ("padding", None, &extra_pad),
+        ],
+    );
+    let over_route_up = client_a
+        .post(format!("{base_url}/api/files"))
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "multipart/form-data; boundary=----route-limit",
+        )
+        .body(over_route_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_route_up.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
     // 8. Duplicate 'file' parts and empty file are rejected with 400 and clean up temp files.
     let dup_body = build_multipart_body(
         "----dup-b",
