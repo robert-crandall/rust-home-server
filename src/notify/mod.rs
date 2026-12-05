@@ -292,6 +292,37 @@ async fn send_single_subscription(
     urgency: Option<PushUrgency>,
     #[cfg(test)] allow_insecure: bool,
 ) -> DeliveryOutcome {
+    // Re-verify ownership right before encrypting/sending so a slow queued
+    // batch cannot deliver the previous owner's payload after a shared-device
+    // re-ownership transfer.
+    #[cfg(test)]
+    let skip_ownership_recheck = allow_insecure;
+    #[cfg(not(test))]
+    let skip_ownership_recheck = false;
+
+    if !skip_ownership_recheck {
+        let still_owned = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                 SELECT 1 FROM push_subscriptions
+                 WHERE id = $1 AND user_id = $2 AND p256dh = $3 AND auth = $4
+             )",
+        )
+        .bind(sub.id)
+        .bind(sub.user_id)
+        .bind(&sub.p256dh)
+        .bind(&sub.auth)
+        .fetch_one(pool)
+        .await;
+        match still_owned {
+            Ok(true) => {}
+            Ok(false) => return DeliveryOutcome::Failed,
+            Err(err) => {
+                tracing::warn!(subscription_id = %sub.id, ?err, "failed to verify push subscription ownership before send");
+                return DeliveryOutcome::Failed;
+            }
+        }
+    }
+
     let endpoint_url = {
         #[cfg(test)]
         let parsed = if allow_insecure {

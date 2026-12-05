@@ -193,10 +193,12 @@ export function AuthProvider(props: { children: JSX.Element }) {
     if (prevId && next && prevId !== next.id) {
       advanceSessionEpoch();
       // User switched on a shared device: drop previous read cache only so
-      // any unsynced outbox items in the previous user's DB are not destroyed,
-      // and locally tear down the browser push subscription only if it does not
-      // belong to the newly active user.
+      // any unsynced outbox items in the previous user's DB are not destroyed.
       void clearUserReadCache(prevId);
+    }
+    if (next && isServerVerified && prevId !== next.id) {
+      // Tear down any surviving browser push subscription that does not belong
+      // to the newly active user, including on a null-to-user sign-in.
       void cleanupForeignDevicePushSubscription();
     }
     currentUser = next;
@@ -570,9 +572,10 @@ export function AuthProvider(props: { children: JSX.Element }) {
     if (signingOutUserId) {
       await deleteUserOfflineDatabase(signingOutUserId);
     }
-    // Bounded, non-throwing local teardown completes before any SSO redirect
-    // navigation so proxy/Access sign-out cannot abort unsubscribe().
-    await invalidateDevicePushSubscription();
+    // Bounded, non-throwing local teardown targets the captured outgoing
+    // subscription before any SSO redirect navigation so proxy/Access sign-out
+    // cannot abort unsubscribe() or touch a concurrent new user's subscription.
+    await invalidateDevicePushSubscription({}, capturedPushSub);
     currentUser = null;
     setUserSignal(null);
     setVerified(false);

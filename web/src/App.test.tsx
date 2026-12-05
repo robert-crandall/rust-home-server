@@ -1792,7 +1792,16 @@ describe("Rust Home Server SPA foundation", () => {
           return new Response(null, { status: 204 });
         }
         if (url.pathname === "/api/push/subscriptions" && req.method === "GET") {
-          return jsonResponse([]);
+          return jsonResponse(
+            currentUser?.id === "user-push-1"
+              ? [
+                  {
+                    endpoint: localSub.endpoint,
+                    createdAt: "2026-01-01T00:00:00Z",
+                  },
+                ]
+              : [],
+          );
         }
         if (url.pathname === "/api/push/subscribe" && req.method === "POST") {
           events.push(

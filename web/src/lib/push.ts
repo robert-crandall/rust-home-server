@@ -38,6 +38,7 @@ export interface PushLifecycleDeps {
     body: SubscribePushRequest,
     expectedUserId?: string,
   ) => Promise<{ ok: boolean; error?: string }>;
+  expectedUserId?: string;
   postUnsubscribe?: (endpoint: string) => Promise<boolean>;
   postTest?: () => Promise<{
     ok: boolean;
@@ -441,10 +442,13 @@ export async function subscribeToPush(
     };
   }
 
-  const saved = await (deps.postSubscribe ?? defaultPostSubscribe)({
-    endpoint: sub.endpoint,
-    keys: sub.keys,
-  });
+  const saved = await (deps.postSubscribe ?? defaultPostSubscribe)(
+    {
+      endpoint: sub.endpoint,
+      keys: sub.keys,
+    },
+    deps.expectedUserId,
+  );
   if (!saved.ok) {
     if (createdLocally) {
       await sub.unsubscribe().catch(() => false);
@@ -534,27 +538,48 @@ export async function captureDeviceSubscription(
 }
 
 export interface ServerPushRemovalResult {
-  status: "removed" | "failed" | "timed_out";
+  status: "removed" | "uncertain" | "failed" | "timed_out";
   pending?: Promise<boolean>;
 }
 
 /**
  * Auth-boundary helper: deletes this device's server row while the session
  * cookie is still active. Bounded timeout; never throws. Distinguishes a
- * timeout (`"timed_out"` + in-flight `pending` promise) from confirmed failure
- * so failed-logout restoration can wait for a late deletion before re-saving.
+ * timeout (`"timed_out"` + in-flight `pending` promise) and ambiguous
+ * transport/5xx errors (`"uncertain"`) from confirmed client rejection so
+ * failed-logout restoration can still re-own the device when needed.
  */
 export async function removeServerPushSubscription(
   endpoint: string,
   deps: PushLifecycleDeps = {},
 ): Promise<ServerPushRemovalResult> {
   if (!endpoint) return { status: "failed" };
-  const postUnsub = deps.postUnsubscribe ?? defaultPostUnsubscribe;
   const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
-  const pending = postUnsub(endpoint).catch(() => false);
+  const run = async (): Promise<"removed" | "uncertain" | "failed"> => {
+    if (deps.postUnsubscribe) {
+      try {
+        return (await deps.postUnsubscribe(endpoint)) ? "removed" : "uncertain";
+      } catch {
+        return "uncertain";
+      }
+    }
+    try {
+      const { response } = await api.POST("/api/push/unsubscribe", {
+        body: { endpoint },
+      });
+      if (response.ok) return "removed";
+      return response.status >= 400 && response.status < 500
+        ? "failed"
+        : "uncertain";
+    } catch {
+      return "uncertain";
+    }
+  };
+  const pendingStatus = run();
+  const pending = pendingStatus.then((s) => s !== "failed");
   try {
-    const removed = await withTimeout(pending, timeoutMs);
-    return { status: removed ? "removed" : "failed" };
+    const status = await withTimeout(pendingStatus, timeoutMs);
+    return { status };
   } catch {
     return { status: "timed_out", pending };
   }
@@ -653,9 +678,19 @@ export async function cleanupForeignDevicePushSubscription(
  */
 export async function invalidateDevicePushSubscription(
   deps: PushLifecycleDeps = {},
+  captured?: DevicePushSubscription | null,
 ): Promise<InvalidateResult> {
-  const getReg = deps.getRegistration ?? defaultGetRegistration;
   const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
+  if (captured !== undefined) {
+    if (!captured) return "absent";
+    try {
+      const ok = await withTimeout(captured.unsubscribe(), timeoutMs);
+      return ok ? "invalidated" : "failed";
+    } catch {
+      return "failed";
+    }
+  }
+  const getReg = deps.getRegistration ?? defaultGetRegistration;
   let rawSub: BrowserPushSubscriptionLike | null;
   try {
     const reg = await withTimeout(getReg(), timeoutMs);
