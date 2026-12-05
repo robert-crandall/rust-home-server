@@ -536,7 +536,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
       if (logoutUrl === "/oauth2/sign_out") {
         // Pause on the proxy sign-in button page after clearing the shared cookie,
         // preserving the current app origin so signing back in returns here rather
-        // than landing on auth.crandalls.cloud/.
+        // than landing on auth.example.com/.
         const origin = window.location.origin;
         const signInTarget = `${origin}/oauth2/sign_in?rd=${encodeURIComponent(`${origin}/`)}`;
         window.location.assign(`${logoutUrl}?rd=${encodeURIComponent(signInTarget)}`);

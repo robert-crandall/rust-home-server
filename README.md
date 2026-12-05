@@ -13,7 +13,7 @@ Unlike the two-repo `go-home-server` + `go-home-template` split, this template i
 3. Rename all identifiers, crate names, database names, MCP binary names, and PWA icons in one step:
 
 ```bash
-make init MODULE=github.com/robert-crandall/my-app NAME="My App" ICON=path/to/my-icon.png
+make init MODULE=github.com/you/my-app NAME="My App" ICON=path/to/my-icon.png
 make spec
 ```
 
@@ -44,6 +44,7 @@ Vite serves on `http://localhost:5173` and proxies `/api` and `/healthz` to the 
 
 - `make init MODULE=github.com/you/my-app NAME="My App" ICON=path/to/icon.png` - rename the template and install your app's PWA icons.
 - `make icons ICON=path/to/icon.png` - regenerate `web/public/icon-192.png` and `web/public/icon-512.png` from a square PNG (`>= 512x512`).
+- `make migration NAME=add_items` - create a new empty UTC timestamped SQL migration (`migrations/YYYYMMDDHHMMSS_add_items.sql`).
 - `make spec` - regenerate `docs/openapi.json` and `web/src/lib/api/schema.d.ts` from Rust route definitions.
 - `make check` - run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `tsc --noEmit`.
 - `make test` - run Rust tests (`TEST_DATABASE_URL` enables Postgres integration tests) and frontend Vitest tests.
@@ -104,8 +105,8 @@ volumes:
 
 ```yaml
 users:
-  robert@example.com:
-    name: Robert
+  alice@example.com:
+    name: Alice
     timezone: America/Los_Angeles
     avatar: data:image/webp;base64,UklGR...
 ```

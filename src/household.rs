@@ -403,7 +403,7 @@ mod tests {
         std::fs::write(
             &yaml_path,
             format!(
-                "users:\n  Robert@Example.com:\n    name: Robert\n    avatar: \"data:image/png;base64,{png_b64}\"\n  alex@example.com:\n    name: Alex\n    avatar: |\n      {}\n      {}\n",
+                "users:\n  Alison@Example.com:\n    name: Alison\n    avatar: \"data:image/png;base64,{png_b64}\"\n  alex@example.com:\n    name: Alex\n    avatar: |\n      {}\n      {}\n",
                 &webp_b64[..8],
                 &webp_b64[8..]
             ),
@@ -411,18 +411,18 @@ mod tests {
         .unwrap();
 
         let profiles = HouseholdProfiles::new(yaml_path.clone());
-        let mut robert = sample_user("robert@example.com", "old-name");
-        profiles.apply_to_user(&mut robert);
+        let mut alison = sample_user("alison@example.com", "old-name");
+        profiles.apply_to_user(&mut alison);
 
-        assert_eq!(robert.name, "Robert");
-        let robert_url = robert.avatar_url.clone().expect("avatar_url set");
-        assert!(robert_url.starts_with(&format!("/api/users/{}/avatar?v=", robert.id)));
+        assert_eq!(alison.name, "Alison");
+        let alison_url = alison.avatar_url.clone().expect("avatar_url set");
+        assert!(alison_url.starts_with(&format!("/api/users/{}/avatar?v=", alison.id)));
 
-        let robert_asset = profiles
-            .load_avatar("robert@example.com")
-            .expect("robert avatar");
-        assert_eq!(robert_asset.content_type, "image/png");
-        assert_eq!(robert_asset.bytes, PNG_BYTES);
+        let alison_asset = profiles
+            .load_avatar("alison@example.com")
+            .expect("alison avatar");
+        assert_eq!(alison_asset.content_type, "image/png");
+        assert_eq!(alison_asset.bytes, PNG_BYTES);
 
         let alex_asset = profiles
             .load_avatar("alex@example.com")
@@ -434,32 +434,32 @@ mod tests {
         std::fs::write(
             &yaml_path,
             format!(
-                "users:\n  robert@example.com:\n    name: Robert\n    avatar: \"{webp_b64}\"\n"
+                "users:\n  alison@example.com:\n    name: Alison\n    avatar: \"{webp_b64}\"\n"
             ),
         )
         .unwrap();
-        let mut replaced = sample_user("robert@example.com", "old-name");
-        replaced.id = robert.id;
+        let mut replaced = sample_user("alison@example.com", "old-name");
+        replaced.id = alison.id;
         profiles.apply_to_user(&mut replaced);
         let replaced_url = replaced.avatar_url.as_deref().expect("replaced avatar_url");
-        assert!(replaced_url.starts_with(&format!("/api/users/{}/avatar?v=", robert.id)));
-        assert_ne!(replaced_url, robert_url);
+        assert!(replaced_url.starts_with(&format!("/api/users/{}/avatar?v=", alison.id)));
+        assert_ne!(replaced_url, alison_url);
         let replaced_asset = profiles
-            .load_avatar("robert@example.com")
-            .expect("replaced robert avatar");
+            .load_avatar("alison@example.com")
+            .expect("replaced alison avatar");
         assert_eq!(replaced_asset.content_type, "image/webp");
         assert_eq!(replaced_asset.bytes, WEBP_BYTES);
 
         // Update users.yaml (different size changes stamp immediately without sleep)
         std::fs::write(
             &yaml_path,
-            "users:\n  robert@example.com:\n    name: Bobby Crandall\n",
+            "users:\n  alison@example.com:\n    name: Alison Smith\n",
         )
         .unwrap();
 
-        let mut updated = sample_user("robert@example.com", "old-name");
+        let mut updated = sample_user("alison@example.com", "old-name");
         profiles.apply_to_user(&mut updated);
-        assert_eq!(updated.name, "Bobby Crandall");
+        assert_eq!(updated.name, "Alison Smith");
         assert_eq!(updated.avatar_url, None);
     }
 

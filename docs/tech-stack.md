@@ -1,13 +1,13 @@
 # Tech Stack & Architecture Decisions
 
-`rust-home-server` collapses the two-repo homelab pattern (`robert-crandall/go-home-template` + `robert-crandall/go-home-server`) into a single **Rust + Solid 2.0** starter repository extracted from `robert-crandall/scholarships`.
+`rust-home-server` collapses the two-repo homelab pattern (`robert-crandall/go-home-template` + `robert-crandall/go-home-server`) into a single **Rust + Solid 2.0** starter repository.
 
 ## Stack Summary
 
 | Layer | Choice | Why |
 | --- | --- | --- |
 | HTTP & API contract | Rust 2024 (`1.95`), `axum 0.8`, `utoipa 6` + `utoipa-axum 0.3` | Route handlers and OpenAPI 3.1 schemas live in one place (`src/routes.rs`) so endpoints and docs cannot drift. |
-| Database | PostgreSQL `18`, `sqlx 0.8` (`runtime-tokio-rustls`) | Embedded SQL migrations (`migrations/`), async connection pooling, and zero OpenSSL runtime coupling. |
+| Database | PostgreSQL `18`, `sqlx 0.8` (`runtime-tokio-rustls`) | Embedded UTC-timestamped SQL migrations (`migrations/YYYYMMDDHHMMSS_*.sql`), async connection pooling, and zero OpenSSL runtime coupling. |
 | Authentication | Argon2id (`m=19 MiB, t=2, p=1`), 30-day sliding cookie sessions, `pat_` bearer tokens | Direct homelab exposure without an auth proxy today; per-user accounts, sessions, and API tokens work out of the box for both single-user and multi-user apps. |
 | MCP server | `rust-home-server-mcp` (`rmcp 3.11` over `stdio`) | Matches `go-home-server` ergonomics: `<slug>-mcp token` mints and stores `~/.config/<slug>.json` (`0600`), and `<slug>-mcp serve` runs locally in any MCP client. |
 | Frontend | Solid `2.0` (`solid-js@2.0.0-rc`), Tailwind CSS `4` + DaisyUI `5`, Vite `8`, Vitest `5`, Bun `1.3`, `openapi-fetch`, `marked` + `dompurify` | Fine-grained reactivity with strict LLM-targeted diagnostics (`@solidjs/diagnostics`), semantic DaisyUI 5 themes (`light`/`dark`), generated API types (`web/src/lib/api/schema.d.ts`), and sanitized GitHub-Flavored Markdown (`<Markdown>`). |
