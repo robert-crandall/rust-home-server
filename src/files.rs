@@ -581,32 +581,44 @@ pub async fn delete_file(
     AuthenticatedUser(user): AuthenticatedUser,
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    let store = require_uploads(&state)?;
-    let Some(deleted) = sqlx::query_as::<_, DeletedFileRow>(
-        "DELETE FROM files
-         WHERE id = $1 AND user_id = $2
-         RETURNING storage_key, has_thumbnail",
-    )
-    .bind(id)
-    .bind(user.id)
-    .fetch_optional(&state.pool)
+    let store = require_uploads(&state)?.clone();
+    let pool = state.pool.clone();
+    let user_id = user.id;
+
+    // Detach metadata deletion + blob unlinks so a client disconnect mid-DELETE cannot skip
+    // filesystem cleanup after Postgres commits the row deletion.
+    tokio::spawn(async move {
+        let Some(deleted) = sqlx::query_as::<_, DeletedFileRow>(
+            "DELETE FROM files
+             WHERE id = $1 AND user_id = $2
+             RETURNING storage_key, has_thumbnail",
+        )
+        .bind(id)
+        .bind(user_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|err| {
+            tracing::error!(?err, "failed deleting file metadata");
+            ApiError::internal("failed to delete file")
+        })?
+        else {
+            return Err(ApiError::not_found("file not found"));
+        };
+
+        // Delete metadata first so crashes or unlink errors never leave a live DB row pointing at
+        // missing files; best-effort unlink logs any filesystem failure for operator cleanup.
+        remove_file_best_effort(&store.original_path(&deleted.storage_key)).await;
+        if deleted.has_thumbnail {
+            remove_file_best_effort(&store.thumbnail_path(&deleted.storage_key)).await;
+        }
+
+        Ok(StatusCode::NO_CONTENT)
+    })
     .await
     .map_err(|err| {
-        tracing::error!(?err, "failed deleting file metadata");
+        tracing::error!(?err, "file delete task panicked");
         ApiError::internal("failed to delete file")
     })?
-    else {
-        return Err(ApiError::not_found("file not found"));
-    };
-
-    // Delete metadata first so crashes or unlink errors never leave a live DB row pointing at
-    // missing files; best-effort unlink logs any filesystem failure for operator cleanup.
-    remove_file_best_effort(&store.original_path(&deleted.storage_key)).await;
-    if deleted.has_thumbnail {
-        remove_file_best_effort(&store.thumbnail_path(&deleted.storage_key)).await;
-    }
-
-    Ok(StatusCode::NO_CONTENT)
 }
 
 fn require_uploads(state: &AppState) -> Result<&UploadStore, ApiError> {
@@ -1039,6 +1051,7 @@ fn validate_webp_chunks(
     if depth > 1 {
         return Ok(true);
     }
+    let mut expect_vp8 = false;
     while pos < end {
         *chunks_seen += 1;
         if *chunks_seen > MAX_WEBP_CHUNKS {
@@ -1061,6 +1074,13 @@ fn validate_webp_chunks(
         if data_end > end {
             return Err("webp chunk exceeds container length".to_string());
         }
+
+        // Inside ANMF, `image-webp` passes whatever chunk follows `ALPH` straight to the VP8
+        // decoder regardless of its FourCC, so require `VP8 ` immediately after `ALPH`.
+        if expect_vp8 && tag != b"VP8 " {
+            return Err("expected VP8 chunk after ALPH inside ANMF".to_string());
+        }
+        expect_vp8 = false;
 
         match tag {
             b"VP8 " => {
@@ -1110,9 +1130,7 @@ fn validate_webp_chunks(
                     return Ok(false);
                 }
             }
-            b"ALPH" => {}
-            // Inside ANMF, `image-webp` passes any chunk following `ALPH` straight to the VP8
-            // decoder without checking its FourCC, so reject unknown ANMF subchunks up front.
+            b"ALPH" => expect_vp8 = depth > 0,
             _ if depth > 0 => {
                 return Err("unexpected subchunk inside ANMF".to_string());
             }
@@ -1122,6 +1140,9 @@ fn validate_webp_chunks(
         // RIFF chunks are padded to an even byte boundary.
         let padded_len = chunk_len.saturating_add(chunk_len & 1);
         pos = data_start.saturating_add(padded_len);
+    }
+    if expect_vp8 {
+        return Err("missing VP8 chunk after ALPH inside ANMF".to_string());
     }
     Ok(true)
 }
@@ -1473,41 +1494,47 @@ mod tests {
         );
         assert!(!short_riff_tmp.exists());
 
-        // 3c. Animated WebP with unknown subchunk tag following ALPH inside ANMF (image-webp
-        //     passes any post-ALPH chunk to VP8 decoding without checking its FourCC).
-        let mut anmf_payload = Vec::new();
-        anmf_payload.extend_from_slice(&[0u8; 16]); // 1x1 frame at (0, 0)
-        anmf_payload.extend_from_slice(b"ALPH");
-        anmf_payload.extend_from_slice(&2u32.to_le_bytes());
-        anmf_payload.extend_from_slice(&[0x00, 0xff]); // 1-pixel uncompressed alpha
-        anmf_payload.extend_from_slice(b"JUNK");
-        anmf_payload.extend_from_slice(&10u32.to_le_bytes());
-        anmf_payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a]);
-        anmf_payload.extend_from_slice(&16_383u16.to_le_bytes());
-        anmf_payload.extend_from_slice(&16_383u16.to_le_bytes());
+        // 3c. Animated WebP with non-VP8 subchunk tag (unknown or spoofed recognized tag) or
+        //     missing VP8 chunk following ALPH inside ANMF (image-webp passes any post-ALPH chunk
+        //     to VP8 decoding without checking its FourCC).
+        for spoofed_tag in [Some(b"JUNK"), Some(b"VP8L"), Some(b"ALPH"), None] {
+            let mut anmf_payload = Vec::new();
+            anmf_payload.extend_from_slice(&[0u8; 16]); // 1x1 frame at (0, 0)
+            anmf_payload.extend_from_slice(b"ALPH");
+            anmf_payload.extend_from_slice(&2u32.to_le_bytes());
+            anmf_payload.extend_from_slice(&[0x00, 0xff]); // 1-pixel uncompressed alpha
+            if let Some(tag) = spoofed_tag {
+                anmf_payload.extend_from_slice(tag);
+                anmf_payload.extend_from_slice(&10u32.to_le_bytes());
+                anmf_payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a]);
+                anmf_payload.extend_from_slice(&16_383u16.to_le_bytes());
+                anmf_payload.extend_from_slice(&16_383u16.to_le_bytes());
+            }
 
-        let mut anmf_body = Vec::new();
-        anmf_body.extend_from_slice(b"WEBP");
-        anmf_body.extend_from_slice(b"VP8X");
-        anmf_body.extend_from_slice(&10u32.to_le_bytes());
-        anmf_body.extend_from_slice(&[0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // alpha + animation, 1x1
-        anmf_body.extend_from_slice(b"ANMF");
-        anmf_body.extend_from_slice(&u32::try_from(anmf_payload.len()).unwrap().to_le_bytes());
-        anmf_body.extend_from_slice(&anmf_payload);
+            let mut anmf_body = Vec::new();
+            anmf_body.extend_from_slice(b"WEBP");
+            anmf_body.extend_from_slice(b"VP8X");
+            anmf_body.extend_from_slice(&10u32.to_le_bytes());
+            anmf_body.extend_from_slice(&[0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // alpha + animation, 1x1
+            anmf_body.extend_from_slice(b"ANMF");
+            anmf_body.extend_from_slice(&u32::try_from(anmf_payload.len()).unwrap().to_le_bytes());
+            anmf_body.extend_from_slice(&anmf_payload);
 
-        let mut anmf_bomb = Vec::new();
-        anmf_bomb.extend_from_slice(b"RIFF");
-        anmf_bomb.extend_from_slice(&u32::try_from(anmf_body.len()).unwrap().to_le_bytes());
-        anmf_bomb.extend_from_slice(&anmf_body);
+            let mut anmf_bomb = Vec::new();
+            anmf_bomb.extend_from_slice(b"RIFF");
+            anmf_bomb.extend_from_slice(&u32::try_from(anmf_body.len()).unwrap().to_le_bytes());
+            anmf_bomb.extend_from_slice(&anmf_body);
 
-        let anmf_src = tmp.path().join("anmf-alph-bomb.webp");
-        let anmf_tmp = tmp.path().join(".tmp-anmf-alph-bomb.thumb.jpg");
-        std::fs::write(&anmf_src, &anmf_bomb).unwrap();
-        assert!(
-            generate_thumbnail_temp(&anmf_src, ImageFormat::WebP, &anmf_tmp).is_err(),
-            "unknown post-ALPH subchunk inside ANMF must be rejected before decoding"
-        );
-        assert!(!anmf_tmp.exists());
+            let label = spoofed_tag.map_or("missing", |t| std::str::from_utf8(t).unwrap());
+            let anmf_src = tmp.path().join(format!("anmf-alph-{label}.webp"));
+            let anmf_tmp = tmp.path().join(format!(".tmp-anmf-alph-{label}.thumb.jpg"));
+            std::fs::write(&anmf_src, &anmf_bomb).unwrap();
+            assert!(
+                generate_thumbnail_temp(&anmf_src, ImageFormat::WebP, &anmf_tmp).is_err(),
+                "post-ALPH {label} inside ANMF must be rejected before decoding"
+            );
+            assert!(!anmf_tmp.exists());
+        }
 
         // 4. Hostile WebP declaring an EXIF chunk extending past EOF must be rejected without allocating.
         let mut webp_exif_bomb = Vec::new();
