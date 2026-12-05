@@ -170,6 +170,16 @@ fn scaffold_rejects_invalid_inputs_without_creating_destination() {
             envs: &[("SKIP_LOCKFILE", "1")],
         },
         InvalidCase {
+            label: "whitespace-only NAME",
+            dest: work.path().join("bad-name-blank"),
+            args: &[
+                "github.com/acme/chores",
+                "   ",
+                valid_icon.to_str().unwrap(),
+            ],
+            envs: &[("SKIP_LOCKFILE", "1")],
+        },
+        InvalidCase {
             label: "JSX braces in NAME",
             dest: work.path().join("bad-name-braces"),
             args: &[
@@ -327,6 +337,7 @@ fn scaffold_renders_non_cascading_placeholders_and_compiles_against_git_tag() {
     assert!(cargo_toml.contains(&format!(
         r#"rust-home-server = {{ git = "{file_url}", tag = "v0.1.0" }}"#
     )));
+    assert!(cargo_toml.contains("\n[workspace]\n"));
     assert!(cargo_toml.contains("[profile.release.build-override]"));
 
     // Standalone Cargo.lock was generated and web/build was excluded.

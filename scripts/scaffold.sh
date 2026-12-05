@@ -44,6 +44,11 @@ if [[ -n "$TEMPLATE_SHA" && ! "$TEMPLATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
   exit 1
 fi
 
+if [[ -z "${NAME//[[:space:]]/}" ]]; then
+  echo "Error: NAME must not be blank or whitespace-only." >&2
+  exit 1
+fi
+
 if [[ "$NAME" == *\"* || "$NAME" == *\\* || "$NAME" == *'{'* || "$NAME" == *'}'* || "$NAME" == *'<'* || "$NAME" == *'>'* || "$NAME" == *[[:cntrl:]]* ]]; then
   echo "Error: NAME must not contain quotes, backslashes, angle brackets, braces, or control characters." >&2
   exit 1
@@ -186,6 +191,8 @@ needle = 'rust-home-server = { path = "../crates/rust-home-server" }'
 if needle not in raw_cargo:
     raise SystemExit("Error: expected workspace dependency line not found in template/Cargo.toml")
 updated_cargo = raw_cargo.replace(needle, dep_spec, 1)
+if "[workspace]" not in updated_cargo:
+    updated_cargo = updated_cargo.rstrip() + "\n\n[workspace]\n"
 profile_block = """
 # Keep line-table debuginfo on host proc-macros/build-scripts during release builds so
 # newer Apple ld/dyld versions do not emit a mis-aligned Mach-O LINKEDIT string pool
