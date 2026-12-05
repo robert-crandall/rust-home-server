@@ -9,6 +9,7 @@ Guidance for AI coding agents working in `robert-crandall/rust-home-server`.
 - **Backend**: Rust 2024 (`1.95+`), Axum `0.8`, SQLx `0.8` (PostgreSQL 18), `utoipa` + `utoipa-axum` (OpenAPI 3.1), `chrono-tz` embedded IANA timezone + civil-date helpers (`src/timezone.rs`), Argon2id sessions + `pat_` personal access tokens, `rust-embed` SPA serving.
 - **MCP server**: `rust-home-server-mcp` (`rmcp` over local `stdio`), talking to the HTTP API using `~/.config/rust-home-server.json` (`MCP_APP_URL` / `MCP_APP_TOKEN` overrides).
 - **Frontend**: Solid `2.0` (`solid-js@2.0.0-rc.*`, `@solidjs/web`, `@solidjs/vite-plugin`), Tailwind CSS `4` (`@tailwindcss/vite`) + DaisyUI `5`, Vite `8`, Vitest `5`, Bun `1.3.x`, and `openapi-fetch` + `openapi-typescript`.
+- **Dependency cooldown**: `web/bunfig.toml` sets `minimumReleaseAge = 604800` (7 days) for newly resolved Bun packages (already-locked entries in `web/bun.lock` are not rechecked), and `.github/dependabot.yml` sets `cooldown.default-days: 7` across Cargo, Bun, GitHub Actions, and Docker updates. Cargo has no stable install-time equivalent yet, so avoid manually adding crate or package versions published within the last 7 days; for a confirmed security fix in Bun, temporarily add the package to `minimumReleaseAgeExcludes` under `[install]` in `web/bunfig.toml` and remove it once 7 days have passed.
 
 ## Authentication & Security Model
 
