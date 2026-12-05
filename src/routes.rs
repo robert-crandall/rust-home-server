@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
@@ -29,6 +30,7 @@ use crate::auth::{
 use crate::files::{UploadStore, default_upload_body_limit};
 use crate::household::HouseholdProfiles;
 use crate::idempotency::{EXPECTED_USER_ID_HEADER, USER_MISMATCH_HEADER};
+use crate::notify::PushService;
 use crate::timezone::{DEFAULT_TIMEZONE, Tz, validate_timezone};
 
 #[derive(Clone)]
@@ -41,6 +43,7 @@ pub struct AppState {
     pub household: Option<HouseholdProfiles>,
     pub default_timezone: Tz,
     pub uploads: Option<UploadStore>,
+    pub push: Option<Arc<PushService>>,
 }
 
 impl AppState {
@@ -54,6 +57,7 @@ impl AppState {
             household: None,
             default_timezone: DEFAULT_TIMEZONE,
             uploads: None,
+            push: None,
         }
     }
 
@@ -150,6 +154,20 @@ impl ApiError {
     pub fn payload_too_large(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::PAYLOAD_TOO_LARGE,
+            message: msg.into(),
+        }
+    }
+
+    pub fn unprocessable_entity(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: msg.into(),
+        }
+    }
+
+    pub fn bad_gateway(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
             message: msg.into(),
         }
     }
@@ -273,7 +291,8 @@ impl Modify for SecurityAddon {
         (name = "system", description = "Health and bootstrap metadata"),
         (name = "auth", description = "Email + password authentication"),
         (name = "tokens", description = "Personal access tokens for local MCP clients"),
-        (name = "files", description = "Optional user-scoped file uploads and image thumbnails")
+        (name = "files", description = "Optional user-scoped file uploads and image thumbnails"),
+        (name = "push", description = "Optional Web Push (VAPID) notification subscriptions")
     )
 )]
 pub struct ApiDoc;
@@ -304,6 +323,11 @@ pub fn build_openapi_router_with(upload_body_limit: usize) -> OpenApiRouter<AppS
             crate::files::delete_file
         ))
         .routes(routes!(crate::files::download_thumbnail))
+        .routes(routes!(crate::notify::get_vapid_public_key))
+        .routes(routes!(crate::notify::list_push_subscriptions))
+        .routes(routes!(crate::notify::subscribe_push))
+        .routes(routes!(crate::notify::unsubscribe_push))
+        .routes(routes!(crate::notify::send_test_push))
 }
 
 pub fn openapi_spec() -> utoipa::openapi::OpenApi {
@@ -600,6 +624,30 @@ async fn me(AuthenticatedUser(user): AuthenticatedUser) -> Json<User> {
     Json(user)
 }
 
+pub(crate) fn check_expected_user_id(
+    req_headers: &HeaderMap,
+    actual_user_id: Uuid,
+) -> Result<Option<Response>, ApiError> {
+    let Some(expected_header) = req_headers.get(EXPECTED_USER_ID_HEADER) else {
+        return Ok(None);
+    };
+    let expected_id = expected_header
+        .to_str()
+        .ok()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| ApiError::bad_request("invalid X-Expected-User-Id header"))?;
+    if expected_id != actual_user_id {
+        let mut resp =
+            ApiError::conflict("active session does not match expected user").into_response();
+        resp.headers_mut().insert(
+            HeaderName::from_static(USER_MISMATCH_HEADER),
+            HeaderValue::from_static("1"),
+        );
+        return Ok(Some(resp));
+    }
+    Ok(None)
+}
+
 #[utoipa::path(
     patch,
     path = "/api/auth/me",
@@ -623,21 +671,8 @@ async fn update_me(
     req_headers: HeaderMap,
     Json(payload): Json<UpdateMeRequest>,
 ) -> Result<Response, ApiError> {
-    if let Some(expected_header) = req_headers.get(EXPECTED_USER_ID_HEADER) {
-        let expected_id = expected_header
-            .to_str()
-            .ok()
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .ok_or_else(|| ApiError::bad_request("invalid X-Expected-User-Id header"))?;
-        if expected_id != user.id {
-            let mut resp =
-                ApiError::conflict("active session does not match expected user").into_response();
-            resp.headers_mut().insert(
-                HeaderName::from_static(USER_MISMATCH_HEADER),
-                HeaderValue::from_static("1"),
-            );
-            return Ok(resp);
-        }
+    if let Some(mismatch_resp) = check_expected_user_id(&req_headers, user.id)? {
+        return Ok(mismatch_resp);
     }
 
     if payload.name.is_none() && payload.timezone.is_none() {

@@ -1,0 +1,569 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  cleanupForeignDevicePushSubscription,
+  getPushCapability,
+  invalidateDevicePushSubscription,
+  isDeviceSubscribedOnServer,
+  isIosBrowser,
+  isPushSupported,
+  isStandalonePwa,
+  removeServerPushSubscription,
+  restoreServerPushSubscription,
+  sendTestNotification,
+  subscribeToPush,
+  unsubscribeFromPush,
+  urlBase64ToUint8Array,
+  type BrowserPushSubscriptionLike,
+} from "./push";
+
+function makeFakeSub(overrides?: {
+  endpoint?: string;
+  p256dh?: string;
+  auth?: string;
+  applicationServerKey?: ArrayBuffer | null;
+  unsubscribe?: () => Promise<boolean>;
+}): BrowserPushSubscriptionLike {
+  const endpoint = overrides?.endpoint ?? "https://push.example.com/sub/1";
+  const p256dh = overrides?.p256dh ?? "BTestKey";
+  const auth = overrides?.auth ?? "TestAuth";
+  return {
+    endpoint,
+    options: { applicationServerKey: overrides?.applicationServerKey ?? null },
+    toJSON: () => ({ endpoint, keys: { p256dh, auth } }),
+    unsubscribe: overrides?.unsubscribe ?? vi.fn(async () => true),
+  };
+}
+
+describe("push helpers", () => {
+  it("converts base64url VAPID public keys to Uint8Array", () => {
+    const bytes = urlBase64ToUint8Array("AQID_-8");
+    expect(Array.from(bytes)).toEqual([1, 2, 3, 255, 239]);
+  });
+
+  it("requests notification permission before any server/SW calls and saves a new subscription", async () => {
+    const callOrder: string[] = [];
+    const createdSub = makeFakeSub();
+    const subscribe = vi.fn(async () => {
+      callOrder.push("pushManager.subscribe");
+      return createdSub;
+    });
+    const postSubscribe = vi.fn(async () => {
+      callOrder.push("postSubscribe");
+      return { ok: true };
+    });
+
+    const result = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "default",
+      requestPermission: async () => {
+        callOrder.push("requestPermission");
+        return "granted";
+      },
+      getVapidKey: async () => {
+        callOrder.push("getVapidKey");
+        return { enabled: true, publicKey: "BAECAwQ" };
+      },
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => null,
+          subscribe,
+        },
+      }),
+      postSubscribe,
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      endpoint: "https://push.example.com/sub/1",
+      permission: "granted",
+    });
+    expect(callOrder).toEqual([
+      "requestPermission",
+      "getVapidKey",
+      "pushManager.subscribe",
+      "postSubscribe",
+    ]);
+  });
+
+  it("rolls back only newly created subscriptions on failed server save and preserves existing ones", async () => {
+    // 1. Newly created subscription IS rolled back locally if POST /api/push/subscribe fails.
+    const createdUnsub = vi.fn(async () => true);
+    const createdSub = makeFakeSub({ unsubscribe: createdUnsub });
+    const failNew = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "granted",
+      getVapidKey: async () => ({ enabled: true, publicKey: "BAECAwQ" }),
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => null,
+          subscribe: async () => createdSub,
+        },
+      }),
+      postSubscribe: async () => ({ ok: false, error: "server 503" }),
+    });
+    expect(failNew.ok).toBe(false);
+    expect(createdUnsub).toHaveBeenCalledTimes(1);
+
+    // 2. Existing matching subscription is NOT torn down on transient server save failure.
+    const keyBytes = urlBase64ToUint8Array("BAECAwQ");
+    const existingUnsub = vi.fn(async () => true);
+    const existingSub = makeFakeSub({
+      applicationServerKey: keyBytes.buffer,
+      unsubscribe: existingUnsub,
+    });
+    const failExisting = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "granted",
+      getVapidKey: async () => ({ enabled: true, publicKey: "BAECAwQ" }),
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => existingSub,
+          subscribe: vi.fn(),
+        },
+      }),
+      postSubscribe: async () => ({ ok: false, error: "network down" }),
+    });
+    expect(failExisting.ok).toBe(false);
+    expect(existingUnsub).not.toHaveBeenCalled();
+  });
+
+  it("rotates stale local subscription when server VAPID public key changed", async () => {
+    const oldKey = urlBase64ToUint8Array("AAAA");
+    const oldUnsub = vi.fn(async () => true);
+    const oldSub = makeFakeSub({
+      endpoint: "https://push.example.com/sub/old",
+      applicationServerKey: oldKey.buffer,
+      unsubscribe: oldUnsub,
+    });
+    const newSub = makeFakeSub({ endpoint: "https://push.example.com/sub/new" });
+    const subscribe = vi.fn(async () => newSub);
+    const postSubscribe = vi.fn(async () => ({ ok: true }));
+
+    const result = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "granted",
+      getVapidKey: async () => ({ enabled: true, publicKey: "BBBB" }),
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => oldSub,
+          subscribe,
+        },
+      }),
+      postSubscribe,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.endpoint).toBe("https://push.example.com/sub/new");
+    expect(oldUnsub).toHaveBeenCalledTimes(1);
+    expect(subscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks whether the device's local subscription still has a server row", async () => {
+    const localSub = makeFakeSub({ endpoint: "https://push.example.com/sub/device" });
+    const getRegistration = async () => ({
+      pushManager: {
+        getSubscription: async () => localSub,
+        subscribe: vi.fn(),
+      },
+    });
+
+    const present = await isDeviceSubscribedOnServer({
+      getRegistration,
+      listSubscriptions: async () => ({
+        subscriptions: [
+          {
+            endpoint: "https://push.example.com/sub/device",
+            createdAt: "2026-12-05T00:00:00Z",
+          },
+        ],
+      }),
+    });
+    expect(present).toEqual({
+      subscribed: true,
+      endpoint: "https://push.example.com/sub/device",
+    });
+
+    const missing = await isDeviceSubscribedOnServer({
+      getRegistration,
+      listSubscriptions: async () => ({ subscriptions: [] }),
+    });
+    expect(missing).toEqual({
+      subscribed: false,
+      endpoint: "https://push.example.com/sub/device",
+    });
+  });
+
+  it("unsubscribes server row before local browser teardown and sends test notifications", async () => {
+    const order: string[] = [];
+    const localSub = makeFakeSub({
+      endpoint: "https://push.example.com/sub/unsub",
+      unsubscribe: async () => {
+        order.push("local.unsubscribe");
+        return true;
+      },
+    });
+
+    const unsubRes = await unsubscribeFromPush({
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => localSub,
+          subscribe: vi.fn(),
+        },
+      }),
+      postUnsubscribe: async (endpoint) => {
+        order.push(`server.unsubscribe:${endpoint}`);
+        return true;
+      },
+    });
+    expect(unsubRes.ok).toBe(true);
+    expect(order).toEqual([
+      "server.unsubscribe:https://push.example.com/sub/unsub",
+      "local.unsubscribe",
+    ]);
+
+    const testRes = await sendTestNotification({
+      postTest: async () => ({
+        ok: true,
+        result: { sent: 1, failed: 0, removed: 0 },
+      }),
+    });
+    expect(testRes).toEqual({ ok: true, sent: 1, failed: 0, removed: 0 });
+  });
+
+  it("bounds hanging local unsubscribe and fences failed-logout restore with expected user and current endpoint", async () => {
+    const hanging = await invalidateDevicePushSubscription({
+      timeoutMs: 25,
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () =>
+            makeFakeSub({
+              unsubscribe: () => new Promise<boolean>(() => {}),
+            }),
+          subscribe: vi.fn(),
+        },
+      }),
+    });
+    expect(hanging).toBe("failed");
+
+    const postSubscribe = vi.fn(async () => ({ ok: true }));
+    const captured = {
+      endpoint: "https://push.example.com/sub/restore",
+      keys: { p256dh: "BKey", auth: "Auth" },
+      applicationServerKey: null,
+      unsubscribe: async () => true,
+    };
+
+    // Skips restore if browser subscription changed to a different endpoint.
+    const skipped = await restoreServerPushSubscription(
+      captured,
+      "user-1",
+      { status: "removed" },
+      {
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () =>
+              makeFakeSub({ endpoint: "https://push.example.com/sub/other" }),
+            subscribe: vi.fn(),
+          },
+        }),
+        postSubscribe,
+      },
+    );
+    expect(skipped).toBe(false);
+    expect(postSubscribe).not.toHaveBeenCalled();
+
+    // Restores with expectedUserId when browser endpoint is still current.
+    const restored = await restoreServerPushSubscription(
+      captured,
+      "user-1",
+      { status: "removed" },
+      {
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () =>
+              makeFakeSub({
+                endpoint: "https://push.example.com/sub/restore",
+                p256dh: "BKey",
+                auth: "Auth",
+              }),
+            subscribe: vi.fn(),
+          },
+        }),
+        postSubscribe,
+      },
+    );
+    expect(restored).toBe(true);
+    expect(postSubscribe).toHaveBeenCalledWith(
+      {
+        endpoint: "https://push.example.com/sub/restore",
+        keys: { p256dh: "BKey", auth: "Auth" },
+      },
+      "user-1",
+    );
+
+    // Timed-out server unsubscribe returns pending handle and still restores once settled.
+    let resolveLateUnsub: ((ok: boolean) => void) | undefined;
+    const removal = await removeServerPushSubscription(
+      "https://push.example.com/sub/restore",
+      {
+        timeoutMs: 15,
+        postUnsubscribe: () =>
+          new Promise<boolean>((resolve) => {
+            resolveLateUnsub = resolve;
+          }),
+      },
+    );
+    expect(removal.status).toBe("timed_out");
+    expect(removal.pending).toBeDefined();
+    postSubscribe.mockClear();
+    const restorePromise = restoreServerPushSubscription(
+      captured,
+      "user-1",
+      removal,
+      {
+        timeoutMs: 500,
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () =>
+              makeFakeSub({
+                endpoint: "https://push.example.com/sub/restore",
+                p256dh: "BKey",
+                auth: "Auth",
+              }),
+            subscribe: vi.fn(),
+          },
+        }),
+        postSubscribe,
+      },
+    );
+    resolveLateUnsub?.(true);
+    expect(await restorePromise).toBe(true);
+    expect(postSubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles failed rotation unsubscribe, pushManager.subscribe rejection, and foreign-subscription cleanup", async () => {
+    const oldKey = urlBase64ToUint8Array("AAAA");
+    const stuckSub = makeFakeSub({
+      applicationServerKey: oldKey.buffer,
+      unsubscribe: vi.fn(async () => false),
+    });
+    const subscribeSpy = vi.fn();
+    const rotFail = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "granted",
+      getVapidKey: async () => ({ enabled: true, publicKey: "BBBB" }),
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => stuckSub,
+          subscribe: subscribeSpy,
+        },
+      }),
+    });
+    expect(rotFail.ok).toBe(false);
+    expect(subscribeSpy).not.toHaveBeenCalled();
+
+    const subReject = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "granted",
+      getVapidKey: async () => ({ enabled: true, publicKey: "BBBB" }),
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => null,
+          subscribe: async () => {
+            throw new Error("push service unreachable");
+          },
+        },
+      }),
+    });
+    expect(subReject.ok).toBe(false);
+    expect(subReject.error).toMatch(/Could not subscribe/);
+
+    // Preserves subscription already owned by new user; invalidates foreign subscription.
+    const ownedUnsub = vi.fn(async () => true);
+    const ownedSub = makeFakeSub({
+      endpoint: "https://push.example.com/sub/owned",
+      unsubscribe: ownedUnsub,
+    });
+    expect(
+      await cleanupForeignDevicePushSubscription({
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () => ownedSub,
+            subscribe: vi.fn(),
+          },
+        }),
+        listSubscriptions: async () => ({
+          subscriptions: [
+            {
+              endpoint: "https://push.example.com/sub/owned",
+              createdAt: "2026-12-05T00:00:00Z",
+            },
+          ],
+        }),
+      }),
+    ).toBe("absent");
+    expect(ownedUnsub).not.toHaveBeenCalled();
+
+    // Failed or timed-out ownership lookup returns "failed" so AuthProvider retries on next revalidation.
+    expect(
+      await cleanupForeignDevicePushSubscription({
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () => ownedSub,
+            subscribe: vi.fn(),
+          },
+        }),
+        listSubscriptions: async () => ({ error: "server 500" }),
+      }),
+    ).toBe("failed");
+    expect(
+      await cleanupForeignDevicePushSubscription({
+        timeoutMs: 20,
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () => ownedSub,
+            subscribe: vi.fn(),
+          },
+        }),
+        listSubscriptions: () => new Promise(() => {}),
+      }),
+    ).toBe("failed");
+
+    // Stalled server unsubscribe in unsubscribeFromPush still proceeds to local teardown.
+    const stalledLocalUnsub = vi.fn(async () => true);
+    const stalledRes = await unsubscribeFromPush({
+      timeoutMs: 20,
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () =>
+            makeFakeSub({
+              endpoint: "https://push.example.com/sub/stalled",
+              unsubscribe: stalledLocalUnsub,
+            }),
+          subscribe: vi.fn(),
+        },
+      }),
+      postUnsubscribe: () => new Promise<boolean>(() => {}),
+    });
+    expect(stalledRes.ok).toBe(true);
+    expect(stalledLocalUnsub).toHaveBeenCalledTimes(1);
+
+    const foreignUnsub = vi.fn(async () => true);
+    const foreignSub = makeFakeSub({
+      endpoint: "https://push.example.com/sub/foreign",
+      unsubscribe: foreignUnsub,
+    });
+    const replacementUnsub = vi.fn(async () => true);
+    const replacementSub = makeFakeSub({
+      endpoint: "https://push.example.com/sub/replacement",
+      unsubscribe: replacementUnsub,
+    });
+    let currentBrowserSub: BrowserPushSubscriptionLike = foreignSub;
+    expect(
+      await cleanupForeignDevicePushSubscription({
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () => currentBrowserSub,
+            subscribe: vi.fn(),
+          },
+        }),
+        listSubscriptions: async () => {
+          // Simulate another tab rotating to a new user's subscription while listSubscriptions is in flight.
+          currentBrowserSub = replacementSub;
+          return { subscriptions: [] };
+        },
+      }),
+    ).toBe("invalidated");
+    expect(foreignUnsub).toHaveBeenCalledTimes(1);
+    expect(replacementUnsub).not.toHaveBeenCalled();
+  });
+
+  it("reports browser push capability and iOS Home Screen install requirements", () => {
+    const origUa = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+    const origTouch = Object.getOwnPropertyDescriptor(navigator, "maxTouchPoints");
+    const origStandalone = Object.getOwnPropertyDescriptor(navigator, "standalone");
+    const origMatchMedia = window.matchMedia;
+    const origSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+    const origPm = Object.getOwnPropertyDescriptor(window, "PushManager");
+    const origNotif = Object.getOwnPropertyDescriptor(window, "Notification");
+
+    try {
+      // Missing browser APIs report unsupported.
+      delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      expect(isPushSupported()).toBe(false);
+      expect(getPushCapability().permission).toBe("unsupported");
+
+      // iPhone outside standalone mode requires Home Screen install.
+      Object.defineProperty(navigator, "userAgent", {
+        configurable: true,
+        value: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
+      });
+      Object.defineProperty(navigator, "standalone", {
+        configurable: true,
+        value: false,
+      });
+      window.matchMedia = vi.fn(() => ({ matches: false }) as MediaQueryList);
+      expect(isIosBrowser()).toBe(true);
+      expect(isStandalonePwa()).toBe(false);
+      expect(getPushCapability().requiresHomeScreenInstall).toBe(true);
+
+      // Desktop-mode iPad in standalone mode does not require install.
+      Object.defineProperty(navigator, "userAgent", {
+        configurable: true,
+        value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      });
+      Object.defineProperty(navigator, "maxTouchPoints", {
+        configurable: true,
+        value: 5,
+      });
+      Object.defineProperty(navigator, "standalone", {
+        configurable: true,
+        value: true,
+      });
+      expect(isIosBrowser()).toBe(true);
+      expect(isStandalonePwa()).toBe(true);
+      expect(getPushCapability().requiresHomeScreenInstall).toBe(false);
+
+      // Supported browser with matchMedia standalone reports granted permission.
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: {},
+      });
+      Object.defineProperty(window, "PushManager", {
+        configurable: true,
+        value: function PushManager() {},
+      });
+      Object.defineProperty(window, "Notification", {
+        configurable: true,
+        value: { permission: "granted" },
+      });
+      Object.defineProperty(navigator, "standalone", {
+        configurable: true,
+        value: false,
+      });
+      window.matchMedia = vi.fn(() => ({ matches: true }) as MediaQueryList);
+      expect(isStandalonePwa()).toBe(true);
+      expect(getPushCapability()).toEqual({
+        supported: true,
+        permission: "granted",
+        requiresHomeScreenInstall: false,
+      });
+    } finally {
+      window.matchMedia = origMatchMedia;
+      for (const [target, key, desc] of [
+        [navigator, "userAgent", origUa],
+        [navigator, "maxTouchPoints", origTouch],
+        [navigator, "standalone", origStandalone],
+        [navigator, "serviceWorker", origSw],
+        [window, "PushManager", origPm],
+        [window, "Notification", origNotif],
+      ] as const) {
+        if (desc) {
+          Object.defineProperty(target, key, desc);
+        } else {
+          delete (target as unknown as Record<string, unknown>)[key];
+        }
+      }
+    }
+  });
+});

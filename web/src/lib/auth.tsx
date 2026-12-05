@@ -15,6 +15,13 @@ import {
   type User,
 } from "./api/client";
 import { clearUserReadCache, deleteUserOfflineDatabase } from "./offline/storage";
+import {
+  captureDeviceSubscription,
+  cleanupForeignDevicePushSubscription,
+  invalidateDevicePushSubscription,
+  removeServerPushSubscription,
+  restoreServerPushSubscription,
+} from "./push";
 
 const AUTH_SNAPSHOT_KEY = "rust-home-server:auth:v1";
 const AUTH_CHANNEL_NAME = "rust-home-server:auth";
@@ -162,6 +169,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   let sessionEpoch = 0;
   let verifiedSeq = 0;
   let activeProfileMutationEpoch: number | null = null;
+  let pushCleanupPending = initialSnapshot !== null;
   let authChannel: BroadcastChannel | null = null;
 
   function advanceSessionEpoch() {
@@ -188,6 +196,17 @@ export function AuthProvider(props: { children: JSX.Element }) {
       // User switched on a shared device: drop previous read cache only so
       // any unsynced outbox items in the previous user's DB are not destroyed.
       void clearUserReadCache(prevId);
+    }
+    if (next && isServerVerified && (prevId !== next.id || pushCleanupPending)) {
+      // Tear down any surviving browser push subscription that does not belong
+      // to the newly active user, retrying on future revalidations if lookup failed.
+      const targetUserId = next.id;
+      pushCleanupPending = false;
+      void cleanupForeignDevicePushSubscription().then((res) => {
+        if (res === "failed" && currentUser?.id === targetUserId) {
+          pushCleanupPending = true;
+        }
+      });
     }
     currentUser = next;
     setUserSignal(next);
@@ -243,13 +262,17 @@ export function AuthProvider(props: { children: JSX.Element }) {
     authGeneration += 1;
     advanceSessionEpoch();
     const prevId = currentUser?.id ?? null;
-    if (prevId !== null && readAuthSnapshot()?.user.id === prevId) {
+    const snapshotUserId = readAuthSnapshot()?.user.id ?? null;
+    if (prevId !== null && snapshotUserId === prevId) {
       clearAuthSnapshot();
     }
     if (prevId) {
       // Keep the per-user outbox intact on 401 so an expired 30-day session
       // never silently destroys unsynced writes.
       void clearUserReadCache(prevId);
+    }
+    if (!fromBroadcast) {
+      void invalidateDevicePushSubscription();
     }
     currentUser = null;
     setUserSignal(null);
@@ -511,14 +534,46 @@ export function AuthProvider(props: { children: JSX.Element }) {
 
   async function logout(): Promise<{ error?: string }> {
     const signingOutUserId = currentUser?.id ?? null;
+    // Remove this device's push subscription row while the session is still
+    // valid; if sign-out fails, restore it guarded by X-Expected-User-Id.
+    const capturedPush = await captureDeviceSubscription();
+    const capturedPushSub =
+      capturedPush.status === "found" ? capturedPush.subscription : null;
+    const serverPushRemoval = capturedPushSub?.endpoint
+      ? await removeServerPushSubscription(capturedPushSub.endpoint)
+      : undefined;
     let logoutUrl: string | null | undefined;
     try {
       const { data, error, response } = await api.POST("/api/auth/logout");
       if (error || !response.ok) {
+        if (
+          capturedPushSub &&
+          signingOutUserId &&
+          serverPushRemoval &&
+          serverPushRemoval.status !== "failed"
+        ) {
+          void restoreServerPushSubscription(
+            capturedPushSub,
+            signingOutUserId,
+            serverPushRemoval,
+          );
+        }
         return { error: error?.error ?? "Unable to sign out." };
       }
       logoutUrl = data?.logoutUrl;
     } catch {
+      if (
+        capturedPushSub &&
+        signingOutUserId &&
+        serverPushRemoval &&
+        serverPushRemoval.status !== "failed"
+      ) {
+        void restoreServerPushSubscription(
+          capturedPushSub,
+          signingOutUserId,
+          serverPushRemoval,
+        );
+      }
       return { error: "Could not reach the server to sign out." };
     }
     authGeneration += 1;
@@ -526,6 +581,13 @@ export function AuthProvider(props: { children: JSX.Element }) {
     clearAuthSnapshot();
     if (signingOutUserId) {
       await deleteUserOfflineDatabase(signingOutUserId);
+    }
+    // Bounded, non-throwing local teardown runs before SSO redirect navigation.
+    // Retry lookup when pre-logout capture failed; skip only on confirmed absence.
+    if (capturedPush.status === "found") {
+      await invalidateDevicePushSubscription({}, capturedPush.subscription);
+    } else if (capturedPush.status === "failed") {
+      await invalidateDevicePushSubscription();
     }
     currentUser = null;
     setUserSignal(null);

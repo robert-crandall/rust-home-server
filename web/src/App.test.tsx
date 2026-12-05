@@ -1749,4 +1749,275 @@ describe("Rust Home Server SPA foundation", () => {
       expect(host2.querySelector('[data-uploads="false"]')).not.toBeNull();
     });
   });
+
+  it("removes server push subscription before logout, unsubscribes locally before SSO redirect, and cleans up on 401", async () => {
+    const events: string[] = [];
+    let failLogout = false;
+    let rejectLocalUnsub = false;
+    let failSubsList = false;
+    let failNextGetSub = false;
+    const localSub = {
+      endpoint: "https://push.example.com/sub/auth-test",
+      options: { applicationServerKey: null },
+      toJSON: () => ({
+        endpoint: "https://push.example.com/sub/auth-test",
+        keys: { p256dh: "BAuthTestKey", auth: "AuthTestSecret" },
+      }),
+      unsubscribe: vi.fn(async () => {
+        events.push("local.unsubscribe");
+        if (rejectLocalUnsub) {
+          throw new Error("push service unavailable");
+        }
+        return true;
+      }),
+    };
+
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+    const originalPushManager = Object.getOwnPropertyDescriptor(window, "PushManager");
+    const originalLocation = window.location;
+    const assignSpy = vi.fn((url: string | URL) => {
+      events.push(`redirect:${String(url)}`);
+    });
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, assign: assignSpy },
+    });
+
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const url = new URL(req.url, window.location.origin);
+        if (url.pathname === "/api/push/unsubscribe" && req.method === "POST") {
+          events.push("POST /api/push/unsubscribe");
+          return new Response(null, { status: 204 });
+        }
+        if (url.pathname === "/api/push/subscriptions" && req.method === "GET") {
+          if (failSubsList) {
+            return jsonResponse({ error: "temporary failure" }, 503);
+          }
+          return jsonResponse(
+            currentUser?.id === "user-push-1"
+              ? [
+                  {
+                    endpoint: localSub.endpoint,
+                    createdAt: "2026-01-01T00:00:00Z",
+                  },
+                ]
+              : [],
+          );
+        }
+        if (url.pathname === "/api/push/subscribe" && req.method === "POST") {
+          events.push(
+            `POST /api/push/subscribe:${req.headers.get("X-Expected-User-Id") ?? ""}`,
+          );
+          return new Response(null, { status: 204 });
+        }
+        if (url.pathname === "/api/auth/logout" && req.method === "POST") {
+          events.push("POST /api/auth/logout");
+          if (failLogout) {
+            return jsonResponse({ error: "logout failed" }, 500);
+          }
+          return jsonResponse({ logoutUrl });
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    try {
+      Object.defineProperty(window, "PushManager", {
+        configurable: true,
+        value: function PushManager() {},
+      });
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: {
+          getRegistration: vi.fn(async () => ({
+            pushManager: {
+              getSubscription: vi.fn(async () => {
+                if (failNextGetSub) {
+                  failNextGetSub = false;
+                  throw new Error("transient SW lookup failure");
+                }
+                return localSub;
+              }),
+            },
+          })),
+        },
+      });
+
+      currentUser = {
+        id: "user-push-1",
+        email: "push@example.com",
+        name: "Push User",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+
+      let authRef: ReturnType<typeof useAuth> | null = null;
+      function Probe() {
+        const auth = useAuth();
+        authRef = auth;
+        return <span data-user={auth.user()?.id ?? "none"} />;
+      }
+
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      dispose = render(
+        () => (
+          <AuthProvider>
+            <Probe />
+          </AuthProvider>
+        ),
+        host,
+      );
+      await waitFor(() => {
+        expect(host.querySelector('[data-user="user-push-1"]')).not.toBeNull();
+      });
+
+      // 1. Failed logout restores the server subscription with X-Expected-User-Id and skips local unsubscribe.
+      failLogout = true;
+      const failedRes = await authRef!.logout();
+      expect(failedRes.error).toBe("logout failed");
+      await waitFor(() => {
+        expect(events).toContain("POST /api/push/subscribe:user-push-1");
+      });
+      expect(events).not.toContain("local.unsubscribe");
+
+      // 2. Successful SSO logout removes server row first, runs local unsubscribe (even if it rejects),
+      //    and STILL completes clearing local auth and redirecting to /oauth2/sign_out.
+      events.length = 0;
+      failLogout = false;
+      rejectLocalUnsub = true;
+      logoutUrl = "/oauth2/sign_out";
+      const okRes = await authRef!.logout();
+      expect(okRes.error).toBeUndefined();
+      expect(events[0]).toBe("POST /api/push/unsubscribe");
+      expect(events[1]).toBe("POST /api/auth/logout");
+      expect(events[2]).toBe("local.unsubscribe");
+      expect(events[3]).toContain("redirect:/oauth2/sign_out");
+      await waitFor(() => {
+        expect(host.querySelector('[data-user="none"]')).not.toBeNull();
+      });
+
+      // 3. Re-sign in and trigger 401 -> locally unsubscribes WITHOUT calling POST /api/push/unsubscribe.
+      events.length = 0;
+      rejectLocalUnsub = false;
+      currentUser = {
+        id: "user-push-1",
+        email: "push@example.com",
+        name: "Push User",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      await authRef!.revalidate();
+      await waitFor(() => {
+        expect(host.querySelector('[data-user="user-push-1"]')).not.toBeNull();
+      });
+      authRef!.markUnauthorized();
+      await waitFor(() => {
+        expect(events).toContain("local.unsubscribe");
+      });
+      expect(events).not.toContain("POST /api/push/unsubscribe");
+
+      // 4. Shared-device user switch retries foreign-subscription cleanup on next revalidation after a 503.
+      events.length = 0;
+      currentUser = {
+        id: "user-push-1",
+        email: "push@example.com",
+        name: "Push User",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      await authRef!.revalidate();
+      await waitFor(() => {
+        expect(host.querySelector('[data-user="user-push-1"]')).not.toBeNull();
+      });
+      failSubsList = true;
+      currentUser = {
+        id: "user-push-2",
+        email: "push2@example.com",
+        name: "Push User 2",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      await authRef!.revalidate();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(events).not.toContain("local.unsubscribe");
+
+      // Next same-user revalidation retries and tears down the foreign subscription.
+      failSubsList = false;
+      await authRef!.revalidate();
+      await waitFor(() => {
+        expect(events).toContain("local.unsubscribe");
+      });
+      expect(events).not.toContain("POST /api/push/unsubscribe");
+
+      // 5. Failed pre-logout capture still retries local unsubscribe before SSO redirect.
+      events.length = 0;
+      failNextGetSub = true;
+      logoutUrl = "/oauth2/sign_out";
+      const retryLogoutRes = await authRef!.logout();
+      expect(retryLogoutRes.error).toBeUndefined();
+      expect(events[0]).toBe("POST /api/auth/logout");
+      expect(events[1]).toBe("local.unsubscribe");
+      expect(events[2]).toContain("redirect:/oauth2/sign_out");
+
+      // 6. Hydrating from cached localStorage snapshot runs ownership cleanup on first same-user server verification.
+      dispose();
+      host.remove();
+      events.length = 0;
+      currentUser = {
+        id: "user-push-2",
+        email: "push2@example.com",
+        name: "Push User 2",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      localStorage.setItem(
+        "rust-home-server:auth:v1",
+        JSON.stringify({
+          user: currentUser,
+          registrationOpen: false,
+          cloudflareAccessEnabled: false,
+          forwardAuthEnabled: false,
+          uploadsEnabled: false,
+        }),
+      );
+      const hostHydrated = document.createElement("div");
+      document.body.appendChild(hostHydrated);
+      dispose = render(
+        () => (
+          <AuthProvider>
+            <Probe />
+          </AuthProvider>
+        ),
+        hostHydrated,
+      );
+      await waitFor(() => {
+        expect(events).toContain("local.unsubscribe");
+      });
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+      if (originalSw) {
+        Object.defineProperty(navigator, "serviceWorker", originalSw);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      }
+      if (originalPushManager) {
+        Object.defineProperty(window, "PushManager", originalPushManager);
+      } else {
+        delete (window as unknown as Record<string, unknown>).PushManager;
+      }
+    }
+  });
 });
