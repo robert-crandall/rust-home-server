@@ -265,17 +265,6 @@ async function defaultPostSubscribe(
   }
 }
 
-async function defaultPostUnsubscribe(endpoint: string): Promise<boolean> {
-  try {
-    const { response } = await api.POST("/api/push/unsubscribe", {
-      body: { endpoint },
-    });
-    return response.ok;
-  } catch {
-    return false;
-  }
-}
-
 async function defaultPostTest(): Promise<{
   ok: boolean;
   result?: PushTestResponse;
@@ -463,15 +452,27 @@ export async function subscribeToPush(
   return { ok: true, endpoint: sub.endpoint, permission };
 }
 
+async function unsubscribeBounded(
+  sub: { unsubscribe: () => Promise<boolean> },
+  timeoutMs: number,
+): Promise<InvalidateResult> {
+  try {
+    const ok = await withTimeout(sub.unsubscribe(), timeoutMs);
+    return ok ? "invalidated" : "failed";
+  } catch {
+    return "failed";
+  }
+}
+
 /**
- * Unsubscribes this device: removes the server row first while the session is
- * valid, then tears down the browser subscription locally.
+ * Unsubscribes this device: removes the server row first (bounded timeout)
+ * while the session is valid, then tears down the browser subscription locally.
  */
 export async function unsubscribeFromPush(
   deps: PushLifecycleDeps = {},
 ): Promise<UnsubscribePushResult> {
   const getReg = deps.getRegistration ?? defaultGetRegistration;
-  const postUnsub = deps.postUnsubscribe ?? defaultPostUnsubscribe;
+  const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
 
   let rawSub: BrowserPushSubscriptionLike | null;
   try {
@@ -485,15 +486,9 @@ export async function unsubscribeFromPush(
     return { ok: true };
   }
 
-  await postUnsub(rawSub.endpoint);
-  let localRemoved = false;
-  try {
-    localRemoved = await rawSub.unsubscribe();
-  } catch {
-    localRemoved = false;
-  }
-
-  if (!localRemoved) {
+  await removeServerPushSubscription(rawSub.endpoint, deps);
+  const localResult = await unsubscribeBounded(rawSub, timeoutMs);
+  if (localResult !== "invalidated") {
     return {
       ok: false,
       error: "Could not unsubscribe this browser from push notifications.",
@@ -517,23 +512,28 @@ export async function sendTestNotification(
   };
 }
 
+export type CaptureSubscriptionResult =
+  | { status: "found"; subscription: DevicePushSubscription }
+  | { status: "absent" }
+  | { status: "failed" };
+
 /**
  * Auth-boundary helper: snapshots the browser's current push subscription
- * with a bounded timeout. Best-effort; never throws.
+ * with a bounded timeout, distinguishing confirmed absence from lookup failure.
  */
 export async function captureDeviceSubscription(
   deps: PushLifecycleDeps = {},
-): Promise<DevicePushSubscription | null> {
+): Promise<CaptureSubscriptionResult> {
   const getReg = deps.getRegistration ?? defaultGetRegistration;
   const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
   try {
     const reg = await withTimeout(getReg(), timeoutMs);
-    if (!reg) return null;
+    if (!reg) return { status: "absent" };
     const rawSub = await withTimeout(reg.pushManager.getSubscription(), timeoutMs);
-    if (!rawSub) return null;
-    return toDeviceSubscription(rawSub);
+    if (!rawSub) return { status: "absent" };
+    return { status: "found", subscription: toDeviceSubscription(rawSub) };
   } catch {
-    return null;
+    return { status: "failed" };
   }
 }
 
@@ -607,9 +607,10 @@ export async function restoreServerPushSubscription(
   }
   const current = await captureDeviceSubscription(deps);
   if (
-    !current ||
-    normalizeEndpoint(current.endpoint) !== normalizeEndpoint(captured.endpoint) ||
-    !current.keys
+    current.status !== "found" ||
+    normalizeEndpoint(current.subscription.endpoint) !==
+      normalizeEndpoint(captured.endpoint) ||
+    !current.subscription.keys
   ) {
     return false;
   }
@@ -618,7 +619,10 @@ export async function restoreServerPushSubscription(
   try {
     const res = await withTimeout(
       postSub(
-        { endpoint: current.endpoint, keys: current.keys },
+        {
+          endpoint: current.subscription.endpoint,
+          keys: current.subscription.keys,
+        },
         expectedUserId,
       ),
       timeoutMs,
@@ -632,8 +636,8 @@ export async function restoreServerPushSubscription(
 /**
  * Auth-boundary helper for shared-device user switches: tears down the exact
  * checked browser subscription locally ONLY when the newly active user does not
- * own it on the server, preventing a stale tab from unsubscribing a new user's
- * subscription or a concurrent replacement.
+ * own it on the server, returning `"failed"` on transient lookup errors so the
+ * caller can retry on the next revalidation.
  */
 export async function cleanupForeignDevicePushSubscription(
   deps: PushLifecycleDeps = {},
@@ -653,7 +657,7 @@ export async function cleanupForeignDevicePushSubscription(
   if (!rawSub) return "absent";
 
   const server = await listSubs();
-  if (server.error || !server.subscriptions) return "absent";
+  if (server.error || !server.subscriptions) return "failed";
   const normalizedLocal = normalizeEndpoint(rawSub.endpoint);
   if (
     server.subscriptions.some(
@@ -662,12 +666,7 @@ export async function cleanupForeignDevicePushSubscription(
   ) {
     return "absent";
   }
-  try {
-    const ok = await withTimeout(rawSub.unsubscribe(), timeoutMs);
-    return ok ? "invalidated" : "failed";
-  } catch {
-    return "failed";
-  }
+  return unsubscribeBounded(rawSub, timeoutMs);
 }
 
 /**
@@ -678,17 +677,11 @@ export async function cleanupForeignDevicePushSubscription(
  */
 export async function invalidateDevicePushSubscription(
   deps: PushLifecycleDeps = {},
-  captured?: DevicePushSubscription | null,
+  captured?: DevicePushSubscription,
 ): Promise<InvalidateResult> {
   const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
-  if (captured !== undefined) {
-    if (!captured) return "absent";
-    try {
-      const ok = await withTimeout(captured.unsubscribe(), timeoutMs);
-      return ok ? "invalidated" : "failed";
-    } catch {
-      return "failed";
-    }
+  if (captured) {
+    return unsubscribeBounded(captured, timeoutMs);
   }
   const getReg = deps.getRegistration ?? defaultGetRegistration;
   let rawSub: BrowserPushSubscriptionLike | null;
@@ -700,10 +693,5 @@ export async function invalidateDevicePushSubscription(
     return "failed";
   }
   if (!rawSub) return "absent";
-  try {
-    const ok = await withTimeout(rawSub.unsubscribe(), timeoutMs);
-    return ok ? "invalidated" : "failed";
-  } catch {
-    return "failed";
-  }
+  return unsubscribeBounded(rawSub, timeoutMs);
 }

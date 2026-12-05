@@ -169,6 +169,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   let sessionEpoch = 0;
   let verifiedSeq = 0;
   let activeProfileMutationEpoch: number | null = null;
+  let pushCleanupPending = false;
   let authChannel: BroadcastChannel | null = null;
 
   function advanceSessionEpoch() {
@@ -196,10 +197,16 @@ export function AuthProvider(props: { children: JSX.Element }) {
       // any unsynced outbox items in the previous user's DB are not destroyed.
       void clearUserReadCache(prevId);
     }
-    if (next && isServerVerified && prevId !== next.id) {
+    if (next && isServerVerified && (prevId !== next.id || pushCleanupPending)) {
       // Tear down any surviving browser push subscription that does not belong
-      // to the newly active user, including on a null-to-user sign-in.
-      void cleanupForeignDevicePushSubscription();
+      // to the newly active user, retrying on future revalidations if lookup failed.
+      const targetUserId = next.id;
+      pushCleanupPending = false;
+      void cleanupForeignDevicePushSubscription().then((res) => {
+        if (res === "failed" && currentUser?.id === targetUserId) {
+          pushCleanupPending = true;
+        }
+      });
     }
     currentUser = next;
     setUserSignal(next);
@@ -255,7 +262,8 @@ export function AuthProvider(props: { children: JSX.Element }) {
     authGeneration += 1;
     advanceSessionEpoch();
     const prevId = currentUser?.id ?? null;
-    if (prevId !== null && readAuthSnapshot()?.user.id === prevId) {
+    const snapshotUserId = readAuthSnapshot()?.user.id ?? null;
+    if (prevId !== null && snapshotUserId === prevId) {
       clearAuthSnapshot();
     }
     if (prevId) {
@@ -528,7 +536,9 @@ export function AuthProvider(props: { children: JSX.Element }) {
     const signingOutUserId = currentUser?.id ?? null;
     // Remove this device's push subscription row while the session is still
     // valid; if sign-out fails, restore it guarded by X-Expected-User-Id.
-    const capturedPushSub = await captureDeviceSubscription();
+    const capturedPush = await captureDeviceSubscription();
+    const capturedPushSub =
+      capturedPush.status === "found" ? capturedPush.subscription : null;
     const serverPushRemoval = capturedPushSub?.endpoint
       ? await removeServerPushSubscription(capturedPushSub.endpoint)
       : undefined;
@@ -572,10 +582,13 @@ export function AuthProvider(props: { children: JSX.Element }) {
     if (signingOutUserId) {
       await deleteUserOfflineDatabase(signingOutUserId);
     }
-    // Bounded, non-throwing local teardown targets the captured outgoing
-    // subscription before any SSO redirect navigation so proxy/Access sign-out
-    // cannot abort unsubscribe() or touch a concurrent new user's subscription.
-    await invalidateDevicePushSubscription({}, capturedPushSub);
+    // Bounded, non-throwing local teardown runs before SSO redirect navigation.
+    // Retry lookup when pre-logout capture failed; skip only on confirmed absence.
+    if (capturedPush.status === "found") {
+      await invalidateDevicePushSubscription({}, capturedPush.subscription);
+    } else if (capturedPush.status === "failed") {
+      await invalidateDevicePushSubscription();
+    }
     currentUser = null;
     setUserSignal(null);
     setVerified(false);

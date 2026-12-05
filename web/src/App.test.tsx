@@ -1754,6 +1754,8 @@ describe("Rust Home Server SPA foundation", () => {
     const events: string[] = [];
     let failLogout = false;
     let rejectLocalUnsub = false;
+    let failSubsList = false;
+    let failNextGetSub = false;
     const localSub = {
       endpoint: "https://push.example.com/sub/auth-test",
       options: { applicationServerKey: null },
@@ -1792,6 +1794,9 @@ describe("Rust Home Server SPA foundation", () => {
           return new Response(null, { status: 204 });
         }
         if (url.pathname === "/api/push/subscriptions" && req.method === "GET") {
+          if (failSubsList) {
+            return jsonResponse({ error: "temporary failure" }, 503);
+          }
           return jsonResponse(
             currentUser?.id === "user-push-1"
               ? [
@@ -1830,7 +1835,13 @@ describe("Rust Home Server SPA foundation", () => {
         value: {
           getRegistration: vi.fn(async () => ({
             pushManager: {
-              getSubscription: vi.fn(async () => localSub),
+              getSubscription: vi.fn(async () => {
+                if (failNextGetSub) {
+                  failNextGetSub = false;
+                  throw new Error("transient SW lookup failure");
+                }
+                return localSub;
+              }),
             },
           })),
         },
@@ -1912,7 +1923,7 @@ describe("Rust Home Server SPA foundation", () => {
       });
       expect(events).not.toContain("POST /api/push/unsubscribe");
 
-      // 4. Shared-device user switch locally unsubscribes a foreign endpoint without calling server unsubscribe.
+      // 4. Shared-device user switch retries foreign-subscription cleanup on next revalidation after a 503.
       events.length = 0;
       currentUser = {
         id: "user-push-1",
@@ -1926,6 +1937,7 @@ describe("Rust Home Server SPA foundation", () => {
       await waitFor(() => {
         expect(host.querySelector('[data-user="user-push-1"]')).not.toBeNull();
       });
+      failSubsList = true;
       currentUser = {
         id: "user-push-2",
         email: "push2@example.com",
@@ -1935,10 +1947,26 @@ describe("Rust Home Server SPA foundation", () => {
         updatedAt: "2026-01-01T00:00:00Z",
       };
       await authRef!.revalidate();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(events).not.toContain("local.unsubscribe");
+
+      // Next same-user revalidation retries and tears down the foreign subscription.
+      failSubsList = false;
+      await authRef!.revalidate();
       await waitFor(() => {
         expect(events).toContain("local.unsubscribe");
       });
       expect(events).not.toContain("POST /api/push/unsubscribe");
+
+      // 5. Failed pre-logout capture still retries local unsubscribe before SSO redirect.
+      events.length = 0;
+      failNextGetSub = true;
+      logoutUrl = "/oauth2/sign_out";
+      const retryLogoutRes = await authRef!.logout();
+      expect(retryLogoutRes.error).toBeUndefined();
+      expect(events[0]).toBe("POST /api/auth/logout");
+      expect(events[1]).toBe("local.unsubscribe");
+      expect(events[2]).toContain("redirect:/oauth2/sign_out");
     } finally {
       Object.defineProperty(window, "location", {
         configurable: true,

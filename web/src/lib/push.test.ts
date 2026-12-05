@@ -404,6 +404,38 @@ describe("push helpers", () => {
     ).toBe("absent");
     expect(ownedUnsub).not.toHaveBeenCalled();
 
+    // Failed ownership lookup returns "failed" so AuthProvider retries on next revalidation.
+    expect(
+      await cleanupForeignDevicePushSubscription({
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () => ownedSub,
+            subscribe: vi.fn(),
+          },
+        }),
+        listSubscriptions: async () => ({ error: "server 500" }),
+      }),
+    ).toBe("failed");
+
+    // Stalled server unsubscribe in unsubscribeFromPush still proceeds to local teardown.
+    const stalledLocalUnsub = vi.fn(async () => true);
+    const stalledRes = await unsubscribeFromPush({
+      timeoutMs: 20,
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () =>
+            makeFakeSub({
+              endpoint: "https://push.example.com/sub/stalled",
+              unsubscribe: stalledLocalUnsub,
+            }),
+          subscribe: vi.fn(),
+        },
+      }),
+      postUnsubscribe: () => new Promise<boolean>(() => {}),
+    });
+    expect(stalledRes.ok).toBe(true);
+    expect(stalledLocalUnsub).toHaveBeenCalledTimes(1);
+
     const foreignUnsub = vi.fn(async () => true);
     const foreignSub = makeFakeSub({
       endpoint: "https://push.example.com/sub/foreign",
