@@ -60,14 +60,27 @@ pub fn today_in_tz(tz: Tz) -> NaiveDate {
 /// Resolves the first UTC instant of `date` in `tz` safely across DST transitions.
 ///
 /// - Normal midnight: returns that exact instant.
-/// - Ambiguous midnight (fall-back fold): returns the earlier occurrence.
+/// - Ambiguous midnight within `date` (e.g. a `01:00 -> 00:00` fall-back fold):
+///   returns the earlier occurrence.
 /// - Nonexistent midnight (spring-forward gap or skipped date): returns the first
 ///   valid instant immediately following the gap.
+/// - Midnight-crossing rollback (e.g. `America/Goose_Bay` on `2009-11-01`, where
+///   `00:01` rolled back into `2009-10-31` and split both dates into non-contiguous
+///   intervals): returns `None` so callers never misclassify instants across a
+///   single half-open range.
 pub fn start_of_day_in_tz(date: NaiveDate, tz: Tz) -> Option<DateTime<Utc>> {
     let midnight = date.and_hms_opt(0, 0, 0)?;
     match tz.from_local_datetime(&midnight) {
         LocalResult::Single(dt) => Some(dt.with_timezone(&Utc)),
-        LocalResult::Ambiguous(earliest, _) => Some(earliest.with_timezone(&Utc)),
+        LocalResult::Ambiguous(earliest, latest) => {
+            let before_latest = latest
+                .with_timezone(&Utc)
+                .checked_sub_signed(chrono::Duration::seconds(1))?;
+            if before_latest.with_timezone(&tz).date_naive() < date {
+                return None;
+            }
+            Some(earliest.with_timezone(&Utc))
+        }
         LocalResult::None => chrono_tz::GapInfo::new(&midnight, &tz)
             .and_then(|gap| gap.end)
             .map(|dt| dt.with_timezone(&Utc)),
@@ -76,7 +89,9 @@ pub fn start_of_day_in_tz(date: NaiveDate, tz: Tz) -> Option<DateTime<Utc>> {
 
 /// Computes the half-open UTC bounds `[start_utc, end_utc)` for `date` in `tz`.
 ///
-/// Returns `None` only when `date` or its following calendar date cannot be represented.
+/// Returns `None` when `date` or its following calendar date cannot be represented
+/// as a single contiguous UTC interval (for example `NaiveDate::MAX` or a date split
+/// by a midnight-crossing clock rollback).
 pub fn civil_day_bounds(date: NaiveDate, tz: Tz) -> Option<CivilDayBounds> {
     let start_utc = start_of_day_in_tz(date, tz)?;
     let next_date = date.succ_opt()?;
@@ -216,5 +231,38 @@ mod tests {
 
         // NaiveDate::MAX has no successor, so civil_day_bounds returns None instead of panicking.
         assert!(civil_day_bounds(NaiveDate::MAX, chrono_tz::UTC).is_none());
+    }
+
+    #[test]
+    fn rejects_non_contiguous_dates_split_by_midnight_crossing_rollback() {
+        // In America/Goose_Bay on 2009-11-01, the clock rolled back at 00:01 ADT -> 23:01 AST
+        // on 2009-10-31, splitting both 2009-10-31 and 2009-11-01 into two disjoint intervals.
+        let goose_bay = chrono_tz::America::Goose_Bay;
+        assert_eq!(
+            date_in_tz(utc(2009, 11, 1, 3, 0, 30), goose_bay),
+            NaiveDate::from_ymd_opt(2009, 11, 1).unwrap()
+        );
+        assert_eq!(
+            date_in_tz(utc(2009, 11, 1, 3, 30, 0), goose_bay),
+            NaiveDate::from_ymd_opt(2009, 10, 31).unwrap()
+        );
+        assert_eq!(
+            date_in_tz(utc(2009, 11, 1, 4, 0, 0), goose_bay),
+            NaiveDate::from_ymd_opt(2009, 11, 1).unwrap()
+        );
+
+        assert!(
+            civil_day_bounds(NaiveDate::from_ymd_opt(2009, 10, 31).unwrap(), goose_bay).is_none()
+        );
+        assert!(
+            civil_day_bounds(NaiveDate::from_ymd_opt(2009, 11, 1).unwrap(), goose_bay).is_none()
+        );
+        // Adjacent unaffected dates still produce valid bounds.
+        assert!(
+            civil_day_bounds(NaiveDate::from_ymd_opt(2009, 10, 30).unwrap(), goose_bay).is_some()
+        );
+        assert!(
+            civil_day_bounds(NaiveDate::from_ymd_opt(2009, 11, 2).unwrap(), goose_bay).is_some()
+        );
     }
 }
