@@ -19,7 +19,12 @@ migration: ## Create a new UTC timestamped SQL migration (NAME=add_items)
 	@test -n "$${NAME}" || { echo "Usage: make migration NAME=add_items" >&2; exit 1; }
 	@case "$${NAME}" in ''|[!a-z]*|*[!a-z0-9_]*) echo "Error: NAME must start with a lowercase letter and contain only [a-z0-9_]." >&2; exit 1;; esac
 	@mkdir -p migrations
-	@ts="$$(date -u +%Y%m%d%H%M%S)"; file="migrations/$${ts}_$${NAME}.sql"; (set -C; : > "$$file") || { echo "Error: $$file already exists" >&2; exit 1; }; echo "created $$file"
+	@ts="$$(date -u +%Y%m%d%H%M%S)"; \
+	  set -- migrations/"$${ts}"_*.sql; \
+	  if [ -e "$$1" ]; then echo "Error: a migration for timestamp $${ts} already exists ($$1); retry in 1s" >&2; exit 1; fi; \
+	  file="migrations/$${ts}_$${NAME}.sql"; \
+	  (set -C; : > "$$file") || { echo "Error: $$file already exists" >&2; exit 1; }; \
+	  echo "created $$file"
 
 setup: ## First run after cloning: frontend deps, .env, and an initial frontend build
 	cd web && bun install --frozen-lockfile

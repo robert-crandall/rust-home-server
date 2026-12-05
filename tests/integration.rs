@@ -46,6 +46,10 @@ fn bun_lockfile_uses_default_registry_resolution() {
 
 #[test]
 fn migrations_use_utc_timestamp_prefixes() {
+    // Older downstream apps that already applied sequential `000N_` migrations
+    // before switching to timestamps list those frozen filenames here.
+    const LEGACY_SEQUENTIAL_MIGRATIONS: &[&str] = &[];
+
     let dir = repo_root().join("migrations");
     let mut files: Vec<String> = std::fs::read_dir(&dir)
         .expect("read migrations/")
@@ -61,14 +65,26 @@ fn migrations_use_utc_timestamp_prefixes() {
     files.sort();
     assert!(!files.is_empty(), "expected at least one SQL migration");
 
+    let mut seen_versions = std::collections::BTreeMap::<i64, String>::new();
     for name in files {
-        let (ts, rest) = name
+        let (prefix, rest) = name
             .split_once('_')
             .unwrap_or_else(|| panic!("migration {name} must use YYYYMMDDHHMMSS_<snake_case>.sql"));
+        let version: i64 = prefix
+            .parse()
+            .unwrap_or_else(|_| panic!("migration {name} must have a numeric version prefix"));
+        if let Some(prev) = seen_versions.insert(version, name.clone()) {
+            panic!("duplicate migration version {version}: {prev} and {name}");
+        }
+
+        if LEGACY_SEQUENTIAL_MIGRATIONS.contains(&name.as_str()) {
+            continue;
+        }
+
         assert!(
-            ts.len() == 14
-                && ts.bytes().all(|b| b.is_ascii_digit())
-                && chrono::NaiveDateTime::parse_from_str(ts, "%Y%m%d%H%M%S").is_ok(),
+            prefix.len() == 14
+                && prefix.bytes().all(|b| b.is_ascii_digit())
+                && chrono::NaiveDateTime::parse_from_str(prefix, "%Y%m%d%H%M%S").is_ok(),
             "migration {name} must start with a valid 14-digit UTC timestamp (YYYYMMDDHHMMSS), not sequential numbers; run `make migration NAME=<snake_case>`"
         );
         let stem = rest.strip_suffix(".sql").expect("filtered to .sql");
@@ -131,6 +147,31 @@ fn make_migration_creates_valid_timestamped_file_and_rejects_invalid_names() {
     assert!(chrono::NaiveDateTime::parse_from_str(ts, "%Y%m%d%H%M%S").is_ok());
     assert_eq!(rest, "add_sample_items.sql");
     assert!(temp.path().join(rel_path).is_file());
+
+    // Pre-seed adjacent UTC seconds so a different NAME collides deterministically
+    // even if the wall clock crosses a second boundary between commands.
+    let now = chrono::Utc::now();
+    for offset in 0..=3 {
+        let colliding_ts = (now + chrono::Duration::seconds(offset))
+            .format("%Y%m%d%H%M%S")
+            .to_string();
+        let colliding_path = temp
+            .path()
+            .join(format!("migrations/{colliding_ts}_existing_other.sql"));
+        std::fs::write(&colliding_path, "").expect("seed colliding timestamp file");
+    }
+    let collide = std::process::Command::new("make")
+        .arg("-f")
+        .arg(&makefile)
+        .arg("migration")
+        .arg("NAME=different_name_same_second")
+        .current_dir(temp.path())
+        .output()
+        .expect("run colliding make migration");
+    assert!(
+        !collide.status.success(),
+        "expected make migration to reject duplicate timestamp version even with a different NAME"
+    );
 }
 
 #[test]

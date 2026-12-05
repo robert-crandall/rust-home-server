@@ -80,7 +80,7 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
 ## Database Migrations (`migrations/`)
 
 - Always prefix new SQL migrations with a 14-digit UTC timestamp (`YYYYMMDDHHMMSS_<snake_case>.sql`, created via `make migration NAME=<snake_case>`). Never use sequential `0001_`/`0004_` prefixes, which collide in `_sqlx_migrations` when syncing template migrations into downstream apps.
-- Never rename or edit a migration that has already run against a database (`sqlx::migrate!` verifies both version and SHA-384 checksum). When syncing template updates into an older downstream app that already applied `0001`..`0003`, keep those existing files untouched and only pull newly added timestamped migrations.
+- Never rename or edit a migration that has already run against a database (`sqlx::migrate!` verifies both version and SHA-384 checksum). When syncing template updates into an older downstream app that still has sequential `000N_` files, compare template migrations by schema/content: keep already-applied files untouched (listing them in `LEGACY_SEQUENTIAL_MIGRATIONS` in `tests/integration.rs`), skip any timestamped template migration whose SQL was already applied under an earlier filename, and pull only template migrations the app does not have yet.
 
 ## Commands
 
