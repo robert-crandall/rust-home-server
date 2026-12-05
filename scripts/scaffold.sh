@@ -202,10 +202,11 @@ fi
 
 if [[ "$SKIP_LOCKFILE" != "1" ]]; then
   echo "Generating standalone Cargo.lock..."
-  # Seed from the workspace Cargo.lock so third-party crates stay on tested,
-  # cooldown-vetted versions while Cargo updates only the app & rust-home-server entries.
-  if [[ -f "${REPO_ROOT}/Cargo.lock" ]]; then
-    cp "${REPO_ROOT}/Cargo.lock" "${STAGING}/Cargo.lock"
+  # Seed from HEAD:Cargo.lock so third-party crates stay on tested,
+  # cooldown-vetted versions matching the archived template while Cargo updates
+  # only the app & rust-home-server entries.
+  if git -C "$REPO_ROOT" cat-file -e HEAD:Cargo.lock 2>/dev/null; then
+    git -C "$REPO_ROOT" show HEAD:Cargo.lock > "${STAGING}/Cargo.lock"
   fi
   cargo fetch --manifest-path "${STAGING}/Cargo.toml"
 fi
