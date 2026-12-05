@@ -409,18 +409,29 @@ describe("push helpers", () => {
       endpoint: "https://push.example.com/sub/foreign",
       unsubscribe: foreignUnsub,
     });
+    const replacementUnsub = vi.fn(async () => true);
+    const replacementSub = makeFakeSub({
+      endpoint: "https://push.example.com/sub/replacement",
+      unsubscribe: replacementUnsub,
+    });
+    let currentBrowserSub: BrowserPushSubscriptionLike = foreignSub;
     expect(
       await cleanupForeignDevicePushSubscription({
         getRegistration: async () => ({
           pushManager: {
-            getSubscription: async () => foreignSub,
+            getSubscription: async () => currentBrowserSub,
             subscribe: vi.fn(),
           },
         }),
-        listSubscriptions: async () => ({ subscriptions: [] }),
+        listSubscriptions: async () => {
+          // Simulate another tab rotating to a new user's subscription while listSubscriptions is in flight.
+          currentBrowserSub = replacementSub;
+          return { subscriptions: [] };
+        },
       }),
     ).toBe("invalidated");
     expect(foreignUnsub).toHaveBeenCalledTimes(1);
+    expect(replacementUnsub).not.toHaveBeenCalled();
   });
 
   it("reports browser push capability and iOS Home Screen install requirements", () => {

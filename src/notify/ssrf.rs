@@ -27,6 +27,9 @@ pub fn validate_endpoint(raw: &str) -> Result<Url, String> {
     }
 
     let url = Url::parse(raw).map_err(|_| "endpoint is not a valid URL".to_string())?;
+    if url.as_str().len() > MAX_ENDPOINT_LEN {
+        return Err("endpoint must be a non-empty https URL (max 2048 chars)".to_string());
+    }
     if url.scheme() != "https" {
         return Err("endpoint must be an https URL".to_string());
     }
@@ -286,6 +289,11 @@ mod tests {
                 "expected rejected endpoint: {bad:?}"
             );
         }
+
+        // Canonical percent-encoding expansion beyond MAX_ENDPOINT_LEN is also rejected.
+        let unicode_path = format!("https://push.example.com/{}", "é".repeat(700));
+        assert!(unicode_path.len() <= MAX_ENDPOINT_LEN);
+        assert!(validate_endpoint(&unicode_path).is_err());
     }
 
     #[test]

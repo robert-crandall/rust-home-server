@@ -506,6 +506,16 @@ enum UpsertTxError {
     Db(sqlx::Error),
 }
 
+impl From<sqlx::Error> for UpsertTxError {
+    fn from(err: sqlx::Error) -> Self {
+        if is_deadlock_error(&err) {
+            Self::Deadlock
+        } else {
+            Self::Db(err)
+        }
+    }
+}
+
 async fn upsert_subscription_once(
     pool: &PgPool,
     user_id: Uuid,
@@ -519,14 +529,7 @@ async fn upsert_subscription_once(
         sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
             .bind(user_id)
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(|err| {
-                if is_deadlock_error(&err) {
-                    UpsertTxError::Deadlock
-                } else {
-                    UpsertTxError::Db(err)
-                }
-            })?;
+            .await?;
 
     if user_locked.is_none() {
         return Err(UpsertTxError::UserNotFound);
@@ -554,14 +557,7 @@ async fn upsert_subscription_once(
     .bind(p256dh)
     .bind(auth)
     .fetch_one(&mut *tx)
-    .await
-    .map_err(|err| {
-        if is_deadlock_error(&err) {
-            UpsertTxError::Deadlock
-        } else {
-            UpsertTxError::Db(err)
-        }
-    })?;
+    .await?;
 
     // Evict excess oldest subscriptions while keeping the newly upserted row.
     // The outer `user_id = $1` fence ensures Postgres READ COMMITTED lock
@@ -581,22 +577,9 @@ async fn upsert_subscription_once(
     .bind(sub_id)
     .bind(MAX_SUBSCRIPTIONS_PER_USER - 1)
     .execute(&mut *tx)
-    .await
-    .map_err(|err| {
-        if is_deadlock_error(&err) {
-            UpsertTxError::Deadlock
-        } else {
-            UpsertTxError::Db(err)
-        }
-    })?;
+    .await?;
 
-    tx.commit().await.map_err(|err| {
-        if is_deadlock_error(&err) {
-            UpsertTxError::Deadlock
-        } else {
-            UpsertTxError::Db(err)
-        }
-    })?;
+    tx.commit().await?;
 
     Ok(sub_id)
 }
