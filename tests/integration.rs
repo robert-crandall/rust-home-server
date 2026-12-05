@@ -45,6 +45,95 @@ fn bun_lockfile_uses_default_registry_resolution() {
 }
 
 #[test]
+fn migrations_use_utc_timestamp_prefixes() {
+    let dir = repo_root().join("migrations");
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read migrations/")
+        .map(|entry| {
+            entry
+                .expect("read migrations entry")
+                .file_name()
+                .into_string()
+                .expect("migration filename is valid UTF-8")
+        })
+        .filter(|name| name.ends_with(".sql"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "expected at least one SQL migration");
+
+    for name in files {
+        let (ts, rest) = name
+            .split_once('_')
+            .unwrap_or_else(|| panic!("migration {name} must use YYYYMMDDHHMMSS_<snake_case>.sql"));
+        assert!(
+            ts.len() == 14
+                && ts.bytes().all(|b| b.is_ascii_digit())
+                && chrono::NaiveDateTime::parse_from_str(ts, "%Y%m%d%H%M%S").is_ok(),
+            "migration {name} must start with a valid 14-digit UTC timestamp (YYYYMMDDHHMMSS), not sequential numbers; run `make migration NAME=<snake_case>`"
+        );
+        let stem = rest.strip_suffix(".sql").expect("filtered to .sql");
+        assert!(
+            !stem.is_empty()
+                && stem.as_bytes()[0].is_ascii_lowercase()
+                && stem
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+            "migration {name} description must be lowercase snake_case starting with [a-z]"
+        );
+    }
+}
+
+#[test]
+fn make_migration_creates_valid_timestamped_file_and_rejects_invalid_names() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let makefile = repo_root().join("Makefile");
+
+    for bad in ["", "BadName", "123_start", "bad-dash", "../escape"] {
+        let output = std::process::Command::new("make")
+            .arg("-f")
+            .arg(&makefile)
+            .arg("migration")
+            .arg(format!("NAME={bad}"))
+            .current_dir(temp.path())
+            .output()
+            .expect("run make migration");
+        assert!(
+            !output.status.success(),
+            "expected make migration NAME={bad:?} to fail"
+        );
+    }
+
+    let output = std::process::Command::new("make")
+        .arg("-f")
+        .arg(&makefile)
+        .arg("migration")
+        .arg("NAME=add_sample_items")
+        .current_dir(temp.path())
+        .output()
+        .expect("run make migration");
+    assert!(
+        output.status.success(),
+        "make migration failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let rel_path = stdout
+        .trim()
+        .strip_prefix("created ")
+        .expect("stdout starts with 'created '");
+    let file_name = rel_path
+        .strip_prefix("migrations/")
+        .expect("file created under migrations/");
+    let (ts, rest) = file_name
+        .split_once('_')
+        .expect("timestamp prefix separator");
+    assert_eq!(ts.len(), 14);
+    assert!(chrono::NaiveDateTime::parse_from_str(ts, "%Y%m%d%H%M%S").is_ok());
+    assert_eq!(rest, "add_sample_items.sql");
+    assert!(temp.path().join(rel_path).is_file());
+}
+
+#[test]
 fn built_spa_includes_compiled_daisyui_themes() {
     let build_dir = repo_root().join("web/build");
     let index_html =
