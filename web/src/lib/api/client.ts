@@ -77,3 +77,4 @@ export type ApiToken = components["schemas"]["ApiToken"];
 export type CreatedApiToken = components["schemas"]["CreatedApiToken"];
 export type LoginRequest = components["schemas"]["LoginRequest"];
 export type RegisterRequest = components["schemas"]["RegisterRequest"];
+export type UpdateMeRequest = components["schemas"]["UpdateMeRequest"];

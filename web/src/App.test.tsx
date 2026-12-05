@@ -49,6 +49,21 @@ describe("Rust Home Server SPA foundation", () => {
   let pendingTokenLoad: ((res: Response) => void) | null;
   let dropCreatedTokenResponse: boolean;
   let failLogoutStatus: boolean;
+  let profileUpdateSeq: number;
+  let pendingGetMe: ((res: Response) => void) | null;
+  let holdNextGetMe: boolean;
+  let patchMePayloads: Array<{
+    timezone?: string | null;
+    name?: string | null;
+    expectedUpdatedAt?: string | null;
+  }>;
+  let patchMeHandler:
+    | ((body: {
+        timezone?: string | null;
+        name?: string | null;
+        expectedUpdatedAt?: string | null;
+      }) => Response | Promise<Response>)
+    | null;
   let dispose: (() => void) | undefined;
 
   beforeEach(() => {
@@ -66,6 +81,11 @@ describe("Rust Home Server SPA foundation", () => {
     pendingTokenLoad = null;
     dropCreatedTokenResponse = false;
     failLogoutStatus = false;
+    profileUpdateSeq = 0;
+    pendingGetMe = null;
+    holdNextGetMe = false;
+    patchMePayloads = [];
+    patchMeHandler = null;
 
     let currentTheme: "system" | "light" | "dark" = "system";
     window.appTheme = {
@@ -105,12 +125,47 @@ describe("Rust Home Server SPA foundation", () => {
       }
 
       if (url.pathname === "/api/auth/me" && method === "GET") {
+        if (holdNextGetMe) {
+          holdNextGetMe = false;
+          return new Promise<Response>((resolve) => {
+            pendingGetMe = resolve;
+          });
+        }
         if (simulateEdgeRedirect) {
           return new Response(null, { status: 302, headers: { Location: "/oauth2/start" } });
         }
         if (!currentUser) {
           return jsonResponse({ error: "authentication required" }, 401);
         }
+        return jsonResponse(currentUser);
+      }
+
+      if (url.pathname === "/api/auth/me" && method === "PATCH") {
+        const body = (await req.json()) as {
+          timezone?: string | null;
+          name?: string | null;
+          expectedUpdatedAt?: string | null;
+        };
+        patchMePayloads.push(body);
+        if (patchMeHandler) {
+          return await patchMeHandler(body);
+        }
+        if (!currentUser) {
+          return jsonResponse({ error: "authentication required" }, 401);
+        }
+        if (body.expectedUpdatedAt && currentUser.updatedAt !== body.expectedUpdatedAt) {
+          return jsonResponse(
+            { error: "profile was updated elsewhere; refresh and try again" },
+            409,
+          );
+        }
+        profileUpdateSeq += 1;
+        currentUser = {
+          ...currentUser,
+          timezone: body.timezone ?? currentUser.timezone,
+          name: body.name ?? currentUser.name,
+          updatedAt: `2026-04-20T00:00:00.${String(profileUpdateSeq).padStart(6, "0")}Z`,
+        };
         return jsonResponse(currentUser);
       }
 
@@ -126,7 +181,9 @@ describe("Rust Home Server SPA foundation", () => {
           id: "00000000-0000-0000-0000-000000000001",
           email: body.email.toLowerCase(),
           name: "Leo",
+          timezone: "UTC",
           createdAt: "2026-04-20T00:00:00Z",
+          updatedAt: "2026-04-20T00:00:00.000000Z",
         };
         return jsonResponse(currentUser);
       }
@@ -141,7 +198,9 @@ describe("Rust Home Server SPA foundation", () => {
           id: "00000000-0000-0000-0000-000000000002",
           email: body.email.toLowerCase(),
           name: body.name ?? "",
+          timezone: "UTC",
           createdAt: "2026-04-20T00:00:00Z",
+          updatedAt: "2026-04-20T00:00:00.000000Z",
         };
         return jsonResponse(currentUser, 201);
       }
@@ -284,7 +343,9 @@ describe("Rust Home Server SPA foundation", () => {
       id: "00000000-0000-0000-0000-000000000001",
       email: "leo@example.com",
       name: "Leo",
+      timezone: "UTC",
       createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
     };
 
     const host = document.createElement("div");
@@ -565,7 +626,9 @@ describe("Rust Home Server SPA foundation", () => {
       id: "00000000-0000-0000-0000-000000000001",
       email: "leo@example.com",
       name: "Leo",
+      timezone: "UTC",
       createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
     };
     const initialToken: ApiToken = {
       id: "00000000-0000-0000-0000-000000000077",
@@ -688,7 +751,9 @@ describe("Rust Home Server SPA foundation", () => {
       id: "00000000-0000-0000-0000-000000000003",
       email: "cf@example.com",
       name: "cf",
+      timezone: "UTC",
       createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
     };
     logoutUrl = "/cdn-cgi/access/logout";
     const assignSpy = vi.fn();
@@ -744,7 +809,9 @@ describe("Rust Home Server SPA foundation", () => {
       id: "00000000-0000-0000-0000-000000000004",
       email: "lan@example.com",
       name: "lan",
+      timezone: "UTC",
       createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
     };
     logoutUrl = "/oauth2/sign_out";
     const assignSpy = vi.fn();
@@ -803,8 +870,10 @@ describe("Rust Home Server SPA foundation", () => {
       id: "00000000-0000-0000-0000-000000000010",
       email: "robert@example.com",
       name: "Robert Crandall",
+      timezone: "UTC",
       avatarUrl: "/api/users/00000000-0000-0000-0000-000000000010/avatar?v=42",
       createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
     };
 
     const host = document.createElement("div");
@@ -835,8 +904,10 @@ describe("Rust Home Server SPA foundation", () => {
       id: "00000000-0000-0000-0000-000000000011",
       email: "alex@example.com",
       name: "Alex Rivera",
+      timezone: "UTC",
       avatarUrl: null,
       createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
     };
 
     const host2 = document.createElement("div");
@@ -962,6 +1033,390 @@ describe("Rust Home Server SPA foundation", () => {
         configurable: true,
         value: originalMatchMedia,
       });
+    }
+  });
+
+  it("updates timezone from the Settings account card, supports optimistic Undo, and reverts on server error", async () => {
+    currentUser = {
+      id: "00000000-0000-0000-0000-000000000020",
+      email: "tz@example.com",
+      name: "TZ User",
+      timezone: "UTC",
+      createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
+    };
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    await waitFor(() => {
+      expect(host.querySelector('button[aria-label="Account settings for TZ User"]')).not.toBeNull();
+    });
+
+    (host.querySelector('button[aria-label="Account settings for TZ User"]') as HTMLButtonElement).click();
+
+    let select!: HTMLSelectElement;
+    await waitFor(() => {
+      select = host.querySelector("#account-timezone") as HTMLSelectElement;
+      expect(select).not.toBeNull();
+      expect(select.value).toBe("UTC");
+    });
+
+    // 1. Change timezone -> PATCH /api/auth/me + localStorage snapshot + Undo toast
+    select.value = "America/Los_Angeles";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await waitFor(() => {
+      expect(select.value).toBe("America/Los_Angeles");
+      expect(host.textContent).toContain("Timezone set to America/Los_Angeles");
+    });
+    expect(patchMePayloads[0]).toEqual({ timezone: "America/Los_Angeles" });
+
+    const savedSnapshot = JSON.parse(
+      localStorage.getItem("rust-home-server:auth:v1") ?? "{}",
+    ) as { user?: User };
+    expect(savedSnapshot.user?.timezone).toBe("America/Los_Angeles");
+
+    // 2. Clicking Undo sends verbatim updatedAt as expectedUpdatedAt and restores UTC.
+    const undoBtn = Array.from(host.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Undo",
+    );
+    expect(undoBtn).toBeDefined();
+    undoBtn!.click();
+
+    await waitFor(() => {
+      expect(select.value).toBe("UTC");
+    });
+    expect(patchMePayloads[1]).toEqual({
+      timezone: "UTC",
+      expectedUpdatedAt: "2026-04-20T00:00:00.000001Z",
+    });
+
+    // 3. Failed PATCH reverts <select> and renders an inline error alert.
+    patchMeHandler = () => jsonResponse({ error: "unknown IANA timezone" }, 400);
+    select.value = "Europe/Paris";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await waitFor(() => {
+      expect(host.textContent).toContain("unknown IANA timezone");
+      expect(select.value).toBe("UTC");
+    });
+
+    // 4. Stale Undo 409 Conflict (even on ABA return to Europe/Paris) shows undo error.
+    patchMeHandler = null;
+    select.value = "Europe/Paris";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await waitFor(() => {
+      expect(select.value).toBe("Europe/Paris");
+      expect(host.textContent).toContain("Timezone set to Europe/Paris");
+    });
+
+    // Simulate another tab/MCP changing Europe/Paris -> Asia/Tokyo -> Europe/Paris (new updatedAt).
+    currentUser = {
+      ...currentUser!,
+      timezone: "Europe/Paris",
+      updatedAt: "2026-04-20T00:00:01.000000Z",
+    };
+    const staleUndoBtn = Array.from(host.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Undo",
+    );
+    expect(staleUndoBtn).toBeDefined();
+    staleUndoBtn!.click();
+
+    await waitFor(() => {
+      expect(host.textContent).toContain("Could not undo:");
+    });
+    expect(currentUser.timezone).toBe("Europe/Paris");
+  });
+
+  it("ignores late PATCH response after sign-out and prevents stale bootstrap from clobbering a newer PATCH", async () => {
+    currentUser = {
+      id: "00000000-0000-0000-0000-000000000021",
+      email: "race@example.com",
+      name: "Race User",
+      timezone: "UTC",
+      createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
+    };
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    await waitFor(() => {
+      expect(host.querySelector('button[aria-label="Account settings for Race User"]')).not.toBeNull();
+    });
+    (host.querySelector('button[aria-label="Account settings for Race User"]') as HTMLButtonElement).click();
+
+    let select!: HTMLSelectElement;
+    await waitFor(() => {
+      select = host.querySelector("#account-timezone") as HTMLSelectElement;
+      expect(select).not.toBeNull();
+    });
+
+    // 1. Trigger a bootstrap GET /api/auth/me (via online event) that captures the old UTC profile,
+    // complete PATCH to Europe/Berlin while that GET is still pending, then release the stale GET.
+    const staleBootstrapUser = { ...currentUser };
+    holdNextGetMe = true;
+    window.dispatchEvent(new Event("online"));
+    await waitFor(() => {
+      expect(pendingGetMe).not.toBeNull();
+    });
+
+    select.value = "Europe/Berlin";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    await waitFor(() => {
+      expect(select.value).toBe("Europe/Berlin");
+    });
+
+    pendingGetMe!(jsonResponse(staleBootstrapUser));
+    pendingGetMe = null;
+    await new Promise((r) => setTimeout(r, 25));
+    flush();
+    expect(select.value).toBe("Europe/Berlin");
+    const snapAfterBootstrap = JSON.parse(
+      localStorage.getItem("rust-home-server:auth:v1") ?? "{}",
+    ) as { user?: User };
+    expect(snapAfterBootstrap.user?.timezone).toBe("Europe/Berlin");
+
+    // 2. Start PATCH while signed in, confirm control disables while in flight, then sign out
+    // before PATCH resolves; resolving the old PATCH must NOT restore a signed-out session.
+    let resolvePatch!: (resp: Response) => void;
+    patchMeHandler = () =>
+      new Promise<Response>((resolve) => {
+        resolvePatch = resolve;
+      });
+
+    select.value = "Asia/Tokyo";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    expect(select.disabled).toBe(true);
+
+    const signOutBtn = Array.from(host.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Sign out",
+    )!;
+    signOutBtn.click();
+
+    await waitFor(() => {
+      expect(host.querySelector("h1")?.textContent).toBe("Sign in");
+    });
+
+    resolvePatch(
+      jsonResponse({
+        id: "00000000-0000-0000-0000-000000000021",
+        email: "race@example.com",
+        name: "Race User",
+        timezone: "Asia/Tokyo",
+        createdAt: "2026-04-20T00:00:00Z",
+        updatedAt: "2026-04-20T00:00:02.000000Z",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    flush();
+    expect(host.querySelector("h1")?.textContent).toBe("Sign in");
+    expect(localStorage.getItem("rust-home-server:auth:v1")).toBeNull();
+  });
+
+  it("supports Use browser timezone button and falls back cleanly when Intl.supportedValuesOf is unavailable", async () => {
+    const intlObj = Intl as unknown as {
+      supportedValuesOf?: (key: string) => string[];
+    };
+    const originalSupportedValuesOf = intlObj.supportedValuesOf;
+    const originalDateTimeFormat = Intl.DateTimeFormat;
+    intlObj.supportedValuesOf = () => {
+      throw new Error("unsupported");
+    };
+    vi.spyOn(Intl, "DateTimeFormat").mockImplementation(
+      () =>
+        ({
+          resolvedOptions: () => ({ timeZone: "America/Denver" }),
+        }) as Intl.DateTimeFormat,
+    );
+
+    try {
+      currentUser = {
+        id: "00000000-0000-0000-0000-000000000022",
+        email: "browser@example.com",
+        name: "Browser User",
+        timezone: "UTC",
+        createdAt: "2026-04-20T00:00:00Z",
+        updatedAt: "2026-04-20T00:00:00.000000Z",
+      };
+
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      dispose = render(() => <App />, host);
+
+      await waitFor(() => {
+        expect(host.querySelector('button[aria-label="Account settings for Browser User"]')).not.toBeNull();
+      });
+      (host.querySelector('button[aria-label="Account settings for Browser User"]') as HTMLButtonElement).click();
+
+      let useBrowserBtn: HTMLButtonElement | undefined;
+      await waitFor(() => {
+        const select = host.querySelector("#account-timezone") as HTMLSelectElement | null;
+        expect(select).not.toBeNull();
+        const optionValues = Array.from(select!.options).map((o) => o.value);
+        expect(optionValues).toEqual(["America/Denver", "UTC"]);
+        useBrowserBtn = Array.from(host.querySelectorAll("button")).find(
+          (btn) => btn.textContent?.trim() === "Use America/Denver",
+        );
+        expect(useBrowserBtn).toBeDefined();
+      });
+
+      useBrowserBtn!.click();
+      await waitFor(() => {
+        const select = host.querySelector("#account-timezone") as HTMLSelectElement;
+        expect(select.value).toBe("America/Denver");
+        const remainingBtn = Array.from(host.querySelectorAll("button")).find(
+          (btn) => btn.textContent?.trim() === "Use America/Denver",
+        );
+        expect(remainingBtn).toBeUndefined();
+      });
+    } finally {
+      intlObj.supportedValuesOf = originalSupportedValuesOf;
+      Intl.DateTimeFormat = originalDateTimeFormat;
+    }
+  });
+
+  it("syncs cross-tab profile broadcasts by microsecond updatedAt without breaking bootstrap verification or Undo isolation", async () => {
+    const userId = "00000000-0000-0000-0000-000000000023";
+    const baseUser: User = {
+      id: userId,
+      email: "sync@example.com",
+      name: "Sync User",
+      timezone: "UTC",
+      createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000010Z",
+    };
+    currentUser = baseUser;
+    localStorage.setItem(
+      "rust-home-server:auth:v1",
+      JSON.stringify({
+        user: baseUser,
+        registrationOpen: false,
+        cloudflareAccessEnabled: false,
+        forwardAuthEnabled: false,
+      }),
+    );
+
+    // Hold initial bootstrap GET /api/auth/me while a newer profile arrives over BroadcastChannel.
+    holdNextGetMe = true;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    await waitFor(() => {
+      expect(pendingGetMe).not.toBeNull();
+      expect(host.querySelector('button[aria-label="Account settings for Sync User"]')).not.toBeNull();
+    });
+    (host.querySelector('button[aria-label="Account settings for Sync User"]') as HTMLButtonElement).click();
+
+    let select!: HTMLSelectElement;
+    await waitFor(() => {
+      select = host.querySelector("#account-timezone") as HTMLSelectElement;
+      expect(select).not.toBeNull();
+      expect(select.value).toBe("UTC");
+    });
+
+    const peerChannel = new BroadcastChannel("rust-home-server:auth");
+    try {
+      // 1. Different-user broadcast is ignored.
+      peerChannel.postMessage({
+        type: "user",
+        user: { ...baseUser, id: "00000000-0000-0000-0000-000000000099", timezone: "Asia/Tokyo" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      flush();
+      expect(select.value).toBe("UTC");
+
+      // 2. Older microsecond broadcast (same millisecond) is ignored.
+      peerChannel.postMessage({
+        type: "user",
+        user: { ...baseUser, timezone: "Asia/Tokyo", updatedAt: "2026-04-20T00:00:00.000009Z" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      flush();
+      expect(select.value).toBe("UTC");
+
+      // 3. Newer microsecond broadcast applies during pending bootstrap; releasing stale GET
+      // must keep the newer timezone instead of reverting to UTC.
+      const newerBroadcastUser: User = {
+        ...baseUser,
+        timezone: "Europe/Paris",
+        updatedAt: "2026-04-20T00:00:00.000011Z",
+      };
+      peerChannel.postMessage({ type: "user", user: newerBroadcastUser });
+      await waitFor(() => {
+        expect(select.value).toBe("Europe/Paris");
+      });
+
+      pendingGetMe!(jsonResponse(baseUser));
+      pendingGetMe = null;
+      await new Promise((r) => setTimeout(r, 20));
+      flush();
+      expect(select.value).toBe("Europe/Paris");
+
+      // 4. Start a PATCH to America/Chicago (receipt T1), then receive a newer tab B broadcast (T2, Asia/Tokyo)
+      // before our PATCH resolves. Local state must stay Asia/Tokyo, and clicking Undo must send T1 (getting 409).
+      let resolvePatch!: (resp: Response) => void;
+      patchMeHandler = () =>
+        new Promise<Response>((resolve) => {
+          resolvePatch = resolve;
+        });
+
+      select.value = "America/Chicago";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      flush();
+
+      const tabBUser: User = {
+        ...baseUser,
+        timezone: "Asia/Tokyo",
+        updatedAt: "2026-04-20T00:00:00.000030Z",
+      };
+      currentUser = tabBUser;
+      peerChannel.postMessage({ type: "user", user: tabBUser });
+      await waitFor(() => {
+        expect(select.value).toBe("Asia/Tokyo");
+      });
+
+      patchMeHandler = null;
+      resolvePatch(
+        jsonResponse({
+          ...baseUser,
+          timezone: "America/Chicago",
+          updatedAt: "2026-04-20T00:00:00.000020Z",
+        }),
+      );
+
+      let undoBtn: HTMLButtonElement | undefined;
+      await waitFor(() => {
+        undoBtn = Array.from(host.querySelectorAll("button")).find(
+          (btn) => btn.textContent?.trim() === "Undo",
+        );
+        expect(undoBtn).toBeDefined();
+      });
+      // Displayed state stayed on tab B's newer Asia/Tokyo.
+      expect(select.value).toBe("Asia/Tokyo");
+
+      // Undo sends this tab's older receipt (000020Z) and gets 409 without clobbering tab B.
+      undoBtn!.click();
+      await waitFor(() => {
+        expect(host.textContent).toContain("Could not undo:");
+      });
+      expect(patchMePayloads[patchMePayloads.length - 1]).toEqual({
+        timezone: "Europe/Paris",
+        expectedUpdatedAt: "2026-04-20T00:00:00.000020Z",
+      });
+      expect(currentUser.timezone).toBe("Asia/Tokyo");
+    } finally {
+      peerChannel.close();
     }
   });
 });

@@ -11,6 +11,7 @@ import {
   isCloudflareAccessRedirect,
   type LoginRequest,
   type RegisterRequest,
+  type UpdateMeRequest,
   type User,
 } from "./api/client";
 import { clearUserReadCache, deleteUserOfflineDatabase } from "./offline/storage";
@@ -37,8 +38,16 @@ function readAuthSnapshot(): AuthSnapshot | null {
       typeof parsed.user.id === "string" &&
       typeof parsed.user.email === "string"
     ) {
+      const timezone =
+        typeof parsed.user.timezone === "string" && parsed.user.timezone.trim()
+          ? parsed.user.timezone
+          : "UTC";
+      const updatedAt =
+        typeof parsed.user.updatedAt === "string" && parsed.user.updatedAt.trim()
+          ? parsed.user.updatedAt
+          : parsed.user.createdAt ?? "";
       return {
-        user: parsed.user,
+        user: { ...parsed.user, timezone, updatedAt },
         registrationOpen: Boolean(parsed.registrationOpen),
         cloudflareAccessEnabled: Boolean(parsed.cloudflareAccessEnabled),
         forwardAuthEnabled: Boolean(parsed.forwardAuthEnabled),
@@ -77,6 +86,25 @@ function requestPersistentStorage(): void {
   }
 }
 
+function parseIsoMicros(raw: string | undefined): [number, number] | null {
+  if (!raw) return null;
+  const ms = Date.parse(raw);
+  if (Number.isNaN(ms)) return null;
+  const fracMatch = /\.(\d+)/.exec(raw);
+  const subMsMicros = fracMatch
+    ? Number(fracMatch[1].padEnd(6, "0").slice(3, 6))
+    : 0;
+  return [ms, subMsMicros];
+}
+
+function isNewerOrEqualProfile(incoming: User, current: User): boolean {
+  const inc = parseIsoMicros(incoming.updatedAt);
+  const cur = parseIsoMicros(current.updatedAt);
+  if (!inc || !cur) return true;
+  if (inc[0] !== cur[0]) return inc[0] > cur[0];
+  return inc[1] >= cur[1];
+}
+
 export interface AuthStore {
   ready: Accessor<boolean>;
   verified: Accessor<boolean>;
@@ -85,9 +113,13 @@ export interface AuthStore {
   cloudflareAccessEnabled: Accessor<boolean>;
   forwardAuthEnabled: Accessor<boolean>;
   cfAccessExpired: Accessor<boolean>;
+  updatingProfile: Accessor<boolean>;
   markCfAccessExpired: () => void;
   markUnauthorized: () => void;
   revalidate: () => Promise<void>;
+  updateProfile: (
+    input: UpdateMeRequest,
+  ) => Promise<{ user?: User; error?: string }>;
   login: (input: LoginRequest) => Promise<{ error?: string }>;
   register: (input: RegisterRequest) => Promise<{ error?: string }>;
   logout: () => Promise<{ error?: string }>;
@@ -111,6 +143,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
     initialSnapshot?.forwardAuthEnabled ?? false,
   );
   const [cfAccessExpired, setCfAccessExpired] = createSignal(false);
+  const [updatingProfile, setUpdatingProfile] = createSignal(false);
 
   // Plain JS mirrors keep async logic independent of Solid 2.0 batched signal reads.
   let currentUser: User | null = initialSnapshot?.user ?? null;
@@ -119,6 +152,8 @@ export function AuthProvider(props: { children: JSX.Element }) {
     initialSnapshot?.cloudflareAccessEnabled ?? false;
   let currentForwardAuthEnabled = initialSnapshot?.forwardAuthEnabled ?? false;
   let authGeneration = 0;
+  let sessionEpoch = 0;
+  let profileMutationActive = false;
   let authChannel: BroadcastChannel | null = null;
 
   function persistIfSignedIn() {
@@ -134,6 +169,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   function applyUser(next: User | null, isServerVerified = false) {
     const prevId = currentUser?.id ?? null;
     if (prevId && next && prevId !== next.id) {
+      sessionEpoch += 1;
       // User switched on a shared device: drop previous read cache only so
       // any unsynced outbox items in the previous user's DB are not destroyed.
       void clearUserReadCache(prevId);
@@ -158,7 +194,10 @@ export function AuthProvider(props: { children: JSX.Element }) {
     persistIfSignedIn();
   }
 
-  function broadcastAuthEvent(type: "logout" | "unauthorized", userId: string | null) {
+  function broadcastAuthEvent(
+    type: "logout" | "unauthorized",
+    userId: string | null,
+  ) {
     try {
       authChannel?.postMessage({ type, userId });
     } catch {
@@ -166,8 +205,17 @@ export function AuthProvider(props: { children: JSX.Element }) {
     }
   }
 
+  function broadcastUserProfile(next: User) {
+    try {
+      authChannel?.postMessage({ type: "user", user: next });
+    } catch {
+      // BroadcastChannel is best-effort.
+    }
+  }
+
   function handleUnauthorized(fromBroadcast = false) {
     authGeneration += 1;
+    sessionEpoch += 1;
     const prevId = currentUser?.id ?? null;
     if (prevId !== null && readAuthSnapshot()?.user.id === prevId) {
       clearAuthSnapshot();
@@ -226,7 +274,13 @@ export function AuthProvider(props: { children: JSX.Element }) {
         setVerified(false);
         setCfAccessExpired(true);
       } else if (data) {
-        applyUser(data, true);
+        const effective =
+          currentUser &&
+          currentUser.id === data.id &&
+          !isNewerOrEqualProfile(data, currentUser)
+            ? currentUser
+            : data;
+        applyUser(effective, true);
       } else if (response?.status === 401) {
         handleUnauthorized(false);
       }
@@ -243,7 +297,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
         authChannel = new BroadcastChannel(AUTH_CHANNEL_NAME);
         authChannel.onmessage = (event: MessageEvent) => {
           const msg = event.data as
-            | { type?: string; userId?: string | null }
+            | { type?: string; userId?: string | null; user?: User }
             | undefined;
           if (msg?.type === "logout" || msg?.type === "unauthorized") {
             if (currentUser && msg.userId === currentUser.id) {
@@ -251,6 +305,18 @@ export function AuthProvider(props: { children: JSX.Element }) {
             } else if (msg.type === "logout" && currentUser) {
               void refreshBootstrap();
             }
+          } else if (
+            msg?.type === "user" &&
+            msg.user &&
+            currentUser &&
+            msg.user.id === currentUser.id &&
+            isNewerOrEqualProfile(msg.user, currentUser)
+          ) {
+            // Sync newer profile updates from sibling tabs without altering
+            // verification, CF-expiry, or in-flight bootstrap session checks.
+            currentUser = msg.user;
+            setUserSignal(msg.user);
+            persistIfSignedIn();
           }
         };
       } catch {
@@ -287,6 +353,62 @@ export function AuthProvider(props: { children: JSX.Element }) {
     };
   });
 
+  async function updateProfile(
+    input: UpdateMeRequest,
+  ): Promise<{ user?: User; error?: string }> {
+    const startedUserId = currentUser?.id ?? null;
+    if (!startedUserId) {
+      return { error: "Not signed in." };
+    }
+    if (profileMutationActive) {
+      return { error: "A profile update is already in progress." };
+    }
+
+    const startedEpoch = sessionEpoch;
+    profileMutationActive = true;
+    setUpdatingProfile(true);
+    try {
+      const { data, error, response } = await api.PATCH("/api/auth/me", {
+        body: input,
+        headers: { "X-Expected-User-Id": startedUserId },
+      });
+      if (sessionEpoch !== startedEpoch || currentUser?.id !== startedUserId) {
+        return { error: "Session changed." };
+      }
+      if (isCloudflareAccessRedirect(response)) {
+        markCfAccessExpired();
+        return { error: "Session expired. Reload to sign in." };
+      }
+      if (response?.status === 401) {
+        handleUnauthorized(false);
+        return { error: error?.error ?? "Session expired. Sign in again." };
+      }
+      if (response?.headers.get("x-user-mismatch") === "1") {
+        void refreshBootstrap();
+        return { error: error?.error ?? "Session changed. Reloading account." };
+      }
+      if (error || !data) {
+        return { error: error?.error ?? "Could not update profile." };
+      }
+      if (data.id !== startedUserId) {
+        void refreshBootstrap();
+        return { error: "Session changed." };
+      }
+      if (!currentUser || isNewerOrEqualProfile(data, currentUser)) {
+        applyUser(data, true);
+        broadcastUserProfile(data);
+      }
+      // Always return this PATCH's own receipt so compensating Undo checks its
+      // exact updatedAt and fails with 409 rather than overwriting a newer edit.
+      return { user: data };
+    } catch {
+      return { error: "Could not reach the server to save your changes." };
+    } finally {
+      profileMutationActive = false;
+      setUpdatingProfile(false);
+    }
+  }
+
   async function login(input: LoginRequest): Promise<{ error?: string }> {
     try {
       const { data, error, response } = await api.POST("/api/auth/login", {
@@ -300,6 +422,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
         return { error: error?.error ?? "Unable to sign in." };
       }
       authGeneration += 1;
+      sessionEpoch += 1;
       applyUser(data, true);
       return {};
     } catch {
@@ -325,6 +448,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
       return { error: "Could not reach the server to create your account." };
     }
     authGeneration += 1;
+    sessionEpoch += 1;
     applyUser(created, true);
     try {
       const appRes = await api.GET("/api/app");
@@ -354,6 +478,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
       return { error: "Could not reach the server to sign out." };
     }
     authGeneration += 1;
+    sessionEpoch += 1;
     clearAuthSnapshot();
     if (signingOutUserId) {
       await deleteUserOfflineDatabase(signingOutUserId);
@@ -399,9 +524,11 @@ export function AuthProvider(props: { children: JSX.Element }) {
     cloudflareAccessEnabled,
     forwardAuthEnabled,
     cfAccessExpired,
+    updatingProfile,
     markCfAccessExpired,
     markUnauthorized,
     revalidate: refreshBootstrap,
+    updateProfile,
     login,
     register,
     logout,

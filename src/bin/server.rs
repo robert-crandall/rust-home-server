@@ -52,6 +52,7 @@ async fn main() -> ExitCode {
         cf_access: cfg.cf_access.map(CfAccessAuth::new),
         forward_auth: cfg.forward_auth.map(ForwardAuth::new),
         household: cfg.household_users_file.map(HouseholdProfiles::new),
+        default_timezone: cfg.default_timezone,
     })
     .fallback(serve_spa);
 

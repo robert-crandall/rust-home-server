@@ -65,7 +65,7 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        patch: operations["update_me"];
         trace?: never;
     };
     "/api/auth/reauth": {
@@ -213,6 +213,17 @@ export interface components {
             name?: string | null;
             password: string;
         };
+        UpdateMeRequest: {
+            /**
+             * Format: date-time
+             * @description Optional optimistic-concurrency precondition for compensating undo:
+             *     when supplied, the update succeeds only if the user's current `updatedAt`
+             *     timestamp matches verbatim (returning `409 Conflict` otherwise).
+             */
+            expectedUpdatedAt?: string | null;
+            name?: string | null;
+            timezone?: string | null;
+        };
         User: {
             avatarUrl?: string | null;
             /** Format: date-time */
@@ -221,6 +232,9 @@ export interface components {
             /** Format: uuid */
             id: string;
             name: string;
+            timezone: string;
+            /** Format: date-time */
+            updatedAt: string;
         };
     };
     responses: never;
@@ -378,6 +392,66 @@ export interface operations {
             };
             /** @description Not signed in */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    update_me: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateMeRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated authenticated user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["User"];
+                };
+            };
+            /** @description Invalid profile update payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Cross-origin browser request rejected */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Display name is managed by household profile, active session user mismatch, or profile changed concurrently */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

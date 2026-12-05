@@ -4,11 +4,13 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HeaderName, SET_COOKIE,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
@@ -22,10 +24,11 @@ use crate::auth::{
     SessionUser, User, build_clear_session_cookie, build_session_cookie, create_session,
     extract_cf_access_jwt, extract_session_cookie, hash_password, normalize_and_validate_email,
     normalize_display_name, random_hex_secret, register_user_with_session, security_middleware,
-    sha256_bytes, validate_password, verify_password,
+    sha256_bytes, validate_password, validate_updated_display_name, verify_password,
 };
-
 use crate::household::HouseholdProfiles;
+use crate::idempotency::{EXPECTED_USER_ID_HEADER, USER_MISMATCH_HEADER};
+use crate::timezone::{Tz, validate_timezone};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -35,6 +38,7 @@ pub struct AppState {
     pub cf_access: Option<CfAccessAuth>,
     pub forward_auth: Option<ForwardAuth>,
     pub household: Option<HouseholdProfiles>,
+    pub default_timezone: Tz,
 }
 
 impl AppState {
@@ -47,6 +51,24 @@ impl AppState {
             Some(household) => household.apply_to_user_async(user).await,
             None => user,
         }
+    }
+
+    pub async fn resolve_provisioning_defaults(
+        &self,
+        email: &str,
+        requested_name: Option<&str>,
+    ) -> Result<(String, &'static str), ApiError> {
+        let profile = match &self.household {
+            Some(household) => household.profile_for_async(email.to_string()).await,
+            None => None,
+        };
+        let household_name = profile.as_ref().and_then(|p| p.name.as_deref());
+        let name = normalize_display_name(requested_name.or(household_name), email)?;
+        let timezone = profile
+            .and_then(|p| p.timezone)
+            .unwrap_or(self.default_timezone)
+            .name();
+        Ok((name, timezone))
     }
 }
 
@@ -161,6 +183,20 @@ pub struct LoginRequest {
     pub password: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMeRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    /// Optional optimistic-concurrency precondition for compensating undo:
+    /// when supplied, the update succeeds only if the user's current `updatedAt`
+    /// timestamp matches verbatim (returning `409 Conflict` otherwise).
+    #[serde(default)]
+    pub expected_updated_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateTokenRequest {
@@ -212,7 +248,7 @@ pub fn build_openapi_router() -> OpenApiRouter<AppState> {
         .routes(routes!(login))
         .routes(routes!(logout))
         .routes(routes!(reauth))
-        .routes(routes!(me))
+        .routes(routes!(me, update_me))
         .routes(routes!(get_user_avatar))
         .routes(routes!(list_tokens, create_token))
         .routes(routes!(delete_token))
@@ -327,19 +363,13 @@ async fn register(
         .as_deref()
         .map(str::trim)
         .filter(|n| !n.is_empty());
-    let household_name = if requested_name.is_none() {
-        match &state.household {
-            Some(h) => h.display_name_for_async(email.clone()).await,
-            None => None,
-        }
-    } else {
-        None
-    };
-    let name = normalize_display_name(requested_name.or(household_name.as_deref()), &email)?;
+    let (name, timezone) = state
+        .resolve_provisioning_defaults(&email, requested_name)
+        .await?;
 
     let password_hash = hash_password(payload.password).await?;
     let (user, raw_session) =
-        register_user_with_session(&state.pool, &email, &password_hash, &name).await?;
+        register_user_with_session(&state.pool, &email, &password_hash, &name, timezone).await?;
     let user = state.hydrate_user(user).await;
 
     let mut headers = HeaderMap::new();
@@ -355,7 +385,9 @@ struct LoginUserRow {
     id: Uuid,
     email: String,
     name: String,
-    created_at: chrono::DateTime<chrono::Utc>,
+    timezone: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
     password_hash: Option<String>,
 }
 
@@ -401,7 +433,7 @@ async fn login(
     }
 
     let row = sqlx::query_as::<_, LoginUserRow>(
-        "SELECT id, email, name, created_at, password_hash
+        "SELECT id, email, name, timezone, created_at, updated_at, password_hash
          FROM users
          WHERE lower(email) = $1",
     )
@@ -424,8 +456,10 @@ async fn login(
         id: row.id,
         email: row.email,
         name: row.name,
+        timezone: row.timezone,
         avatar_url: None,
         created_at: row.created_at,
+        updated_at: row.updated_at,
     };
     let user = state.hydrate_user(user).await;
 
@@ -511,6 +545,105 @@ async fn reauth() -> Response {
 )]
 async fn me(AuthenticatedUser(user): AuthenticatedUser) -> Json<User> {
     Json(user)
+}
+
+#[utoipa::path(
+    patch,
+    path = "/api/auth/me",
+    tag = "auth",
+    security(
+        ("sessionCookie" = []),
+        ("bearerToken" = [])
+    ),
+    request_body = UpdateMeRequest,
+    responses(
+        (status = 200, description = "Updated authenticated user", body = User),
+        (status = 400, description = "Invalid profile update payload", body = ErrorBody),
+        (status = 401, description = "Not signed in", body = ErrorBody),
+        (status = 403, description = "Cross-origin browser request rejected", body = ErrorBody),
+        (status = 409, description = "Display name is managed by household profile, active session user mismatch, or profile changed concurrently", body = ErrorBody)
+    )
+)]
+async fn update_me(
+    State(state): State<AppState>,
+    AuthenticatedUser(user): AuthenticatedUser,
+    req_headers: HeaderMap,
+    Json(payload): Json<UpdateMeRequest>,
+) -> Result<Response, ApiError> {
+    if let Some(expected_header) = req_headers.get(EXPECTED_USER_ID_HEADER) {
+        let expected_id = expected_header
+            .to_str()
+            .ok()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| ApiError::bad_request("invalid X-Expected-User-Id header"))?;
+        if expected_id != user.id {
+            let mut resp =
+                ApiError::conflict("active session does not match expected user").into_response();
+            resp.headers_mut().insert(
+                HeaderName::from_static(USER_MISMATCH_HEADER),
+                HeaderValue::from_static("1"),
+            );
+            return Ok(resp);
+        }
+    }
+
+    if payload.name.is_none() && payload.timezone.is_none() {
+        return Err(ApiError::bad_request(
+            "at least one field to update is required",
+        ));
+    }
+
+    let next_name = match payload.name.as_deref() {
+        Some(raw) => Some(validate_updated_display_name(raw)?),
+        None => None,
+    };
+    let next_timezone = match payload.timezone.as_deref() {
+        Some(raw) => Some(validate_timezone(raw).map_err(ApiError::bad_request)?),
+        None => None,
+    };
+
+    if next_name.is_some()
+        && let Some(household) = &state.household
+        && household
+            .display_name_for_async(user.email.clone())
+            .await
+            .is_some()
+    {
+        return Err(ApiError::conflict(
+            "display name is managed by household profile",
+        ));
+    }
+
+    let updated = sqlx::query_as::<_, User>(
+        "UPDATE users
+         SET name = COALESCE($2, name),
+             timezone = COALESCE($3, timezone),
+             updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
+         WHERE id = $1
+           AND ($4::timestamptz IS NULL OR updated_at = $4)
+         RETURNING id, email, name, timezone, created_at, updated_at",
+    )
+    .bind(user.id)
+    .bind(next_name.as_deref())
+    .bind(next_timezone)
+    .bind(payload.expected_updated_at)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|err| {
+        tracing::error!(?err, "failed to update user profile");
+        ApiError::internal("failed to update profile")
+    })?;
+
+    let Some(updated) = updated else {
+        if payload.expected_updated_at.is_some() {
+            return Err(ApiError::conflict(
+                "profile was updated elsewhere; refresh and try again",
+            ));
+        }
+        return Err(ApiError::unauthorized("authentication required"));
+    };
+
+    Ok(Json(state.hydrate_user(updated).await).into_response())
 }
 
 #[utoipa::path(
