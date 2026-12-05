@@ -4,6 +4,7 @@ use std::time::Duration;
 use app::auth::{CfAccessAuth, ForwardAuth};
 use app::config::{Config, healthcheck_url_from_env};
 use app::db::connect_and_migrate;
+use app::files::UploadStore;
 use app::household::HouseholdProfiles;
 use app::routes::{AppState, ErrorBody, build_router};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
@@ -45,6 +46,8 @@ async fn main() -> ExitCode {
         }
     };
 
+    let uploads = UploadStore::open_optional(cfg.upload_dir.as_deref(), cfg.upload_max_bytes);
+
     let app = build_router(AppState {
         pool,
         secure_cookies: cfg.secure_cookies,
@@ -53,6 +56,7 @@ async fn main() -> ExitCode {
         forward_auth: cfg.forward_auth.map(ForwardAuth::new),
         household: cfg.household_users_file.map(HouseholdProfiles::new),
         default_timezone: cfg.default_timezone,
+        uploads,
     })
     .fallback(serve_spa);
 

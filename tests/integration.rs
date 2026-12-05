@@ -1300,15 +1300,7 @@ async fn spawn_in_process_server(pool: PgPool) -> String {
         .expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
 
-    let state = AppState {
-        pool,
-        secure_cookies: false,
-        allow_local_auth: false,
-        cf_access: None,
-        forward_auth: None,
-        household: None,
-        default_timezone: app::timezone::DEFAULT_TIMEZONE,
-    };
+    let state = AppState::new(pool);
     let app = build_router(state);
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -1355,7 +1347,7 @@ async fn multi_user_auth_csrf_and_tokens_flow() {
         .unwrap();
     assert_eq!(
         app_info,
-        json!({ "registrationOpen": true, "cloudflareAccessEnabled": false, "forwardAuthEnabled": false })
+        json!({ "registrationOpen": true, "cloudflareAccessEnabled": false, "forwardAuthEnabled": false, "uploadsEnabled": false })
     );
 
     // 2. Register two users; duplicate email (case-insensitive) fails with 409
@@ -1630,16 +1622,12 @@ async fn production_requires_edge_auth_unless_local_auth_enabled() {
 
     // Production CF Access mode (secure_cookies=true, allow_local_auth=false) rejects local register/login/cookie auth.
     let prod_cf_state = AppState {
-        pool: tdb.pool.clone(),
         secure_cookies: true,
-        allow_local_auth: false,
         cf_access: Some(app::auth::CfAccessAuth::new(app::config::CfAccessConfig {
             team_domain: "https://example.cloudflareaccess.com".to_string(),
             aud: "aud-tag".to_string(),
         })),
-        forward_auth: None,
-        household: None,
-        default_timezone: app::timezone::DEFAULT_TIMEZONE,
+        ..AppState::new(tdb.pool.clone())
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2081,13 +2069,9 @@ async fn cloudflare_access_auth_provisioning_and_logout_flow() {
         jwks,
     );
     let state = AppState {
-        pool: tdb.pool.clone(),
-        secure_cookies: false,
-        allow_local_auth: false,
         cf_access: Some(cf_auth),
-        forward_auth: None,
         household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
-        default_timezone: app::timezone::DEFAULT_TIMEZONE,
+        ..AppState::new(tdb.pool.clone())
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2107,7 +2091,7 @@ async fn cloudflare_access_auth_provisioning_and_logout_flow() {
         .unwrap();
     assert_eq!(
         app_info,
-        json!({ "registrationOpen": true, "cloudflareAccessEnabled": true, "forwardAuthEnabled": false })
+        json!({ "registrationOpen": true, "cloudflareAccessEnabled": true, "forwardAuthEnabled": false, "uploadsEnabled": false })
     );
 
     // Pre-existing password-backed user links by email (case-insensitively) without losing
@@ -2362,13 +2346,8 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
     .unwrap();
 
     let state = AppState {
-        pool: tdb.pool.clone(),
-        secure_cookies: false,
-        allow_local_auth: false,
-        cf_access: None,
-        forward_auth: None,
         household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
-        default_timezone: app::timezone::DEFAULT_TIMEZONE,
+        ..AppState::new(tdb.pool.clone())
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2530,15 +2509,7 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
         return;
     };
 
-    let state = AppState {
-        pool: tdb.pool.clone(),
-        secure_cookies: false,
-        allow_local_auth: false,
-        cf_access: None,
-        forward_auth: None,
-        household: None,
-        default_timezone: app::timezone::DEFAULT_TIMEZONE,
-    };
+    let state = AppState::new(tdb.pool.clone());
 
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_for_route = Arc::clone(&calls);
@@ -2924,17 +2895,13 @@ async fn forward_auth_provisioning_isolation_and_cf_access_portability() {
 
     let secret = "forward-auth-shared-secret-0123456789abcdef";
     let fa_state = AppState {
-        pool: tdb.pool.clone(),
-        secure_cookies: false,
-        allow_local_auth: false,
-        cf_access: None,
         forward_auth: Some(app::auth::ForwardAuth::new(
             app::config::ForwardAuthConfig {
                 secret: secret.to_string(),
             },
         )),
         household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
-        default_timezone: app::timezone::DEFAULT_TIMEZONE,
+        ..AppState::new(tdb.pool.clone())
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2955,7 +2922,7 @@ async fn forward_auth_provisioning_isolation_and_cf_access_portability() {
         .unwrap();
     assert_eq!(
         app_info,
-        json!({ "registrationOpen": false, "cloudflareAccessEnabled": false, "forwardAuthEnabled": true })
+        json!({ "registrationOpen": false, "cloudflareAccessEnabled": false, "forwardAuthEnabled": true, "uploadsEnabled": false })
     );
 
     // 2. Local password login and register are rejected with 409 Conflict.
@@ -3099,9 +3066,6 @@ async fn forward_auth_provisioning_isolation_and_cf_access_portability() {
     }))
     .unwrap();
     let cf_state = AppState {
-        pool: tdb.pool.clone(),
-        secure_cookies: false,
-        allow_local_auth: false,
         cf_access: Some(app::auth::CfAccessAuth::with_jwks(
             app::config::CfAccessConfig {
                 team_domain: team_domain.to_string(),
@@ -3109,9 +3073,8 @@ async fn forward_auth_provisioning_isolation_and_cf_access_portability() {
             },
             jwks,
         )),
-        forward_auth: None,
         household: Some(app::household::HouseholdProfiles::new(yaml_path)),
-        default_timezone: app::timezone::DEFAULT_TIMEZONE,
+        ..AppState::new(tdb.pool.clone())
     };
     let cf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cf_addr = cf_listener.local_addr().unwrap();
@@ -3190,13 +3153,9 @@ async fn user_timezone_provisioning_and_patch_me() {
 
     // Server with DEFAULT_TIMEZONE=Europe/London and household profile for household@example.com.
     let local_state = AppState {
-        pool: tdb.pool.clone(),
-        secure_cookies: false,
-        allow_local_auth: false,
-        cf_access: None,
-        forward_auth: None,
         household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
         default_timezone: chrono_tz::Europe::London,
+        ..AppState::new(tdb.pool.clone())
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -3485,10 +3444,6 @@ async fn user_timezone_provisioning_and_patch_me() {
     // 8. Forward-auth edge provisioning seeds from household profile or falls back to default_timezone.
     let secret = "forward-auth-timezone-secret-0123456789abcdef";
     let fa_state = AppState {
-        pool: tdb.pool.clone(),
-        secure_cookies: false,
-        allow_local_auth: false,
-        cf_access: None,
         forward_auth: Some(app::auth::ForwardAuth::new(
             app::config::ForwardAuthConfig {
                 secret: secret.to_string(),
@@ -3496,6 +3451,7 @@ async fn user_timezone_provisioning_and_patch_me() {
         )),
         household: Some(app::household::HouseholdProfiles::new(yaml_path)),
         default_timezone: chrono_tz::America::Denver,
+        ..AppState::new(tdb.pool.clone())
     };
     let fa_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fa_addr = fa_listener.local_addr().unwrap();
@@ -3528,6 +3484,479 @@ async fn user_timezone_provisioning_and_patch_me() {
         .await
         .unwrap();
     assert_eq!(edge_default["timezone"], "America/Denver");
+
+    tdb.teardown().await;
+}
+
+fn build_multipart_body(boundary: &str, parts: &[(&str, Option<&str>, &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for &(name, filename, data) in parts {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        match filename {
+            Some(fname) => body.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"{name}\"; filename=\"{fname}\"\r\n\
+                     Content-Type: application/octet-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            ),
+            None => body.extend_from_slice(
+                format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+            ),
+        }
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+#[tokio::test]
+async fn files_disabled_returns_503_and_advertises_uploads_enabled_false() {
+    let Some(tdb) = TestDb::setup().await else {
+        return;
+    };
+
+    let state = AppState::new(tdb.pool.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+
+    let app_info: Value = client
+        .get(format!("{base_url}/api/app"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(app_info["uploadsEnabled"], json!(false));
+
+    let reg = client
+        .post(format!("{base_url}/api/auth/register"))
+        .json(&json!({
+            "email": "disabled-uploads@example.com",
+            "password": "very-strong-passphrase"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::CREATED);
+
+    let fake_id = Uuid::new_v4();
+    let upload_resp = client
+        .post(format!("{base_url}/api/files"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let get_resp = client
+        .get(format!("{base_url}/api/files/{fake_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let thumb_resp = client
+        .get(format!("{base_url}/api/files/{fake_id}/thumbnail"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(thumb_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let del_resp = client
+        .delete(format!("{base_url}/api/files/{fake_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    tdb.teardown().await;
+}
+
+#[tokio::test]
+async fn files_upload_download_thumbnail_delete_isolation_and_limits() {
+    let Some(tdb) = TestDb::setup().await else {
+        return;
+    };
+
+    let upload_dir = tempfile::tempdir().unwrap();
+    let max_bytes: usize = 3 * 1024 * 1024; // 3 MiB (> 2 MiB idempotency & Axum default limit)
+    let store = app::files::UploadStore::open_optional(Some(upload_dir.path()), max_bytes)
+        .expect("writable temp dir should enable uploads");
+
+    let state = AppState {
+        uploads: Some(store),
+        ..AppState::new(tdb.pool.clone())
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+    let base_url = format!("http://{addr}");
+
+    let client_a = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let client_b = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let anon = reqwest::Client::new();
+
+    // 1. /api/app advertises uploadsEnabled=true.
+    let app_info: Value = anon
+        .get(format!("{base_url}/api/app"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(app_info["uploadsEnabled"], json!(true));
+
+    // Unauthenticated requests get 401.
+    assert_eq!(
+        anon.post(format!("{base_url}/api/files"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Register users A and B.
+    for (client, email) in [
+        (&client_a, "alice-files@example.com"),
+        (&client_b, "bob-files@example.com"),
+    ] {
+        let reg = client
+            .post(format!("{base_url}/api/auth/register"))
+            .json(&json!({ "email": email, "password": "very-strong-passphrase" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), StatusCode::CREATED);
+    }
+
+    // 2. Upload a real PNG image -> hasThumbnail=true, inline download & JPEG thumbnail work.
+    let mut png_bytes = Vec::new();
+    let png_img = image::RgbImage::from_pixel(640, 320, image::Rgb([10, 120, 220]));
+    png_img
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+    let boundary = "----test-boundary-png";
+    let body = build_multipart_body(
+        boundary,
+        &[("file", Some(r"C:\fakepath\photo.png"), &png_bytes)],
+    );
+    let upload_resp = client_a
+        .post(format!("{base_url}/api/files"))
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::CREATED);
+    let uploaded: Value = upload_resp.json().await.unwrap();
+    let png_id = uploaded["id"].as_str().unwrap().to_string();
+    assert_eq!(uploaded["filename"], "photo.png");
+    assert_eq!(uploaded["contentType"], "image/png");
+    assert_eq!(uploaded["size"], json!(png_bytes.len()));
+    assert_eq!(uploaded["hasThumbnail"], json!(true));
+
+    // Download original: exact bytes + private, no-cache + nosniff + inline disposition.
+    let dl = client_a
+        .get(format!("{base_url}/api/files/{png_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(dl.headers()["content-type"], "image/png");
+    assert_eq!(dl.headers()["cache-control"], "private, no-cache");
+    assert_eq!(dl.headers()["x-content-type-options"], "nosniff");
+    assert!(
+        dl.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("inline; ")
+    );
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), png_bytes.as_slice());
+
+    // Download thumbnail: valid JPEG resized to 512x256 with private, no-cache.
+    let thumb = client_a
+        .get(format!("{base_url}/api/files/{png_id}/thumbnail"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(thumb.status(), StatusCode::OK);
+    assert_eq!(thumb.headers()["content-type"], "image/jpeg");
+    assert_eq!(thumb.headers()["cache-control"], "private, no-cache");
+    assert_eq!(thumb.headers()["x-content-type-options"], "nosniff");
+    let thumb_bytes = thumb.bytes().await.unwrap();
+    let decoded_thumb = image::load_from_memory(&thumb_bytes).unwrap();
+    assert_eq!(decoded_thumb.width(), 512);
+    assert_eq!(decoded_thumb.height(), 256);
+
+    // 3. Owner isolation: User B gets 404 on download, thumbnail, and delete.
+    for resp in [
+        client_b
+            .get(format!("{base_url}/api/files/{png_id}"))
+            .send()
+            .await
+            .unwrap(),
+        client_b
+            .get(format!("{base_url}/api/files/{png_id}/thumbnail"))
+            .send()
+            .await
+            .unwrap(),
+        client_b
+            .delete(format!("{base_url}/api/files/{png_id}"))
+            .send()
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    // Cross-site browser POST/DELETE rejected with 403 by security_middleware.
+    assert_eq!(
+        client_a
+            .delete(format!("{base_url}/api/files/{png_id}"))
+            .header("Sec-Fetch-Site", "cross-site")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 4. SVG upload: stored with hasThumbnail=false, served as attachment (no stored XSS).
+    let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+    let svg_body = build_multipart_body("----svg-b", &[("file", Some("xss.svg"), svg_bytes)]);
+    let svg_up = client_a
+        .post(format!("{base_url}/api/files"))
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "multipart/form-data; boundary=----svg-b",
+        )
+        .body(svg_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svg_up.status(), StatusCode::CREATED);
+    let svg_json: Value = svg_up.json().await.unwrap();
+    assert_eq!(svg_json["contentType"], "image/svg+xml");
+    assert_eq!(svg_json["hasThumbnail"], json!(false));
+    let svg_id = svg_json["id"].as_str().unwrap();
+
+    let svg_dl = client_a
+        .get(format!("{base_url}/api/files/{svg_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svg_dl.status(), StatusCode::OK);
+    assert!(
+        svg_dl.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment; ")
+    );
+    assert_eq!(svg_dl.headers()["cache-control"], "private, no-cache");
+    assert_eq!(svg_dl.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(svg_dl.bytes().await.unwrap().as_ref(), svg_bytes);
+
+    assert_eq!(
+        client_a
+            .get(format!("{base_url}/api/files/{svg_id}/thumbnail"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // 5. Corrupt JPEG upload still stores original with hasThumbnail=false.
+    let corrupt_jpg = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xde, 0xad, 0xbe, 0xef];
+    let corrupt_body =
+        build_multipart_body("----bad-jpg", &[("file", Some("bad.jpg"), &corrupt_jpg)]);
+    let corrupt_up = client_a
+        .post(format!("{base_url}/api/files"))
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "multipart/form-data; boundary=----bad-jpg",
+        )
+        .body(corrupt_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(corrupt_up.status(), StatusCode::CREATED);
+    let corrupt_json: Value = corrupt_up.json().await.unwrap();
+    assert_eq!(corrupt_json["hasThumbnail"], json!(false));
+    let corrupt_id = corrupt_json["id"].as_str().unwrap();
+    let corrupt_dl = client_a
+        .get(format!("{base_url}/api/files/{corrupt_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(corrupt_dl.bytes().await.unwrap().as_ref(), &corrupt_jpg);
+
+    // 6. Exact max_bytes (3 MiB, > 2 MiB idempotency buffer) with Idempotency-Key succeeds!
+    let exact_max = vec![0x42u8; max_bytes];
+    let exact_body = build_multipart_body("----big-ok", &[("file", Some("exact.bin"), &exact_max)]);
+    let big_up = client_a
+        .post(format!("{base_url}/api/files"))
+        .header("Idempotency-Key", "upload-over-2mb-key")
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "multipart/form-data; boundary=----big-ok",
+        )
+        .body(exact_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big_up.status(), StatusCode::CREATED);
+    let big_json: Value = big_up.json().await.unwrap();
+    assert_eq!(big_json["size"], json!(max_bytes));
+    let big_id = big_json["id"].as_str().unwrap();
+
+    // 7. max_bytes + 1 fails with 413 Payload Too Large and leaves no .tmp-* file behind.
+    let over_max = vec![0x42u8; max_bytes + 1];
+    let over_body = build_multipart_body("----big-over", &[("file", Some("over.bin"), &over_max)]);
+    let over_up = client_a
+        .post(format!("{base_url}/api/files"))
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "multipart/form-data; boundary=----big-over",
+        )
+        .body(over_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_up.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 8. Duplicate 'file' parts and empty file are rejected with 400 and clean up temp files.
+    let dup_body = build_multipart_body(
+        "----dup-b",
+        &[
+            ("file", Some("a.txt"), b"one"),
+            ("file", Some("b.txt"), b"two"),
+        ],
+    );
+    assert_eq!(
+        client_a
+            .post(format!("{base_url}/api/files"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "multipart/form-data; boundary=----dup-b",
+            )
+            .body(dup_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let empty_body = build_multipart_body("----empty-b", &[("file", Some("empty.txt"), b"")]);
+    assert_eq!(
+        client_a
+            .post(format!("{base_url}/api/files"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "multipart/form-data; boundary=----empty-b",
+            )
+            .body(empty_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Verify no stray .tmp-* files exist in UPLOAD_DIR.
+    for entry in std::fs::read_dir(upload_dir.path()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.starts_with(".tmp-"),
+            "stray temp file left on disk: {name}"
+        );
+    }
+
+    // 9. DELETE removes DB row and unlinks both original + thumbnail; supports idempotent replay.
+    let del_key = "delete-png-idem-key";
+    let del_first = client_a
+        .delete(format!("{base_url}/api/files/{png_id}"))
+        .header("Idempotency-Key", del_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_first.status(), StatusCode::NO_CONTENT);
+
+    // Replaying the same DELETE with Idempotency-Key returns cached 204 (not 404).
+    let del_replay = client_a
+        .delete(format!("{base_url}/api/files/{png_id}"))
+        .header("Idempotency-Key", del_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_replay.status(), StatusCode::NO_CONTENT);
+    assert_eq!(del_replay.headers()["idempotency-replayed"], "true");
+
+    // Subsequent download/thumbnail/delete without idempotency key returns 404.
+    assert_eq!(
+        client_a
+            .get(format!("{base_url}/api/files/{png_id}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client_a
+            .get(format!("{base_url}/api/files/{png_id}/thumbnail"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Delete remaining files and verify UPLOAD_DIR is completely empty.
+    for id in [svg_id, corrupt_id, big_id] {
+        assert_eq!(
+            client_a
+                .delete(format!("{base_url}/api/files/{id}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_eq!(
+        std::fs::read_dir(upload_dir.path()).unwrap().count(),
+        0,
+        "all uploaded originals and thumbnails must be unlinked after delete"
+    );
 
     tdb.teardown().await;
 }

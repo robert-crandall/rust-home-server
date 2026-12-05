@@ -3,6 +3,7 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use crate::files::DEFAULT_UPLOAD_MAX_BYTES;
 use crate::timezone::{DEFAULT_TIMEZONE, Tz, parse_timezone};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +37,8 @@ pub struct Config {
     pub forward_auth: Option<ForwardAuthConfig>,
     pub household_users_file: Option<PathBuf>,
     pub default_timezone: Tz,
+    pub upload_dir: Option<PathBuf>,
+    pub upload_max_bytes: usize,
 }
 
 impl Config {
@@ -163,6 +166,14 @@ impl Config {
 
         let default_timezone = parse_default_timezone(vars)?;
 
+        let upload_dir = vars
+            .get("UPLOAD_DIR")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+
+        let upload_max_bytes = parse_upload_max_bytes(vars)?;
+
         Ok(Self {
             database_url,
             listen_addr,
@@ -172,8 +183,30 @@ impl Config {
             forward_auth,
             household_users_file,
             default_timezone,
+            upload_dir,
+            upload_max_bytes,
         })
     }
+}
+
+fn parse_upload_max_bytes(vars: &BTreeMap<String, String>) -> Result<usize, String> {
+    let Some(raw) = vars
+        .get("UPLOAD_MAX_BYTES")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(DEFAULT_UPLOAD_MAX_BYTES);
+    };
+    let parsed = raw
+        .parse::<usize>()
+        .map_err(|_| format!("invalid UPLOAD_MAX_BYTES '{raw}': must be a positive integer"))?;
+    if parsed == 0 || i64::try_from(parsed).is_err() {
+        return Err(format!(
+            "invalid UPLOAD_MAX_BYTES '{raw}': must be between 1 and {} bytes",
+            i64::MAX
+        ));
+    }
+    Ok(parsed)
 }
 
 fn parse_default_timezone(vars: &BTreeMap<String, String>) -> Result<Tz, String> {
@@ -456,6 +489,32 @@ mod tests {
             assert!(
                 Config::from_map(&vars).is_err(),
                 "DEFAULT_TIMEZONE={bad} must fail startup"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_optional_upload_config() {
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "DATABASE_URL".into(),
+            "postgres://localhost/rust_home_server".into(),
+        );
+        let cfg = Config::from_map(&vars).unwrap();
+        assert_eq!(cfg.upload_dir, None);
+        assert_eq!(cfg.upload_max_bytes, DEFAULT_UPLOAD_MAX_BYTES);
+
+        vars.insert("UPLOAD_DIR".into(), "  /var/lib/uploads  ".into());
+        vars.insert("UPLOAD_MAX_BYTES".into(), "10485760".into());
+        let cfg = Config::from_map(&vars).unwrap();
+        assert_eq!(cfg.upload_dir, Some(PathBuf::from("/var/lib/uploads")));
+        assert_eq!(cfg.upload_max_bytes, 10 * 1024 * 1024);
+
+        for bad in ["0", "-5", "abc", "10MB"] {
+            vars.insert("UPLOAD_MAX_BYTES".into(), bad.into());
+            assert!(
+                Config::from_map(&vars).is_err(),
+                "UPLOAD_MAX_BYTES={bad} must fail"
             );
         }
     }
