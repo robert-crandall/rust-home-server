@@ -656,7 +656,12 @@ export async function cleanupForeignDevicePushSubscription(
   }
   if (!rawSub) return "absent";
 
-  const server = await listSubs();
+  let server: { subscriptions?: PushSubscriptionItem[]; error?: string };
+  try {
+    server = await withTimeout(listSubs(), timeoutMs);
+  } catch {
+    return "failed";
+  }
   if (server.error || !server.subscriptions) return "failed";
   const normalizedLocal = normalizeEndpoint(rawSub.endpoint);
   if (

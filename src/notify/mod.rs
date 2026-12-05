@@ -181,11 +181,10 @@ impl PushService {
             ));
         }
 
-        let Some(ttl) =
-            compute_effective_ttl(options.ttl, payload.expires_at, Utc::now().timestamp())
-        else {
+        if compute_effective_ttl(options.ttl, payload.expires_at, Utc::now().timestamp()).is_none()
+        {
             return Ok(PushSendReport::default());
-        };
+        }
 
         let subs = sqlx::query_as::<_, StoredSubscription>(
             "SELECT id, user_id, endpoint, p256dh, auth
@@ -198,7 +197,7 @@ impl PushService {
         .await
         .map_err(|err| format!("failed to load push subscriptions: {err}"))?;
 
-        self.send_to_subscriptions(subs, Arc::new(payload_bytes), ttl, options)
+        self.send_to_subscriptions(subs, Arc::new(payload_bytes), payload.expires_at, options)
             .await
     }
 
@@ -206,7 +205,7 @@ impl PushService {
         &self,
         subs: Vec<StoredSubscription>,
         payload_bytes: Arc<Vec<u8>>,
-        ttl: u32,
+        expires_at: Option<i64>,
         options: &PushOptions,
     ) -> Result<PushSendReport, String> {
         let mut report = PushSendReport {
@@ -231,6 +230,7 @@ impl PushService {
             let public_key = self.vapid.public_key.clone();
             let subject = self.vapid.subject.clone();
             let payload_bytes = Arc::clone(&payload_bytes);
+            let requested_ttl = options.ttl;
             let topic = options.topic.clone();
             let urgency = options.urgency;
             #[cfg(test)]
@@ -246,7 +246,8 @@ impl PushService {
                     &subject,
                     &sub,
                     &payload_bytes,
-                    ttl,
+                    requested_ttl,
+                    expires_at,
                     topic.as_deref(),
                     urgency,
                     #[cfg(test)]
@@ -261,6 +262,9 @@ impl PushService {
                 Ok(DeliveryOutcome::Sent) => report.sent += 1,
                 Ok(DeliveryOutcome::Removed) => report.removed += 1,
                 Ok(DeliveryOutcome::Failed) => report.failed += 1,
+                Ok(DeliveryOutcome::Expired) => {
+                    report.attempted = report.attempted.saturating_sub(1);
+                }
                 Err(err) => {
                     tracing::warn!(?err, "push delivery task panicked");
                     report.failed += 1;
@@ -276,6 +280,7 @@ enum DeliveryOutcome {
     Sent,
     Removed,
     Failed,
+    Expired,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -287,11 +292,15 @@ async fn send_single_subscription(
     subject: &str,
     sub: &StoredSubscription,
     payload_bytes: &[u8],
-    ttl: u32,
+    requested_ttl: Option<u32>,
+    expires_at: Option<i64>,
     topic: Option<&str>,
     urgency: Option<PushUrgency>,
     #[cfg(test)] allow_insecure: bool,
 ) -> DeliveryOutcome {
+    let Some(ttl) = compute_effective_ttl(requested_ttl, expires_at, Utc::now().timestamp()) else {
+        return DeliveryOutcome::Expired;
+    };
     // Re-verify ownership right before encrypting/sending so a slow queued
     // batch cannot deliver the previous owner's payload after a shared-device
     // re-ownership transfer.
@@ -979,13 +988,22 @@ mod tests {
         ];
 
         let report = service
-            .send_to_subscriptions(subs, payload_bytes, 600, &options)
+            .send_to_subscriptions(subs.clone(), payload_bytes.clone(), None, &options)
             .await
             .unwrap();
         assert_eq!(report.attempted, 2);
         assert_eq!(report.sent, 1);
         assert_eq!(report.failed, 1);
         assert_eq!(report.removed, 0);
+
+        // Delivery with an already-passed expires_at is skipped per-subscription and excluded from attempted.
+        let expired_report = service
+            .send_to_subscriptions(subs, payload_bytes, Some(1), &options)
+            .await
+            .unwrap();
+        assert_eq!(expired_report.attempted, 0);
+        assert_eq!(expired_report.sent, 0);
+        assert_eq!(expired_report.failed, 0);
 
         let got = captured.lock().await;
         assert_eq!(got.content_encoding.as_deref(), Some("aes128gcm"));
@@ -1130,7 +1148,7 @@ mod tests {
                     },
                 ],
                 payload_bytes,
-                60,
+                None,
                 &PushOptions::default(),
             )
             .await

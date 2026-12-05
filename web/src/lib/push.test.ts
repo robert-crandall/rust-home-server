@@ -404,7 +404,7 @@ describe("push helpers", () => {
     ).toBe("absent");
     expect(ownedUnsub).not.toHaveBeenCalled();
 
-    // Failed ownership lookup returns "failed" so AuthProvider retries on next revalidation.
+    // Failed or timed-out ownership lookup returns "failed" so AuthProvider retries on next revalidation.
     expect(
       await cleanupForeignDevicePushSubscription({
         getRegistration: async () => ({
@@ -414,6 +414,18 @@ describe("push helpers", () => {
           },
         }),
         listSubscriptions: async () => ({ error: "server 500" }),
+      }),
+    ).toBe("failed");
+    expect(
+      await cleanupForeignDevicePushSubscription({
+        timeoutMs: 20,
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () => ownedSub,
+            subscribe: vi.fn(),
+          },
+        }),
+        listSubscriptions: () => new Promise(() => {}),
       }),
     ).toBe("failed");
 

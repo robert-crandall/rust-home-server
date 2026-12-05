@@ -1967,6 +1967,42 @@ describe("Rust Home Server SPA foundation", () => {
       expect(events[0]).toBe("POST /api/auth/logout");
       expect(events[1]).toBe("local.unsubscribe");
       expect(events[2]).toContain("redirect:/oauth2/sign_out");
+
+      // 6. Hydrating from cached localStorage snapshot runs ownership cleanup on first same-user server verification.
+      dispose();
+      host.remove();
+      events.length = 0;
+      currentUser = {
+        id: "user-push-2",
+        email: "push2@example.com",
+        name: "Push User 2",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      localStorage.setItem(
+        "rust-home-server:auth:v1",
+        JSON.stringify({
+          user: currentUser,
+          registrationOpen: false,
+          cloudflareAccessEnabled: false,
+          forwardAuthEnabled: false,
+          uploadsEnabled: false,
+        }),
+      );
+      const hostHydrated = document.createElement("div");
+      document.body.appendChild(hostHydrated);
+      dispose = render(
+        () => (
+          <AuthProvider>
+            <Probe />
+          </AuthProvider>
+        ),
+        hostHydrated,
+      );
+      await waitFor(() => {
+        expect(events).toContain("local.unsubscribe");
+      });
     } finally {
       Object.defineProperty(window, "location", {
         configurable: true,

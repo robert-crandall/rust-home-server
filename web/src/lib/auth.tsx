@@ -169,7 +169,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   let sessionEpoch = 0;
   let verifiedSeq = 0;
   let activeProfileMutationEpoch: number | null = null;
-  let pushCleanupPending = false;
+  let pushCleanupPending = initialSnapshot !== null;
   let authChannel: BroadcastChannel | null = null;
 
   function advanceSessionEpoch() {
