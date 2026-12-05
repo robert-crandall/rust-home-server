@@ -535,12 +535,15 @@ mod tests {
                     headers.get("authorization").and_then(|v| v.to_str().ok()),
                     Some("Bearer pat_00000000-0000-0000-0000-000000000000_secret")
                 );
+                let now = chrono::Utc::now();
                 Json(User {
                     id: Uuid::nil(),
                     email: "alice@example.com".to_string(),
                     name: "Alice".to_string(),
+                    timezone: "UTC".to_string(),
                     avatar_url: None,
-                    created_at: chrono::Utc::now(),
+                    created_at: now,
+                    updated_at: now,
                 })
             }),
         );

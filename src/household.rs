@@ -10,6 +10,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::auth::User;
+use crate::timezone::{Tz, parse_timezone};
 
 const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 const MAX_NAME_LEN: usize = 120;
@@ -25,6 +26,7 @@ pub struct AvatarAsset {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HouseholdProfile {
     pub name: Option<String>,
+    pub timezone: Option<Tz>,
     pub avatar: Option<Arc<AvatarAsset>>,
 }
 
@@ -38,6 +40,8 @@ struct ManifestFile {
 struct ManifestUserEntry {
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    timezone: Option<String>,
     #[serde(default)]
     avatar: Option<String>,
 }
@@ -93,6 +97,17 @@ impl HouseholdProfiles {
                 cache: Mutex::new(CachedManifest::default()),
             }),
         }
+    }
+
+    pub fn profile_for(&self, email: &str) -> Option<HouseholdProfile> {
+        self.lookup_profile(email)
+    }
+
+    pub async fn profile_for_async(&self, email: String) -> Option<HouseholdProfile> {
+        let profiles = self.clone();
+        tokio::task::spawn_blocking(move || profiles.profile_for(&email))
+            .await
+            .unwrap_or(None)
     }
 
     pub fn display_name_for(&self, email: &str) -> Option<String> {
@@ -229,6 +244,23 @@ fn normalize_manifest(manifest: ManifestFile) -> HashMap<String, HouseholdProfil
             .filter(|n| !n.is_empty() && n.chars().count() <= MAX_NAME_LEN)
             .filter(|n| !n.chars().any(char::is_control))
             .map(ToString::to_string);
+        let timezone = entry.timezone.as_deref().and_then(|raw| {
+            if raw.trim().is_empty() {
+                return None;
+            }
+            match parse_timezone(raw) {
+                Ok(tz) => Some(tz),
+                Err(err) => {
+                    tracing::warn!(
+                        email = %email,
+                        timezone = %raw,
+                        %err,
+                        "ignoring invalid timezone in household users YAML"
+                    );
+                    None
+                }
+            }
+        });
         let avatar = entry.avatar.as_deref().and_then(|raw| {
             let decoded = decode_base64_avatar(raw);
             if decoded.is_none() && !raw.trim().is_empty() {
@@ -239,7 +271,14 @@ fn normalize_manifest(manifest: ManifestFile) -> HashMap<String, HouseholdProfil
             }
             decoded.map(Arc::new)
         });
-        out.insert(email, HouseholdProfile { name, avatar });
+        out.insert(
+            email,
+            HouseholdProfile {
+                name,
+                timezone,
+                avatar,
+            },
+        );
     }
     out
 }
@@ -342,12 +381,15 @@ mod tests {
     const WEBP_BYTES: &[u8] = b"RIFF\x10\x00\x00\x00WEBPfake-webp";
 
     fn sample_user(email: &str, name: &str) -> User {
+        let now = Utc::now();
         User {
             id: Uuid::new_v4(),
             email: email.to_string(),
             name: name.to_string(),
+            timezone: "UTC".to_string(),
             avatar_url: None,
-            created_at: Utc::now(),
+            created_at: now,
+            updated_at: now,
         }
     }
 
@@ -515,5 +557,48 @@ mod tests {
             profiles.display_name_for("a@example.com").as_deref(),
             Some("Bravo")
         );
+    }
+
+    #[test]
+    fn parses_optional_timezone_as_seed_without_overriding_existing_user() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let yaml_path = dir.path().join("users.yaml");
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(PNG_BYTES);
+        std::fs::write(
+            &yaml_path,
+            format!(
+                "users:\n  valid@example.com:\n    name: Valid\n    timezone: America/Los_Angeles\n    avatar: \"{png_b64}\"\n  bad@example.com:\n    name: BadTz\n    timezone: Local\n    avatar: \"{png_b64}\"\n  unknown@example.com:\n    name: UnknownTz\n    timezone: Mars/Phobos\n"
+            ),
+        )
+        .unwrap();
+
+        let profiles = HouseholdProfiles::new(yaml_path);
+        let valid = profiles
+            .profile_for("valid@example.com")
+            .expect("valid profile");
+        assert_eq!(valid.name.as_deref(), Some("Valid"));
+        assert_eq!(valid.timezone, Some(chrono_tz::America::Los_Angeles));
+
+        // apply_to_user hydrates name and avatar only; timezone stays user-owned.
+        let mut existing = sample_user("valid@example.com", "Old Name");
+        existing.timezone = "Europe/Paris".to_string();
+        profiles.apply_to_user(&mut existing);
+        assert_eq!(existing.name, "Valid");
+        assert_eq!(existing.timezone, "Europe/Paris");
+        assert!(existing.avatar_url.is_some());
+
+        // Invalid timezones are dropped without losing valid name/avatar fields.
+        let bad = profiles
+            .profile_for("bad@example.com")
+            .expect("bad profile");
+        assert_eq!(bad.name.as_deref(), Some("BadTz"));
+        assert_eq!(bad.timezone, None);
+        assert!(bad.avatar.is_some());
+
+        let unknown = profiles
+            .profile_for("unknown@example.com")
+            .expect("unknown profile");
+        assert_eq!(unknown.name.as_deref(), Some("UnknownTz"));
+        assert_eq!(unknown.timezone, None);
     }
 }
