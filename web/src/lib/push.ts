@@ -391,15 +391,30 @@ export async function subscribeToPush(
     !arrayBuffersEqual(rawSub.options.applicationServerKey, applicationServerKey)
   ) {
     // VAPID key rotated: replace the stale browser subscription cleanly.
-    await rawSub.unsubscribe().catch(() => false);
+    const removed = await rawSub.unsubscribe().catch(() => false);
+    if (!removed) {
+      return {
+        ok: false,
+        permission,
+        error: "Could not remove the previous push subscription. Try again.",
+      };
+    }
     rawSub = null;
   }
 
   if (!rawSub) {
-    rawSub = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey,
-    });
+    try {
+      rawSub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey,
+      });
+    } catch {
+      return {
+        ok: false,
+        permission,
+        error: "Could not subscribe this browser to push notifications.",
+      };
+    }
     createdLocally = true;
   }
 
@@ -455,7 +470,7 @@ export async function unsubscribeFromPush(
     return { ok: true };
   }
 
-  const serverRemoved = await postUnsub(rawSub.endpoint);
+  await postUnsub(rawSub.endpoint);
   let localRemoved = false;
   try {
     localRemoved = await rawSub.unsubscribe();
@@ -467,11 +482,6 @@ export async function unsubscribeFromPush(
     return {
       ok: false,
       error: "Could not unsubscribe this browser from push notifications.",
-    };
-  }
-  if (!serverRemoved) {
-    return {
-      ok: true,
     };
   }
   return { ok: true };
@@ -512,42 +522,70 @@ export async function captureDeviceSubscription(
   }
 }
 
+export interface ServerPushRemovalResult {
+  status: "removed" | "failed" | "timed_out";
+  pending?: Promise<boolean>;
+}
+
 /**
  * Auth-boundary helper: deletes this device's server row while the session
- * cookie is still active. Bounded timeout; never throws.
+ * cookie is still active. Bounded timeout; never throws. Distinguishes a
+ * timeout (`"timed_out"` + in-flight `pending` promise) from confirmed failure
+ * so failed-logout restoration can wait for a late deletion before re-saving.
  */
 export async function removeServerPushSubscription(
   endpoint: string,
   deps: PushLifecycleDeps = {},
-): Promise<boolean> {
-  if (!endpoint) return false;
+): Promise<ServerPushRemovalResult> {
+  if (!endpoint) return { status: "failed" };
   const postUnsub = deps.postUnsubscribe ?? defaultPostUnsubscribe;
   const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
-  try {
-    return await withTimeout(postUnsub(endpoint), timeoutMs);
-  } catch {
-    return false;
+  const pending = postUnsub(endpoint).catch(() => false);
+  if (timeoutMs <= 0) {
+    return { status: (await pending) ? "removed" : "failed" };
   }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const outcome = await Promise.race([
+    pending.then((ok) => (ok ? ("removed" as const) : ("failed" as const))),
+    new Promise<"timed_out">((resolve) => {
+      timer = setTimeout(() => resolve("timed_out"), timeoutMs);
+    }),
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  return outcome === "timed_out"
+    ? { status: "timed_out", pending }
+    : { status: outcome };
 }
 
 /**
  * Auth-boundary helper: restores a server subscription row if logout failed
- * after removal. Verifies the local browser subscription is still the same
- * endpoint and sends `X-Expected-User-Id` so a cross-tab account switch can
- * never register the endpoint under a different user. Best-effort; never throws.
+ * after removal (or after a timed-out removal whose in-flight request may still
+ * commit). Verifies the local browser subscription is still the same endpoint
+ * and sends `X-Expected-User-Id` so a cross-tab account switch can never
+ * register the endpoint under a different user. Best-effort; never throws.
  */
 export async function restoreServerPushSubscription(
   captured: DevicePushSubscription,
   expectedUserId: string,
+  removal?: ServerPushRemovalResult,
   deps: PushLifecycleDeps = {},
 ): Promise<boolean> {
   if (!captured.endpoint || !captured.keys || !expectedUserId) return false;
+  if (removal?.status === "failed") return false;
+  const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
+  if (removal?.status === "timed_out" && removal.pending) {
+    // Give the in-flight unsubscribe a bounded chance to settle before
+    // re-inserting so it does not delete the restored row immediately after.
+    const lateRemoved = await withTimeout(removal.pending, timeoutMs).catch(
+      () => true,
+    );
+    if (!lateRemoved) return false;
+  }
   const current = await captureDeviceSubscription(deps);
   if (!current || current.endpoint !== captured.endpoint || !current.keys) {
     return false;
   }
   const postSub = deps.postSubscribe ?? defaultPostSubscribe;
-  const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
   try {
     const res = await withTimeout(
       postSub(
@@ -560,6 +598,20 @@ export async function restoreServerPushSubscription(
   } catch {
     return false;
   }
+}
+
+/**
+ * Auth-boundary helper for shared-device user switches: tears down the browser
+ * subscription locally ONLY when the newly active user does not own it on the
+ * server, preventing a stale tab from unsubscribing a new user's subscription.
+ */
+export async function cleanupForeignDevicePushSubscription(
+  deps: PushLifecycleDeps = {},
+): Promise<InvalidateResult> {
+  const status = await isDeviceSubscribedOnServer(deps);
+  if (!status.endpoint) return "absent";
+  if (status.error || status.subscribed) return "absent";
+  return invalidateDevicePushSubscription(deps);
 }
 
 /**

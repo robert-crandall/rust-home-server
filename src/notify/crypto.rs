@@ -158,12 +158,46 @@ pub fn validate_vapid_subject(subject: &str) -> Result<(), String> {
         let Some((local, domain)) = addr.split_once('@') else {
             return Err("VAPID_SUBJECT mailto: must contain a valid email address".to_string());
         };
-        if local.is_empty()
-            || domain.is_empty()
-            || domain.contains('@')
-            || domain.starts_with('.')
-            || domain.ends_with('.')
-        {
+        let is_valid_local = !local.is_empty()
+            && !local.starts_with('.')
+            && !local.ends_with('.')
+            && !local.contains("..")
+            && local.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'.' | b'!'
+                            | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'/'
+                            | b'='
+                            | b'?'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'{'
+                            | b'|'
+                            | b'}'
+                            | b'~'
+                    )
+            });
+        let is_valid_domain = !domain.is_empty()
+            && domain.contains('.')
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if !is_valid_local || !is_valid_domain {
             return Err("VAPID_SUBJECT mailto: must contain a valid email address".to_string());
         }
         return Ok(());
@@ -444,6 +478,9 @@ pub(crate) mod tests {
             "http://app.example.com",
             "mailto:not-an-email",
             "mailto:https://app.example.com",
+            "mailto:Alerts<alerts@example.com>",
+            "mailto:a@b,c@d.com",
+            "mailto:alerts@localhost",
             "mailto:alerts@example.com ",
             "https://user:pass@app.example.com",
         ] {

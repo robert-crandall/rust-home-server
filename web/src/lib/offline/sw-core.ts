@@ -213,6 +213,8 @@ export function createServiceWorkerHandlers(config: SwConfig) {
       }
     }
 
+    // Server clamps outbound TTL to `expiresAt - now` so late arrivals are rare;
+    // drop any push that still arrives at or after `expiresAt` on-device.
     const expiresAt = payload.expiresAt;
     if (
       typeof expiresAt === "number" &&

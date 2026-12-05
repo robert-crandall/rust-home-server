@@ -17,6 +17,7 @@ import {
 import { clearUserReadCache, deleteUserOfflineDatabase } from "./offline/storage";
 import {
   captureDeviceSubscription,
+  cleanupForeignDevicePushSubscription,
   invalidateDevicePushSubscription,
   removeServerPushSubscription,
   restoreServerPushSubscription,
@@ -193,9 +194,10 @@ export function AuthProvider(props: { children: JSX.Element }) {
       advanceSessionEpoch();
       // User switched on a shared device: drop previous read cache only so
       // any unsynced outbox items in the previous user's DB are not destroyed,
-      // and locally tear down any browser push subscription for the prior user.
+      // and locally tear down the browser push subscription only if it does not
+      // belong to the newly active user.
       void clearUserReadCache(prevId);
-      void invalidateDevicePushSubscription();
+      void cleanupForeignDevicePushSubscription();
     }
     currentUser = next;
     setUserSignal(next);
@@ -259,7 +261,9 @@ export function AuthProvider(props: { children: JSX.Element }) {
       // never silently destroys unsynced writes.
       void clearUserReadCache(prevId);
     }
-    void invalidateDevicePushSubscription();
+    if (!fromBroadcast) {
+      void invalidateDevicePushSubscription();
+    }
     currentUser = null;
     setUserSignal(null);
     setVerified(false);
@@ -523,22 +527,40 @@ export function AuthProvider(props: { children: JSX.Element }) {
     // Remove this device's push subscription row while the session is still
     // valid; if sign-out fails, restore it guarded by X-Expected-User-Id.
     const capturedPushSub = await captureDeviceSubscription();
-    const serverPushRemoved = capturedPushSub?.endpoint
+    const serverPushRemoval = capturedPushSub?.endpoint
       ? await removeServerPushSubscription(capturedPushSub.endpoint)
-      : false;
+      : undefined;
     let logoutUrl: string | null | undefined;
     try {
       const { data, error, response } = await api.POST("/api/auth/logout");
       if (error || !response.ok) {
-        if (serverPushRemoved && capturedPushSub && signingOutUserId) {
-          void restoreServerPushSubscription(capturedPushSub, signingOutUserId);
+        if (
+          capturedPushSub &&
+          signingOutUserId &&
+          serverPushRemoval &&
+          serverPushRemoval.status !== "failed"
+        ) {
+          void restoreServerPushSubscription(
+            capturedPushSub,
+            signingOutUserId,
+            serverPushRemoval,
+          );
         }
         return { error: error?.error ?? "Unable to sign out." };
       }
       logoutUrl = data?.logoutUrl;
     } catch {
-      if (serverPushRemoved && capturedPushSub && signingOutUserId) {
-        void restoreServerPushSubscription(capturedPushSub, signingOutUserId);
+      if (
+        capturedPushSub &&
+        signingOutUserId &&
+        serverPushRemoval &&
+        serverPushRemoval.status !== "failed"
+      ) {
+        void restoreServerPushSubscription(
+          capturedPushSub,
+          signingOutUserId,
+          serverPushRemoval,
+        );
       }
       return { error: "Could not reach the server to sign out." };
     }

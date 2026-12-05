@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
@@ -18,13 +17,12 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::auth::SessionUser;
-use crate::idempotency::{EXPECTED_USER_ID_HEADER, USER_MISMATCH_HEADER};
 use crate::notify::crypto::{
     MAX_PUSH_PLAINTEXT_BYTES, VapidConfig, build_vapid_authorization, encrypt_aes128gcm,
     validate_subscription_keys,
 };
 use crate::notify::ssrf::{build_hardened_client, validate_endpoint};
-use crate::routes::{ApiError, AppState, ErrorBody};
+use crate::routes::{ApiError, AppState, ErrorBody, check_expected_user_id};
 
 pub const MAX_SUBSCRIPTIONS_PER_USER: i64 = 20;
 pub const DEFAULT_PUSH_TTL_SECS: u32 = 86_400;
@@ -363,7 +361,7 @@ async fn send_single_subscription(
     let response = match req.send().await {
         Ok(resp) => resp,
         Err(err) => {
-            tracing::warn!(subscription_id = %sub.id, endpoint_host, %err, "push delivery request failed");
+            tracing::warn!(subscription_id = %sub.id, endpoint_host, err = %err.without_url(), "push delivery request failed");
             return DeliveryOutcome::Failed;
         }
     };
@@ -376,7 +374,7 @@ async fn send_single_subscription(
     if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
         // Key-fenced delete ensures a stale 404/410 response cannot remove a
         // subscription that was refreshed or re-owned concurrently.
-        if let Err(err) = sqlx::query(
+        match sqlx::query(
             "DELETE FROM push_subscriptions
              WHERE id = $1 AND user_id = $2 AND p256dh = $3 AND auth = $4",
         )
@@ -387,16 +385,29 @@ async fn send_single_subscription(
         .execute(pool)
         .await
         {
-            tracing::warn!(subscription_id = %sub.id, endpoint_host, ?err, "failed to delete expired push subscription");
-        } else {
-            tracing::info!(
-                subscription_id = %sub.id,
-                endpoint_host,
-                status = status.as_u16(),
-                "removed expired push subscription"
-            );
+            Ok(done) if done.rows_affected() > 0 => {
+                tracing::info!(
+                    subscription_id = %sub.id,
+                    endpoint_host,
+                    status = status.as_u16(),
+                    "removed expired push subscription"
+                );
+                return DeliveryOutcome::Removed;
+            }
+            Ok(_) => {
+                tracing::info!(
+                    subscription_id = %sub.id,
+                    endpoint_host,
+                    status = status.as_u16(),
+                    "skipped pruning push subscription modified concurrently"
+                );
+                return DeliveryOutcome::Failed;
+            }
+            Err(err) => {
+                tracing::warn!(subscription_id = %sub.id, endpoint_host, ?err, "failed to delete expired push subscription");
+                return DeliveryOutcome::Failed;
+            }
         }
-        return DeliveryOutcome::Removed;
     }
 
     tracing::warn!(
@@ -461,11 +472,13 @@ pub async fn upsert_subscription(
     p256dh: &str,
     auth: &str,
 ) -> Result<Uuid, ApiError> {
-    validate_endpoint(endpoint).map_err(ApiError::unprocessable_entity)?;
+    let canonical_endpoint = validate_endpoint(endpoint)
+        .map_err(ApiError::unprocessable_entity)?
+        .to_string();
     validate_subscription_keys(p256dh, auth).map_err(ApiError::unprocessable_entity)?;
 
     for attempt in 0..MAX_DEADLOCK_RETRIES {
-        match upsert_subscription_once(pool, user_id, endpoint, p256dh, auth).await {
+        match upsert_subscription_once(pool, user_id, &canonical_endpoint, p256dh, auth).await {
             Ok(id) => return Ok(id),
             Err(UpsertTxError::Deadlock) if attempt + 1 < MAX_DEADLOCK_RETRIES => continue,
             Err(UpsertTxError::Deadlock) => {
@@ -551,9 +564,12 @@ async fn upsert_subscription_once(
     })?;
 
     // Evict excess oldest subscriptions while keeping the newly upserted row.
+    // The outer `user_id = $1` fence ensures Postgres READ COMMITTED lock
+    // re-evaluation cannot delete a row concurrently re-owned by another user.
     sqlx::query(
         "DELETE FROM push_subscriptions
-         WHERE id IN (
+         WHERE user_id = $1
+           AND id IN (
              SELECT id
              FROM push_subscriptions
              WHERE user_id = $1 AND id <> $2
@@ -667,21 +683,8 @@ pub async fn subscribe_push(
     req_headers: HeaderMap,
     Json(payload): Json<SubscribePushRequest>,
 ) -> Result<Response, ApiError> {
-    if let Some(expected_header) = req_headers.get(EXPECTED_USER_ID_HEADER) {
-        let expected_id = expected_header
-            .to_str()
-            .ok()
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .ok_or_else(|| ApiError::bad_request("invalid X-Expected-User-Id header"))?;
-        if expected_id != user.id {
-            let mut resp =
-                ApiError::conflict("active session does not match expected user").into_response();
-            resp.headers_mut().insert(
-                HeaderName::from_static(USER_MISMATCH_HEADER),
-                HeaderValue::from_static("1"),
-            );
-            return Ok(resp);
-        }
+    if let Some(mismatch_resp) = check_expected_user_id(&req_headers, user.id)? {
+        return Ok(mismatch_resp);
     }
 
     if state.push.is_none() {
@@ -725,18 +728,24 @@ pub async fn unsubscribe_push(
     if endpoint.is_empty() {
         return Err(ApiError::bad_request("endpoint is required"));
     }
+    let canonical = url::Url::parse(endpoint)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| endpoint.to_string());
 
     // Intentionally allowed even when VAPID is disabled so devices can still
     // clean up stale server rows.
-    sqlx::query("DELETE FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2")
-        .bind(user.id)
-        .bind(endpoint)
-        .execute(&state.pool)
-        .await
-        .map_err(|err| {
-            tracing::error!(?err, "failed to delete push subscription");
-            ApiError::internal("failed to remove push subscription")
-        })?;
+    sqlx::query(
+        "DELETE FROM push_subscriptions WHERE user_id = $1 AND (endpoint = $2 OR endpoint = $3)",
+    )
+    .bind(user.id)
+    .bind(endpoint)
+    .bind(&canonical)
+    .execute(&state.pool)
+    .await
+    .map_err(|err| {
+        tracing::error!(?err, "failed to delete push subscription");
+        ApiError::internal("failed to remove push subscription")
+    })?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1112,7 +1121,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(report.removed, 2);
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.failed, 1);
 
         // Matching row was deleted; concurrently refreshed row survived key fencing.
         let remaining: Vec<Uuid> =

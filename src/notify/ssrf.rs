@@ -1,7 +1,5 @@
-use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +7,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use url::{Host, Url};
 
-pub const MAX_ENDPOINT_LEN: usize = 4096;
+pub const MAX_ENDPOINT_LEN: usize = 2048;
 
 /// Validates that a push endpoint is an `https://` public URL without userinfo,
 /// fragments, localhost/internal names, disallowed IP literals, or invalid ports.
@@ -19,7 +17,7 @@ pub const MAX_ENDPOINT_LEN: usize = 4096;
 /// custom DNS resolver).
 pub fn validate_endpoint(raw: &str) -> Result<Url, String> {
     if raw.is_empty() || raw.len() > MAX_ENDPOINT_LEN {
-        return Err("endpoint must be a non-empty https URL (max 4096 chars)".to_string());
+        return Err("endpoint must be a non-empty https URL (max 2048 chars)".to_string());
     }
     if raw != raw.trim() || raw.bytes().any(|b| b.is_ascii_control()) {
         return Err(
@@ -178,68 +176,41 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
     false
 }
 
-trait HostLookup: Send + Sync {
-    fn lookup<'a>(
-        &'a self,
-        host: &'a str,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send + 'a>>;
-}
-
-struct SystemLookup;
-
-impl HostLookup for SystemLookup {
-    fn lookup<'a>(
-        &'a self,
-        host: &'a str,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send + 'a>> {
-        Box::pin(async move {
-            let addrs = tokio::net::lookup_host((host, 0)).await?;
-            Ok(addrs.map(|sa| sa.ip()).collect())
-        })
+fn vet_resolved_ips(
+    host: &str,
+    ips: impl IntoIterator<Item = IpAddr>,
+) -> io::Result<Vec<SocketAddr>> {
+    let mut vetted = Vec::new();
+    for ip in ips {
+        if is_disallowed_ip(ip) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to connect to disallowed address {ip}"),
+            ));
+        }
+        vetted.push(SocketAddr::new(ip, 0));
     }
+    if vetted.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no addresses resolved for {host}"),
+        ));
+    }
+    Ok(vetted)
 }
 
 /// `reqwest` DNS resolver that refuses to return any address if *any* resolved
 /// IP falls in a disallowed range, then hands the exact vetted IPs to hyper so
 /// a DNS rebind between lookup and connect cannot slip through.
-pub struct SsrfSafeResolver {
-    lookup: Arc<dyn HostLookup>,
-}
-
-impl SsrfSafeResolver {
-    pub fn system() -> Self {
-        Self {
-            lookup: Arc::new(SystemLookup),
-        }
-    }
-
-    async fn resolve_host(&self, host: &str) -> Result<Vec<SocketAddr>, io::Error> {
-        let ips = self.lookup.lookup(host).await?;
-        if ips.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no addresses resolved for {host}"),
-            ));
-        }
-        for &ip in &ips {
-            if is_disallowed_ip(ip) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("refusing to connect to disallowed address {ip}"),
-                ));
-            }
-        }
-        Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect())
-    }
-}
+pub struct SsrfSafeResolver;
 
 impl Resolve for SsrfSafeResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let lookup = Arc::clone(&self.lookup);
+        let host = name.as_str().to_string();
         Box::pin(async move {
-            let resolver = SsrfSafeResolver { lookup };
-            let addrs = resolver.resolve_host(name.as_str()).await?;
-            let iter: Addrs = Box::new(addrs.into_iter());
+            let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let vetted = vet_resolved_ips(&host, addrs.map(|sa| sa.ip()))?;
+            let iter: Addrs = Box::new(vetted.into_iter());
             Ok(iter)
         })
     }
@@ -252,7 +223,7 @@ impl Resolve for SsrfSafeResolver {
 /// - Bounded connect and total request timeouts.
 pub fn build_hardened_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
-        .dns_resolver(Arc::new(SsrfSafeResolver::system()))
+        .dns_resolver(Arc::new(SsrfSafeResolver))
         .no_proxy()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(5))
@@ -263,20 +234,6 @@ pub fn build_hardened_client() -> Result<reqwest::Client, reqwest::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct FakeLookup {
-        ips: Vec<IpAddr>,
-    }
-
-    impl HostLookup for FakeLookup {
-        fn lookup<'a>(
-            &'a self,
-            _host: &'a str,
-        ) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send + 'a>> {
-            let ips = self.ips.clone();
-            Box::pin(async move { Ok(ips) })
-        }
-    }
 
     #[test]
     fn validates_public_https_endpoints_and_rejects_unsafe_urls() {
@@ -393,34 +350,29 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn resolver_rejects_mixed_public_and_private_answers() {
-        let mixed = SsrfSafeResolver {
-            lookup: Arc::new(FakeLookup {
-                ips: vec![
-                    "93.184.216.34".parse().unwrap(),
-                    "10.0.0.1".parse().unwrap(),
-                ],
-            }),
-        };
-        let err = mixed.resolve_host("rebind.example.com").await.unwrap_err();
+    #[test]
+    fn resolver_rejects_mixed_public_and_private_answers() {
+        let err = vet_resolved_ips(
+            "rebind.example.com",
+            [
+                "93.184.216.34".parse().unwrap(),
+                "10.0.0.1".parse().unwrap(),
+            ],
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
-        let empty = SsrfSafeResolver {
-            lookup: Arc::new(FakeLookup { ips: vec![] }),
-        };
-        let err = empty.resolve_host("missing.example.com").await.unwrap_err();
+        let err = vet_resolved_ips("missing.example.com", []).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
 
-        let public_only = SsrfSafeResolver {
-            lookup: Arc::new(FakeLookup {
-                ips: vec![
-                    "93.184.216.34".parse().unwrap(),
-                    "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap(),
-                ],
-            }),
-        };
-        let addrs = public_only.resolve_host("push.example.com").await.unwrap();
+        let addrs = vet_resolved_ips(
+            "push.example.com",
+            [
+                "93.184.216.34".parse().unwrap(),
+                "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap(),
+            ],
+        )
+        .unwrap();
         assert_eq!(addrs.len(), 2);
         assert_eq!(addrs[0].ip().to_string(), "93.184.216.34");
         assert_eq!(

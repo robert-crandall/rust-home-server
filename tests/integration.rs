@@ -4530,6 +4530,71 @@ async fn web_push_subscriptions_auth_cap_reown_and_disabled_cleanup() {
             .any(|s| s["endpoint"] == "https://push.example.com/user-a/20")
     );
 
+    // Equivalent URLs differing only by explicit :443 canonicalize to the same row,
+    // transferring ownership cleanly and supporting unsubscribe with either form.
+    assert_eq!(
+        client_a
+            .post(format!("{enabled_url}/api/push/subscribe"))
+            .json(&serde_json::json!({
+                "endpoint": "https://PUSH.EXAMPLE.COM:443/canon-sub",
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        client_b
+            .post(format!("{enabled_url}/api/push/subscribe"))
+            .json(&serde_json::json!({
+                "endpoint": "https://push.example.com/canon-sub",
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let subs_a_canon: Vec<serde_json::Value> = client_a
+        .get(format!("{enabled_url}/api/push/subscriptions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !subs_a_canon
+            .iter()
+            .any(|s| s["endpoint"].as_str().unwrap_or("").contains("canon-sub"))
+    );
+    assert_eq!(
+        client_b
+            .post(format!("{enabled_url}/api/push/unsubscribe"))
+            .json(&serde_json::json!({ "endpoint": "https://push.example.com:443/canon-sub" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let subs_b_canon: Vec<serde_json::Value> = client_b
+        .get(format!("{enabled_url}/api/push/subscriptions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !subs_b_canon
+            .iter()
+            .any(|s| s["endpoint"].as_str().unwrap_or("").contains("canon-sub"))
+    );
+
     // 3. When VAPID is disabled: login on disabled server, verify subscribe/test return 503
     //    while vapid-public-key, list, and unsubscribe still work so devices can clean up stale rows.
     let disabled_client = reqwest::Client::builder()
@@ -4601,7 +4666,7 @@ async fn web_push_subscriptions_auth_cap_reown_and_disabled_cleanup() {
         .json()
         .await
         .unwrap();
-    assert_eq!(subs_after_disabled_unsub.len(), 19);
+    assert_eq!(subs_after_disabled_unsub.len(), 18);
     assert!(
         !subs_after_disabled_unsub
             .iter()

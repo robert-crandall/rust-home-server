@@ -624,6 +624,30 @@ async fn me(AuthenticatedUser(user): AuthenticatedUser) -> Json<User> {
     Json(user)
 }
 
+pub(crate) fn check_expected_user_id(
+    req_headers: &HeaderMap,
+    actual_user_id: Uuid,
+) -> Result<Option<Response>, ApiError> {
+    let Some(expected_header) = req_headers.get(EXPECTED_USER_ID_HEADER) else {
+        return Ok(None);
+    };
+    let expected_id = expected_header
+        .to_str()
+        .ok()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| ApiError::bad_request("invalid X-Expected-User-Id header"))?;
+    if expected_id != actual_user_id {
+        let mut resp =
+            ApiError::conflict("active session does not match expected user").into_response();
+        resp.headers_mut().insert(
+            HeaderName::from_static(USER_MISMATCH_HEADER),
+            HeaderValue::from_static("1"),
+        );
+        return Ok(Some(resp));
+    }
+    Ok(None)
+}
+
 #[utoipa::path(
     patch,
     path = "/api/auth/me",
@@ -647,21 +671,8 @@ async fn update_me(
     req_headers: HeaderMap,
     Json(payload): Json<UpdateMeRequest>,
 ) -> Result<Response, ApiError> {
-    if let Some(expected_header) = req_headers.get(EXPECTED_USER_ID_HEADER) {
-        let expected_id = expected_header
-            .to_str()
-            .ok()
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .ok_or_else(|| ApiError::bad_request("invalid X-Expected-User-Id header"))?;
-        if expected_id != user.id {
-            let mut resp =
-                ApiError::conflict("active session does not match expected user").into_response();
-            resp.headers_mut().insert(
-                HeaderName::from_static(USER_MISMATCH_HEADER),
-                HeaderValue::from_static("1"),
-            );
-            return Ok(resp);
-        }
+    if let Some(mismatch_resp) = check_expected_user_id(&req_headers, user.id)? {
+        return Ok(mismatch_resp);
     }
 
     if payload.name.is_none() && payload.timezone.is_none() {

@@ -1791,6 +1791,9 @@ describe("Rust Home Server SPA foundation", () => {
           events.push("POST /api/push/unsubscribe");
           return new Response(null, { status: 204 });
         }
+        if (url.pathname === "/api/push/subscriptions" && req.method === "GET") {
+          return jsonResponse([]);
+        }
         if (url.pathname === "/api/push/subscribe" && req.method === "POST") {
           events.push(
             `POST /api/push/subscribe:${req.headers.get("X-Expected-User-Id") ?? ""}`,
@@ -1895,6 +1898,34 @@ describe("Rust Home Server SPA foundation", () => {
         expect(host.querySelector('[data-user="user-push-1"]')).not.toBeNull();
       });
       authRef!.markUnauthorized();
+      await waitFor(() => {
+        expect(events).toContain("local.unsubscribe");
+      });
+      expect(events).not.toContain("POST /api/push/unsubscribe");
+
+      // 4. Shared-device user switch locally unsubscribes a foreign endpoint without calling server unsubscribe.
+      events.length = 0;
+      currentUser = {
+        id: "user-push-1",
+        email: "push@example.com",
+        name: "Push User",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      await authRef!.revalidate();
+      await waitFor(() => {
+        expect(host.querySelector('[data-user="user-push-1"]')).not.toBeNull();
+      });
+      currentUser = {
+        id: "user-push-2",
+        email: "push2@example.com",
+        name: "Push User 2",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      await authRef!.revalidate();
       await waitFor(() => {
         expect(events).toContain("local.unsubscribe");
       });

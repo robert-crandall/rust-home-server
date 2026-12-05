@@ -540,6 +540,11 @@ mod tests {
             &Method::DELETE,
             "/api/tokens/abc"
         ));
+        assert!(!should_apply_idempotency(&Method::POST, "/api/push"));
+        assert!(!should_apply_idempotency(
+            &Method::POST,
+            "/api/push/subscribe"
+        ));
         assert!(!should_apply_idempotency(&Method::POST, "/api/files"));
         assert!(should_apply_idempotency(
             &Method::DELETE,

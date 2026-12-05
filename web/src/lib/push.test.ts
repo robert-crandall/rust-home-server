@@ -1,7 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  cleanupForeignDevicePushSubscription,
+  getPushCapability,
   invalidateDevicePushSubscription,
   isDeviceSubscribedOnServer,
+  isIosBrowser,
+  isPushSupported,
+  isStandalonePwa,
+  removeServerPushSubscription,
   restoreServerPushSubscription,
   sendTestNotification,
   subscribeToPush,
@@ -248,34 +254,44 @@ describe("push helpers", () => {
     };
 
     // Skips restore if browser subscription changed to a different endpoint.
-    const skipped = await restoreServerPushSubscription(captured, "user-1", {
-      getRegistration: async () => ({
-        pushManager: {
-          getSubscription: async () =>
-            makeFakeSub({ endpoint: "https://push.example.com/sub/other" }),
-          subscribe: vi.fn(),
-        },
-      }),
-      postSubscribe,
-    });
+    const skipped = await restoreServerPushSubscription(
+      captured,
+      "user-1",
+      { status: "removed" },
+      {
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () =>
+              makeFakeSub({ endpoint: "https://push.example.com/sub/other" }),
+            subscribe: vi.fn(),
+          },
+        }),
+        postSubscribe,
+      },
+    );
     expect(skipped).toBe(false);
     expect(postSubscribe).not.toHaveBeenCalled();
 
     // Restores with expectedUserId when browser endpoint is still current.
-    const restored = await restoreServerPushSubscription(captured, "user-1", {
-      getRegistration: async () => ({
-        pushManager: {
-          getSubscription: async () =>
-            makeFakeSub({
-              endpoint: "https://push.example.com/sub/restore",
-              p256dh: "BKey",
-              auth: "Auth",
-            }),
-          subscribe: vi.fn(),
-        },
-      }),
-      postSubscribe,
-    });
+    const restored = await restoreServerPushSubscription(
+      captured,
+      "user-1",
+      { status: "removed" },
+      {
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () =>
+              makeFakeSub({
+                endpoint: "https://push.example.com/sub/restore",
+                p256dh: "BKey",
+                auth: "Auth",
+              }),
+            subscribe: vi.fn(),
+          },
+        }),
+        postSubscribe,
+      },
+    );
     expect(restored).toBe(true);
     expect(postSubscribe).toHaveBeenCalledWith(
       {
@@ -284,5 +300,215 @@ describe("push helpers", () => {
       },
       "user-1",
     );
+
+    // Timed-out server unsubscribe returns pending handle and still restores once settled.
+    let resolveLateUnsub: ((ok: boolean) => void) | undefined;
+    const removal = await removeServerPushSubscription(
+      "https://push.example.com/sub/restore",
+      {
+        timeoutMs: 15,
+        postUnsubscribe: () =>
+          new Promise<boolean>((resolve) => {
+            resolveLateUnsub = resolve;
+          }),
+      },
+    );
+    expect(removal.status).toBe("timed_out");
+    expect(removal.pending).toBeDefined();
+    postSubscribe.mockClear();
+    const restorePromise = restoreServerPushSubscription(
+      captured,
+      "user-1",
+      removal,
+      {
+        timeoutMs: 500,
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () =>
+              makeFakeSub({
+                endpoint: "https://push.example.com/sub/restore",
+                p256dh: "BKey",
+                auth: "Auth",
+              }),
+            subscribe: vi.fn(),
+          },
+        }),
+        postSubscribe,
+      },
+    );
+    resolveLateUnsub?.(true);
+    expect(await restorePromise).toBe(true);
+    expect(postSubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles failed rotation unsubscribe, pushManager.subscribe rejection, and foreign-subscription cleanup", async () => {
+    const oldKey = urlBase64ToUint8Array("AAAA");
+    const stuckSub = makeFakeSub({
+      applicationServerKey: oldKey.buffer,
+      unsubscribe: vi.fn(async () => false),
+    });
+    const subscribeSpy = vi.fn();
+    const rotFail = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "granted",
+      getVapidKey: async () => ({ enabled: true, publicKey: "BBBB" }),
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => stuckSub,
+          subscribe: subscribeSpy,
+        },
+      }),
+    });
+    expect(rotFail.ok).toBe(false);
+    expect(subscribeSpy).not.toHaveBeenCalled();
+
+    const subReject = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "granted",
+      getVapidKey: async () => ({ enabled: true, publicKey: "BBBB" }),
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => null,
+          subscribe: async () => {
+            throw new Error("push service unreachable");
+          },
+        },
+      }),
+    });
+    expect(subReject.ok).toBe(false);
+    expect(subReject.error).toMatch(/Could not subscribe/);
+
+    // Preserves subscription already owned by new user; invalidates foreign subscription.
+    const ownedUnsub = vi.fn(async () => true);
+    const ownedSub = makeFakeSub({
+      endpoint: "https://push.example.com/sub/owned",
+      unsubscribe: ownedUnsub,
+    });
+    expect(
+      await cleanupForeignDevicePushSubscription({
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () => ownedSub,
+            subscribe: vi.fn(),
+          },
+        }),
+        listSubscriptions: async () => ({
+          subscriptions: [
+            {
+              endpoint: "https://push.example.com/sub/owned",
+              createdAt: "2026-12-05T00:00:00Z",
+            },
+          ],
+        }),
+      }),
+    ).toBe("absent");
+    expect(ownedUnsub).not.toHaveBeenCalled();
+
+    const foreignUnsub = vi.fn(async () => true);
+    const foreignSub = makeFakeSub({
+      endpoint: "https://push.example.com/sub/foreign",
+      unsubscribe: foreignUnsub,
+    });
+    expect(
+      await cleanupForeignDevicePushSubscription({
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () => foreignSub,
+            subscribe: vi.fn(),
+          },
+        }),
+        listSubscriptions: async () => ({ subscriptions: [] }),
+      }),
+    ).toBe("invalidated");
+    expect(foreignUnsub).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports browser push capability and iOS Home Screen install requirements", () => {
+    const origUa = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+    const origTouch = Object.getOwnPropertyDescriptor(navigator, "maxTouchPoints");
+    const origStandalone = Object.getOwnPropertyDescriptor(navigator, "standalone");
+    const origMatchMedia = window.matchMedia;
+    const origSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+    const origPm = Object.getOwnPropertyDescriptor(window, "PushManager");
+    const origNotif = Object.getOwnPropertyDescriptor(window, "Notification");
+
+    try {
+      // Missing browser APIs report unsupported.
+      delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      expect(isPushSupported()).toBe(false);
+      expect(getPushCapability().permission).toBe("unsupported");
+
+      // iPhone outside standalone mode requires Home Screen install.
+      Object.defineProperty(navigator, "userAgent", {
+        configurable: true,
+        value: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
+      });
+      Object.defineProperty(navigator, "standalone", {
+        configurable: true,
+        value: false,
+      });
+      window.matchMedia = vi.fn(() => ({ matches: false }) as MediaQueryList);
+      expect(isIosBrowser()).toBe(true);
+      expect(isStandalonePwa()).toBe(false);
+      expect(getPushCapability().requiresHomeScreenInstall).toBe(true);
+
+      // Desktop-mode iPad in standalone mode does not require install.
+      Object.defineProperty(navigator, "userAgent", {
+        configurable: true,
+        value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      });
+      Object.defineProperty(navigator, "maxTouchPoints", {
+        configurable: true,
+        value: 5,
+      });
+      Object.defineProperty(navigator, "standalone", {
+        configurable: true,
+        value: true,
+      });
+      expect(isIosBrowser()).toBe(true);
+      expect(isStandalonePwa()).toBe(true);
+      expect(getPushCapability().requiresHomeScreenInstall).toBe(false);
+
+      // Supported browser with matchMedia standalone reports granted permission.
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: {},
+      });
+      Object.defineProperty(window, "PushManager", {
+        configurable: true,
+        value: function PushManager() {},
+      });
+      Object.defineProperty(window, "Notification", {
+        configurable: true,
+        value: { permission: "granted" },
+      });
+      Object.defineProperty(navigator, "standalone", {
+        configurable: true,
+        value: false,
+      });
+      window.matchMedia = vi.fn(() => ({ matches: true }) as MediaQueryList);
+      expect(isStandalonePwa()).toBe(true);
+      expect(getPushCapability()).toEqual({
+        supported: true,
+        permission: "granted",
+        requiresHomeScreenInstall: false,
+      });
+    } finally {
+      window.matchMedia = origMatchMedia;
+      for (const [target, key, desc] of [
+        [navigator, "userAgent", origUa],
+        [navigator, "maxTouchPoints", origTouch],
+        [navigator, "standalone", origStandalone],
+        [navigator, "serviceWorker", origSw],
+        [window, "PushManager", origPm],
+        [window, "Notification", origNotif],
+      ] as const) {
+        if (desc) {
+          Object.defineProperty(target, key, desc);
+        } else {
+          delete (target as unknown as Record<string, unknown>)[key];
+        }
+      }
+    }
   });
 });
