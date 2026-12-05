@@ -148,24 +148,41 @@ fn make_migration_creates_valid_timestamped_file_and_rejects_invalid_names() {
     assert!(chrono::NaiveDateTime::parse_from_str(ts, "%Y%m%d%H%M%S").is_ok());
     assert_eq!(rest, "add_sample_items.sql");
     assert!(temp.path().join(rel_path).is_file());
+    assert!(!temp.path().join(format!("migrations/.{ts}.lock")).exists());
 
-    // Pre-seed adjacent UTC seconds so a different NAME collides deterministically
-    // even if the wall clock crosses a second boundary between commands.
-    let now = chrono::Utc::now();
-    for offset in 0..=3 {
-        let colliding_ts = (now + chrono::Duration::seconds(offset))
-            .format("%Y%m%d%H%M%S")
-            .to_string();
-        let colliding_path = temp
-            .path()
-            .join(format!("migrations/{colliding_ts}_existing_other.sql"));
-        std::fs::write(&colliding_path, "").expect("seed colliding timestamp file");
+    // Pin `date` via a PATH stub so same-second collision tests are deterministic.
+    const FIXED_TS: &str = "20261205010203";
+    let fake_bin = temp.path().join("bin");
+    std::fs::create_dir(&fake_bin).expect("create fake bin");
+    let fake_date = fake_bin.join("date");
+    std::fs::write(&fake_date, format!("#!/bin/sh\necho {FIXED_TS}\n")).expect("write fake date");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_date, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake date");
     }
+    let stubbed_path = std::env::join_paths(
+        std::iter::once(fake_bin).chain(
+            std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ),
+    )
+    .expect("join PATH");
+
+    std::fs::write(
+        temp.path()
+            .join(format!("migrations/{FIXED_TS}_existing_other.sql")),
+        "",
+    )
+    .expect("seed colliding timestamp file");
     let collide = std::process::Command::new("make")
         .arg("-f")
         .arg(&makefile)
         .arg("migration")
         .arg("NAME=different_name_same_second")
+        .env("PATH", &stubbed_path)
         .current_dir(temp.path())
         .output()
         .expect("run colliding make migration");
@@ -173,6 +190,41 @@ fn make_migration_creates_valid_timestamped_file_and_rejects_invalid_names() {
         !collide.status.success(),
         "expected make migration to reject duplicate timestamp version even with a different NAME"
     );
+    assert!(
+        !temp
+            .path()
+            .join(format!("migrations/.{FIXED_TS}.lock"))
+            .exists(),
+        "collision failure should clean up its timestamp lock"
+    );
+
+    // Pre-seed timestamp lock dir to verify concurrent callers fail without
+    // creating a duplicate migration or removing another caller's lock.
+    let lock_temp = tempfile::tempdir().expect("lock tempdir");
+    let lock_dir = lock_temp
+        .path()
+        .join(format!("migrations/.{FIXED_TS}.lock"));
+    std::fs::create_dir_all(&lock_dir).expect("seed timestamp lock dir");
+    let locked = std::process::Command::new("make")
+        .arg("-f")
+        .arg(&makefile)
+        .arg("migration")
+        .arg("NAME=concurrent_second_caller")
+        .env("PATH", &stubbed_path)
+        .current_dir(lock_temp.path())
+        .output()
+        .expect("run locked make migration");
+    assert!(
+        !locked.status.success(),
+        "expected make migration to fail when timestamp lock is held"
+    );
+    assert!(lock_dir.is_dir());
+    let created_sql: Vec<_> = std::fs::read_dir(lock_temp.path().join("migrations"))
+        .expect("read locked migrations dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".sql"))
+        .collect();
+    assert!(created_sql.is_empty());
 }
 
 #[test]

@@ -20,6 +20,11 @@ migration: ## Create a new UTC timestamped SQL migration (NAME=add_items)
 	@case "$${NAME}" in ''|[!a-z]*|*[!a-z0-9_]*) echo "Error: NAME must start with a lowercase letter and contain only [a-z0-9_]." >&2; exit 1;; esac
 	@mkdir -p migrations
 	@ts="$$(date -u +%Y%m%d%H%M%S)"; \
+	  lock="migrations/.$${ts}.lock"; \
+	  mkdir "$$lock" 2>/dev/null || { echo "Error: a migration for timestamp $${ts} is already in progress; retry in 1s" >&2; exit 1; }; \
+	  trap 'rmdir "$$lock" 2>/dev/null || true' EXIT; \
+	  trap 'exit 130' INT; \
+	  trap 'exit 143' TERM; \
 	  set -- migrations/"$${ts}"_*.sql; \
 	  if [ -e "$$1" ]; then echo "Error: a migration for timestamp $${ts} already exists ($$1); retry in 1s" >&2; exit 1; fi; \
 	  file="migrations/$${ts}_$${NAME}.sql"; \
