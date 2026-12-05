@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use crate::files::DEFAULT_UPLOAD_MAX_BYTES;
+use crate::notify::crypto::VapidConfig;
 use crate::timezone::{DEFAULT_TIMEZONE, Tz, parse_timezone};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +40,7 @@ pub struct Config {
     pub default_timezone: Tz,
     pub upload_dir: Option<PathBuf>,
     pub upload_max_bytes: usize,
+    pub vapid: Option<VapidConfig>,
 }
 
 impl Config {
@@ -174,6 +176,8 @@ impl Config {
 
         let upload_max_bytes = parse_upload_max_bytes(vars)?;
 
+        let vapid = parse_vapid_config(vars)?;
+
         Ok(Self {
             database_url,
             listen_addr,
@@ -185,7 +189,32 @@ impl Config {
             default_timezone,
             upload_dir,
             upload_max_bytes,
+            vapid,
         })
+    }
+}
+
+fn parse_vapid_config(vars: &BTreeMap<String, String>) -> Result<Option<VapidConfig>, String> {
+    let pub_key = vars
+        .get("VAPID_PUBLIC_KEY")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty());
+    let priv_key = vars
+        .get("VAPID_PRIVATE_KEY")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty());
+    let subject = vars
+        .get("VAPID_SUBJECT")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty());
+
+    match (pub_key, priv_key, subject) {
+        (None, None, None) => Ok(None),
+        (Some(p), Some(s), Some(sub)) => VapidConfig::from_raw(p, s, sub).map(Some),
+        _ => Err(
+            "VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, and VAPID_SUBJECT must either all be set or all be unset"
+                .to_string(),
+        ),
     }
 }
 
@@ -517,5 +546,52 @@ mod tests {
                 "UPLOAD_MAX_BYTES={bad} must fail"
             );
         }
+    }
+
+    #[test]
+    fn validates_optional_vapid_config() {
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "DATABASE_URL".into(),
+            "postgres://localhost/rust_home_server".into(),
+        );
+        assert_eq!(Config::from_map(&vars).unwrap().vapid, None);
+
+        // Empty strings stay cleanly disabled.
+        vars.insert("VAPID_PUBLIC_KEY".into(), String::new());
+        vars.insert("VAPID_PRIVATE_KEY".into(), String::new());
+        vars.insert("VAPID_SUBJECT".into(), String::new());
+        assert_eq!(Config::from_map(&vars).unwrap().vapid, None);
+
+        // Whitespace-only must fail instead of silently disabling push.
+        vars.insert("VAPID_SUBJECT".into(), "   ".into());
+        assert!(Config::from_map(&vars).is_err());
+
+        let (pub_b64, priv_b64) = crate::notify::crypto::tests::generate_test_vapid_pair();
+
+        // Partial subsets fail loudly.
+        vars.clear();
+        vars.insert(
+            "DATABASE_URL".into(),
+            "postgres://localhost/rust_home_server".into(),
+        );
+        vars.insert("VAPID_PUBLIC_KEY".into(), pub_b64.clone());
+        assert!(Config::from_map(&vars).is_err());
+
+        vars.insert("VAPID_PRIVATE_KEY".into(), priv_b64.clone());
+        assert!(Config::from_map(&vars).is_err());
+
+        // Complete valid config succeeds and redacts private key in Debug.
+        vars.insert("VAPID_SUBJECT".into(), "mailto:alerts@example.com".into());
+        let cfg = Config::from_map(&vars).unwrap();
+        let vapid = cfg.vapid.as_ref().expect("vapid enabled");
+        assert_eq!(vapid.public_key, pub_b64);
+        assert_eq!(vapid.subject, "mailto:alerts@example.com");
+        assert!(!format!("{vapid:?}").contains(&priv_b64));
+
+        // Mismatched keypair fails loudly.
+        let (other_pub, _) = crate::notify::crypto::tests::generate_test_vapid_pair();
+        vars.insert("VAPID_PUBLIC_KEY".into(), other_pub);
+        assert!(Config::from_map(&vars).is_err());
     }
 }

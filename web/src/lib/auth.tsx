@@ -15,6 +15,12 @@ import {
   type User,
 } from "./api/client";
 import { clearUserReadCache, deleteUserOfflineDatabase } from "./offline/storage";
+import {
+  captureDeviceSubscription,
+  invalidateDevicePushSubscription,
+  removeServerPushSubscription,
+  restoreServerPushSubscription,
+} from "./push";
 
 const AUTH_SNAPSHOT_KEY = "rust-home-server:auth:v1";
 const AUTH_CHANNEL_NAME = "rust-home-server:auth";
@@ -186,8 +192,10 @@ export function AuthProvider(props: { children: JSX.Element }) {
     if (prevId && next && prevId !== next.id) {
       advanceSessionEpoch();
       // User switched on a shared device: drop previous read cache only so
-      // any unsynced outbox items in the previous user's DB are not destroyed.
+      // any unsynced outbox items in the previous user's DB are not destroyed,
+      // and locally tear down any browser push subscription for the prior user.
       void clearUserReadCache(prevId);
+      void invalidateDevicePushSubscription();
     }
     currentUser = next;
     setUserSignal(next);
@@ -251,6 +259,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
       // never silently destroys unsynced writes.
       void clearUserReadCache(prevId);
     }
+    void invalidateDevicePushSubscription();
     currentUser = null;
     setUserSignal(null);
     setVerified(false);
@@ -511,14 +520,26 @@ export function AuthProvider(props: { children: JSX.Element }) {
 
   async function logout(): Promise<{ error?: string }> {
     const signingOutUserId = currentUser?.id ?? null;
+    // Remove this device's push subscription row while the session is still
+    // valid; if sign-out fails, restore it guarded by X-Expected-User-Id.
+    const capturedPushSub = await captureDeviceSubscription();
+    const serverPushRemoved = capturedPushSub?.endpoint
+      ? await removeServerPushSubscription(capturedPushSub.endpoint)
+      : false;
     let logoutUrl: string | null | undefined;
     try {
       const { data, error, response } = await api.POST("/api/auth/logout");
       if (error || !response.ok) {
+        if (serverPushRemoved && capturedPushSub && signingOutUserId) {
+          void restoreServerPushSubscription(capturedPushSub, signingOutUserId);
+        }
         return { error: error?.error ?? "Unable to sign out." };
       }
       logoutUrl = data?.logoutUrl;
     } catch {
+      if (serverPushRemoved && capturedPushSub && signingOutUserId) {
+        void restoreServerPushSubscription(capturedPushSub, signingOutUserId);
+      }
       return { error: "Could not reach the server to sign out." };
     }
     authGeneration += 1;
@@ -527,6 +548,9 @@ export function AuthProvider(props: { children: JSX.Element }) {
     if (signingOutUserId) {
       await deleteUserOfflineDatabase(signingOutUserId);
     }
+    // Bounded, non-throwing local teardown completes before any SSO redirect
+    // navigation so proxy/Access sign-out cannot abort unsubscribe().
+    await invalidateDevicePushSubscription();
     currentUser = null;
     setUserSignal(null);
     setVerified(false);

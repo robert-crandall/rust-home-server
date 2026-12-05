@@ -4165,3 +4165,448 @@ async fn files_upload_download_thumbnail_delete_isolation_and_limits() {
 
     tdb.teardown().await;
 }
+
+fn generate_integration_p256_pair() -> (String, String) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
+
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let der = pkcs8.as_ref();
+    let pos = der.windows(2).position(|w| w == [0x04, 0x20]).unwrap();
+    (
+        URL_SAFE_NO_PAD.encode(kp.public_key().as_ref()),
+        URL_SAFE_NO_PAD.encode(&der[pos + 2..pos + 34]),
+    )
+}
+
+#[tokio::test]
+async fn web_push_subscriptions_auth_cap_reown_and_disabled_cleanup() {
+    let Some(tdb) = TestDb::setup().await else {
+        return;
+    };
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use std::sync::Arc;
+
+    // 1. Server with push DISABLED.
+    let disabled_url = spawn_in_process_server(tdb.pool.clone()).await;
+
+    // 2. Server with push ENABLED sharing the same database.
+    let (vapid_pub, vapid_priv) = generate_integration_p256_pair();
+    let vapid_cfg = app::notify::crypto::VapidConfig::from_raw(
+        &vapid_pub,
+        &vapid_priv,
+        "mailto:alerts@example.com",
+    )
+    .unwrap();
+    let push_service =
+        Arc::new(app::notify::PushService::new(tdb.pool.clone(), vapid_cfg).unwrap());
+    let mut enabled_state = AppState::new(tdb.pool.clone());
+    enabled_state.push = Some(push_service);
+    let enabled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let enabled_addr = enabled_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(enabled_listener, build_router(enabled_state)).await;
+    });
+    let enabled_url = format!("http://{enabled_addr}");
+
+    let client_a = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let client_b = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let bare = reqwest::Client::new();
+
+    // Register two users on the enabled server.
+    let user_a: serde_json::Value = client_a
+        .post(format!("{enabled_url}/api/auth/register"))
+        .json(&serde_json::json!({
+            "email": "push-a@example.com",
+            "password": "password-1234",
+            "name": "Push A"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let user_a_id = user_a["id"].as_str().unwrap().to_string();
+
+    let user_b: serde_json::Value = client_b
+        .post(format!("{enabled_url}/api/auth/register"))
+        .json(&serde_json::json!({
+            "email": "push-b@example.com",
+            "password": "password-1234",
+            "name": "Push B"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let user_b_id = user_b["id"].as_str().unwrap().to_string();
+
+    // Mint a bearer PAT for user A and confirm all 5 push endpoints reject PATs with 403.
+    let token_resp: serde_json::Value = client_a
+        .post(format!("{enabled_url}/api/tokens"))
+        .json(&serde_json::json!({ "name": "mcp-test" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pat = token_resp["token"].as_str().unwrap().to_string();
+
+    let (valid_p256dh, _) = generate_integration_p256_pair();
+    let valid_auth = URL_SAFE_NO_PAD.encode([9u8; 16]);
+
+    for (method, path, body) in [
+        (reqwest::Method::GET, "/api/push/vapid-public-key", None),
+        (reqwest::Method::GET, "/api/push/subscriptions", None),
+        (
+            reqwest::Method::POST,
+            "/api/push/subscribe",
+            Some(serde_json::json!({
+                "endpoint": "https://push.example.com/sub/pat",
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            })),
+        ),
+        (
+            reqwest::Method::POST,
+            "/api/push/unsubscribe",
+            Some(serde_json::json!({ "endpoint": "https://push.example.com/sub/pat" })),
+        ),
+        (reqwest::Method::POST, "/api/push/test", None),
+    ] {
+        let mut req = bare
+            .request(method, format!("{enabled_url}{path}"))
+            .bearer_auth(&pat);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        assert_eq!(
+            req.send().await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "PAT must be forbidden on {path}"
+        );
+    }
+
+    // Cross-origin POST is rejected by CSRF middleware.
+    assert_eq!(
+        client_a
+            .post(format!("{enabled_url}/api/push/subscribe"))
+            .header("Origin", "https://evil.example.net")
+            .json(&serde_json::json!({
+                "endpoint": "https://push.example.com/sub/csrf",
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Discovery returns enabled=true + canonical public key.
+    let key_info: serde_json::Value = client_a
+        .get(format!("{enabled_url}/api/push/vapid-public-key"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(key_info["enabled"], true);
+    assert_eq!(key_info["publicKey"], vapid_pub);
+
+    // Test endpoint returns 409 when the user has 0 subscriptions.
+    assert_eq!(
+        client_a
+            .post(format!("{enabled_url}/api/push/test"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // SSRF and off-curve key material are rejected with 422.
+    assert_eq!(
+        client_a
+            .post(format!("{enabled_url}/api/push/subscribe"))
+            .json(&serde_json::json!({
+                "endpoint": "https://169.254.169.254/latest/meta-data",
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let mut off_curve = [0u8; 65];
+    off_curve[0] = 0x04;
+    assert_eq!(
+        client_a
+            .post(format!("{enabled_url}/api/push/subscribe"))
+            .json(&serde_json::json!({
+                "endpoint": "https://push.example.com/sub/bad-curve",
+                "keys": {
+                    "p256dh": URL_SAFE_NO_PAD.encode(off_curve),
+                    "auth": valid_auth
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    // X-Expected-User-Id mismatch returns 409 + X-User-Mismatch: 1 without writing a row.
+    let mismatch = client_a
+        .post(format!("{enabled_url}/api/push/subscribe"))
+        .header("X-Expected-User-Id", &user_b_id)
+        .json(&serde_json::json!({
+            "endpoint": "https://push.example.com/sub/mismatch",
+            "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), StatusCode::CONFLICT);
+    assert_eq!(mismatch.headers()["x-user-mismatch"], "1");
+
+    // Fill user A and user B to capacity (20 subscriptions each) with monotonic created_at.
+    for i in 0..20 {
+        let ep_a = format!("https://push.example.com/user-a/{i:02}");
+        assert_eq!(
+            client_a
+                .post(format!("{enabled_url}/api/push/subscribe"))
+                .header("X-Expected-User-Id", &user_a_id)
+                .json(&serde_json::json!({
+                    "endpoint": ep_a,
+                    "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let ep_b = format!("https://push.example.com/user-b/{i:02}");
+        assert_eq!(
+            client_b
+                .post(format!("{enabled_url}/api/push/subscribe"))
+                .json(&serde_json::json!({
+                    "endpoint": ep_b,
+                    "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    // Adding a 21st subscription for user A evicts user A's oldest (`user-a/00`) and caps at 20.
+    assert_eq!(
+        client_a
+            .post(format!("{enabled_url}/api/push/subscribe"))
+            .json(&serde_json::json!({
+                "endpoint": "https://push.example.com/user-a/20",
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let subs_a: Vec<serde_json::Value> = client_a
+        .get(format!("{enabled_url}/api/push/subscriptions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(subs_a.len(), 20);
+    assert!(
+        !subs_a
+            .iter()
+            .any(|s| s["endpoint"] == "https://push.example.com/user-a/00")
+    );
+    assert!(
+        subs_a
+            .iter()
+            .any(|s| s["endpoint"] == "https://push.example.com/user-a/20")
+    );
+
+    // Opposing concurrent re-owns between two capped users must both succeed without deadlock failure.
+    let (res_a, res_b) = tokio::join!(
+        client_a
+            .post(format!("{enabled_url}/api/push/subscribe"))
+            .json(&serde_json::json!({
+                "endpoint": "https://push.example.com/user-b/00",
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send(),
+        client_b
+            .post(format!("{enabled_url}/api/push/subscribe"))
+            .json(&serde_json::json!({
+                "endpoint": "https://push.example.com/user-a/01",
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send(),
+    );
+    assert_eq!(res_a.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(res_b.unwrap().status(), StatusCode::NO_CONTENT);
+
+    let subs_a_after: Vec<serde_json::Value> = client_a
+        .get(format!("{enabled_url}/api/push/subscriptions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let subs_b_after: Vec<serde_json::Value> = client_b
+        .get(format!("{enabled_url}/api/push/subscriptions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(subs_a_after.len(), 20);
+    assert_eq!(subs_b_after.len(), 20);
+    assert!(
+        subs_a_after
+            .iter()
+            .any(|s| s["endpoint"] == "https://push.example.com/user-b/00")
+    );
+    assert!(
+        subs_b_after
+            .iter()
+            .any(|s| s["endpoint"] == "https://push.example.com/user-a/01")
+    );
+
+    // User isolation: user B cannot unsubscribe user A's endpoint.
+    assert_eq!(
+        client_b
+            .post(format!("{enabled_url}/api/push/unsubscribe"))
+            .json(&serde_json::json!({ "endpoint": "https://push.example.com/user-a/20" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let subs_a_still: Vec<serde_json::Value> = client_a
+        .get(format!("{enabled_url}/api/push/subscriptions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        subs_a_still
+            .iter()
+            .any(|s| s["endpoint"] == "https://push.example.com/user-a/20")
+    );
+
+    // 3. When VAPID is disabled: login on disabled server, verify subscribe/test return 503
+    //    while vapid-public-key, list, and unsubscribe still work so devices can clean up stale rows.
+    let disabled_client = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    assert_eq!(
+        disabled_client
+            .post(format!("{disabled_url}/api/auth/login"))
+            .json(&serde_json::json!({
+                "email": "push-a@example.com",
+                "password": "password-1234"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let disabled_key: serde_json::Value = disabled_client
+        .get(format!("{disabled_url}/api/push/vapid-public-key"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disabled_key["enabled"], false);
+    assert!(disabled_key["publicKey"].is_null());
+
+    assert_eq!(
+        disabled_client
+            .post(format!("{disabled_url}/api/push/subscribe"))
+            .json(&serde_json::json!({
+                "endpoint": "https://push.example.com/user-a/disabled-new",
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        disabled_client
+            .post(format!("{disabled_url}/api/push/test"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        disabled_client
+            .post(format!("{disabled_url}/api/push/unsubscribe"))
+            .json(&serde_json::json!({ "endpoint": "https://push.example.com/user-a/20" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let subs_after_disabled_unsub: Vec<serde_json::Value> = disabled_client
+        .get(format!("{disabled_url}/api/push/subscriptions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(subs_after_disabled_unsub.len(), 19);
+    assert!(
+        !subs_after_disabled_unsub
+            .iter()
+            .any(|s| s["endpoint"] == "https://push.example.com/user-a/20")
+    );
+
+    tdb.teardown().await;
+}

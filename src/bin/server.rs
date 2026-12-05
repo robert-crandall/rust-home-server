@@ -1,4 +1,5 @@
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use app::auth::{CfAccessAuth, ForwardAuth};
@@ -6,6 +7,7 @@ use app::config::{Config, healthcheck_url_from_env};
 use app::db::connect_and_migrate;
 use app::files::UploadStore;
 use app::household::HouseholdProfiles;
+use app::notify::PushService;
 use app::routes::{AppState, ErrorBody, build_router};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderValue, StatusCode, Uri};
@@ -47,6 +49,16 @@ async fn main() -> ExitCode {
     };
 
     let uploads = UploadStore::open_optional(cfg.upload_dir.as_deref(), cfg.upload_max_bytes);
+    let push = match cfg.vapid {
+        Some(vapid) => match PushService::new(pool.clone(), vapid) {
+            Ok(service) => Some(Arc::new(service)),
+            Err(err) => {
+                eprintln!("push notification setup failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
 
     let app = build_router(AppState {
         pool,
@@ -57,6 +69,7 @@ async fn main() -> ExitCode {
         household: cfg.household_users_file.map(HouseholdProfiles::new),
         default_timezone: cfg.default_timezone,
         uploads,
+        push,
     })
     .fallback(serve_spa);
 
@@ -383,6 +396,13 @@ mod tests {
         assert!(
             sw.contains("BUILD_HASH"),
             "sw.js must embed a content build hash"
+        );
+        assert!(
+            sw.contains(r#"addEventListener("push""#)
+                && sw.contains("event.waitUntil(handlers.handlePush(")
+                && sw.contains(r#"addEventListener("notificationclick""#)
+                && sw.contains("event.waitUntil(handlers.handleNotificationClick("),
+            "sw.js must wire push and notificationclick listeners with waitUntil"
         );
         for expected in [
             "\"/index.html\"",

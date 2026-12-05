@@ -4,6 +4,7 @@ import {
   shouldBypassPath,
   type SwCacheLike,
   type SwCacheStorageLike,
+  type SwNotificationOptions,
 } from "./sw-core";
 import { registerServiceWorker } from "./sw-register";
 
@@ -349,5 +350,182 @@ describe("service worker core handlers", () => {
         delete (navigator as unknown as Record<string, unknown>).serviceWorker;
       }
     }
+  });
+
+  it("handles push payloads: omits empty body for iOS, drops expired pushes, and survives malformed JSON", async () => {
+    const handlers = createServiceWorkerHandlers({
+      cachePrefix: "rust-home-server-shell-",
+      buildHash: "push123",
+      precacheUrls: ["/index.html"],
+      origin: "https://app.example.com",
+    });
+
+    const showNotification = vi.fn(
+      async (_title: string, _options: SwNotificationOptions) => {},
+    );
+    const registration = { showNotification };
+
+    // Valid notification with body and tag.
+    await handlers.handlePush(
+      {
+        json: () => ({
+          title: "Reminder",
+          body: "Check backup",
+          url: "/tasks",
+          tag: "daily",
+          expiresAt: 2000,
+        }),
+      },
+      registration,
+      1999 * 1000,
+    );
+    expect(showNotification).toHaveBeenCalledTimes(1);
+    expect(showNotification).toHaveBeenLastCalledWith("Reminder", {
+      body: "Check backup",
+      tag: "daily",
+      renotify: true,
+      data: { url: "/tasks" },
+      icon: "/icon-192.png",
+      badge: "/icon-192.png",
+    });
+
+    // Empty / whitespace body omits the `body` property completely (no iOS blank row).
+    await handlers.handlePush(
+      {
+        json: () => ({
+          title: "Title only",
+          body: "   ",
+        }),
+      },
+      registration,
+      1000 * 1000,
+    );
+    const secondOpts = showNotification.mock.calls[1]?.[1] ?? {};
+    expect("body" in secondOpts).toBe(false);
+    expect(secondOpts.renotify).toBe(false);
+    expect(secondOpts.data).toEqual({ url: "/" });
+
+    // Late push at exact boundary (`now / 1000 === expiresAt`) and past boundary are dropped.
+    showNotification.mockClear();
+    await handlers.handlePush(
+      { json: () => ({ title: "Late", expiresAt: 2000 }) },
+      registration,
+      2000 * 1000,
+    );
+    await handlers.handlePush(
+      { json: () => ({ title: "Later", expiresAt: 2000 }) },
+      registration,
+      2005 * 1000,
+    );
+    expect(showNotification).not.toHaveBeenCalled();
+
+    // Malformed JSON falls back to default title cleanly.
+    await handlers.handlePush(
+      {
+        json: () => {
+          throw new SyntaxError("bad json");
+        },
+      },
+      registration,
+      1000 * 1000,
+    );
+    expect(showNotification).toHaveBeenCalledTimes(1);
+    expect(showNotification.mock.calls[0]?.[0]).toBe("Rust Home Server");
+  });
+
+  it("handles notification clicks: clamps unsafe URLs, focuses/navigates existing windows, or opens a new window", async () => {
+    const handlers = createServiceWorkerHandlers({
+      cachePrefix: "rust-home-server-shell-",
+      buildHash: "click123",
+      precacheUrls: ["/index.html"],
+      origin: "https://app.example.com",
+    });
+
+    // Exact URL match focuses without navigating.
+    const close1 = vi.fn();
+    const exactFocus = vi.fn(async () => {});
+    const exactNavigate = vi.fn(async () => {});
+    const openWindow1 = vi.fn(async () => {});
+    await handlers.handleNotificationClick(
+      { data: { url: "/settings" }, close: close1 },
+      {
+        claim: async () => {},
+        matchAll: async () => [
+          {
+            url: "https://app.example.com/settings",
+            focus: exactFocus,
+            navigate: exactNavigate,
+          },
+        ],
+        openWindow: openWindow1,
+      },
+    );
+    expect(close1).toHaveBeenCalledTimes(1);
+    expect(exactFocus).toHaveBeenCalledTimes(1);
+    expect(exactNavigate).not.toHaveBeenCalled();
+    expect(openWindow1).not.toHaveBeenCalled();
+
+    // Cross-origin and bypassed `/api/*` URLs clamp to `/` and open a window when none exist.
+    const openWindow2 = vi.fn(async () => {});
+    await handlers.handleNotificationClick(
+      { data: { url: "https://evil.example.net/phish" }, close: vi.fn() },
+      {
+        claim: async () => {},
+        matchAll: async () => [],
+        openWindow: openWindow2,
+      },
+    );
+    expect(openWindow2).toHaveBeenLastCalledWith("https://app.example.com/");
+
+    await handlers.handleNotificationClick(
+      { data: { url: "/api/auth/logout" }, close: vi.fn() },
+      {
+        claim: async () => {},
+        matchAll: async () => [],
+        openWindow: openWindow2,
+      },
+    );
+    expect(openWindow2).toHaveBeenLastCalledWith("https://app.example.com/");
+
+    // Existing same-origin window on another path navigates then focuses; falls back to openWindow if navigate throws.
+    const navFocus = vi.fn(async () => {});
+    const navFn = vi.fn(async () => {});
+    await handlers.handleNotificationClick(
+      { data: { url: "/items/42" }, close: vi.fn() },
+      {
+        claim: async () => {},
+        matchAll: async () => [
+          {
+            url: "https://app.example.com/",
+            focus: navFocus,
+            navigate: navFn,
+          },
+        ],
+        openWindow: vi.fn(async () => {}),
+      },
+    );
+    expect(navFn).toHaveBeenCalledWith("https://app.example.com/items/42");
+    expect(navFocus).toHaveBeenCalledTimes(1);
+
+    const fallbackOpen = vi.fn(async () => {});
+    await handlers.handleNotificationClick(
+      { data: { url: "/items/42" }, close: vi.fn() },
+      {
+        claim: async () => {},
+        matchAll: async () => [
+          {
+            url: "https://app.example.com/",
+            focus: async () => {
+              throw new Error("cannot focus");
+            },
+            navigate: async () => {
+              throw new Error("cannot navigate");
+            },
+          },
+        ],
+        openWindow: fallbackOpen,
+      },
+    );
+    expect(fallbackOpen).toHaveBeenCalledWith("https://app.example.com/items/42");
   });
 });

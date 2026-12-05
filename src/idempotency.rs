@@ -50,6 +50,8 @@ pub fn should_apply_idempotency(method: &Method, path: &str) -> bool {
         || path.starts_with("/api/auth/")
         || path == "/api/tokens"
         || path.starts_with("/api/tokens/")
+        || path == "/api/push"
+        || path.starts_with("/api/push/")
         || (*method == Method::POST && path == "/api/files")
     {
         return false;

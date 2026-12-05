@@ -30,8 +30,41 @@ export interface SwCacheStorageLike {
   delete(name: string): Promise<boolean>;
 }
 
+export interface SwWindowClientLike {
+  url: string;
+  focus(): Promise<unknown>;
+  navigate?(url: string): Promise<unknown>;
+}
+
 export interface SwClientsLike {
   claim(): Promise<void>;
+  matchAll?(options?: {
+    type?: string;
+    includeUncontrolled?: boolean;
+  }): Promise<SwWindowClientLike[]>;
+  openWindow?(url: string): Promise<unknown>;
+}
+
+export interface SwPushDataLike {
+  json(): unknown;
+}
+
+export interface SwNotificationOptions {
+  body?: string;
+  tag?: string;
+  renotify?: boolean;
+  data: { url: string };
+  icon: string;
+  badge: string;
+}
+
+export interface SwRegistrationLike {
+  showNotification(title: string, options: SwNotificationOptions): Promise<void>;
+}
+
+export interface SwNotificationLike {
+  data?: { url?: unknown } | null;
+  close(): void;
 }
 
 export type SwFetchFn = (
@@ -147,11 +180,123 @@ export function createServiceWorkerHandlers(config: SwConfig) {
     }
   }
 
+  function resolveNotificationUrl(rawUrl: unknown): string {
+    const fallback = new URL("/", config.origin).href;
+    if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+      return fallback;
+    }
+    try {
+      const resolved = new URL(rawUrl, config.origin);
+      if (resolved.origin !== config.origin || shouldBypassPath(resolved.pathname)) {
+        return fallback;
+      }
+      return resolved.href;
+    } catch {
+      return fallback;
+    }
+  }
+
+  async function handlePush(
+    data: SwPushDataLike | null | undefined,
+    registration: SwRegistrationLike,
+    nowMs: number = Date.now(),
+  ): Promise<void> {
+    let payload: Record<string, unknown> = {};
+    if (data) {
+      try {
+        const parsed = data.json();
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          payload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        payload = {};
+      }
+    }
+
+    const expiresAt = payload.expiresAt;
+    if (
+      typeof expiresAt === "number" &&
+      Number.isFinite(expiresAt) &&
+      expiresAt > 0 &&
+      nowMs / 1000 >= expiresAt
+    ) {
+      return;
+    }
+
+    const rawTitle = typeof payload.title === "string" ? payload.title.trim() : "";
+    const title = rawTitle || "Rust Home Server";
+    const rawTag = typeof payload.tag === "string" ? payload.tag.trim() : "";
+    const rawUrl = typeof payload.url === "string" && payload.url.trim() ? payload.url : "/";
+    const rawBody = typeof payload.body === "string" ? payload.body.trim() : "";
+
+    const options: SwNotificationOptions = {
+      tag: rawTag || undefined,
+      renotify: Boolean(rawTag),
+      data: { url: rawUrl },
+      icon: "/icon-192.png",
+      badge: "/icon-192.png",
+    };
+    // Omit `body` entirely when empty so iOS does not render a blank second row.
+    if (rawBody) {
+      options.body = rawBody;
+    }
+
+    await registration.showNotification(title, options);
+  }
+
+  async function handleNotificationClick(
+    notification: SwNotificationLike,
+    clientsApi: SwClientsLike,
+  ): Promise<void> {
+    notification.close();
+    const targetUrl = resolveNotificationUrl(notification.data?.url);
+    const allClients = (await clientsApi.matchAll?.({
+      type: "window",
+      includeUncontrolled: true,
+    })) ?? [];
+    const sameOriginClients = allClients.filter((client) => {
+      try {
+        return new URL(client.url).origin === config.origin;
+      } catch {
+        return false;
+      }
+    });
+
+    const exact = sameOriginClients.find((client) => client.url === targetUrl);
+    if (exact) {
+      try {
+        await exact.focus();
+        return;
+      } catch {
+        await clientsApi.openWindow?.(targetUrl);
+        return;
+      }
+    }
+
+    if (sameOriginClients.length > 0) {
+      const client = sameOriginClients[0];
+      try {
+        if (client.navigate) {
+          await client.navigate(targetUrl);
+        }
+        await client.focus();
+        return;
+      } catch {
+        await clientsApi.openWindow?.(targetUrl);
+        return;
+      }
+    }
+
+    await clientsApi.openWindow?.(targetUrl);
+  }
+
   return {
     cacheName,
     handleInstall,
     handleActivate,
     resolveFetch,
     handleMessage,
+    handlePush,
+    handleNotificationClick,
   };
 }

@@ -90,6 +90,12 @@ function offlineServiceWorkerPlugin(): Plugin {
         `self.addEventListener("message", (event) => {`,
         `  handlers.handleMessage(event.data, () => self.skipWaiting());`,
         `});`,
+        `self.addEventListener("push", (event) => {`,
+        `  event.waitUntil(handlers.handlePush(event.data, self.registration));`,
+        `});`,
+        `self.addEventListener("notificationclick", (event) => {`,
+        `  event.waitUntil(handlers.handleNotificationClick(event.notification, self.clients));`,
+        `});`,
         `})();`,
         ``,
       ].join("\n");

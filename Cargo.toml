@@ -33,6 +33,7 @@ image = { version = "0.25", default-features = false, features = ["gif", "jpeg",
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["cookies", "json", "rustls-tls"] }
+ring = "0.17"
 rmcp = { version = "3.11", features = ["macros", "server", "transport-io"] }
 rpassword = "7"
 rust-embed = "8"
