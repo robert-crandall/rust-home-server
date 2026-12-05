@@ -180,7 +180,7 @@ describe("Rust Home Server SPA foundation", () => {
         currentUser = {
           id: "00000000-0000-0000-0000-000000000001",
           email: body.email.toLowerCase(),
-          name: "Leo",
+          name: "Alice",
           timezone: "UTC",
           createdAt: "2026-04-20T00:00:00Z",
           updatedAt: "2026-04-20T00:00:00.000000Z",
@@ -288,10 +288,10 @@ describe("Rust Home Server SPA foundation", () => {
 
     expect(host.querySelector("h1")?.textContent).toBe("Create account");
 
-    setInputValue(host.querySelector("#auth-name") as HTMLInputElement, "Dad");
+    setInputValue(host.querySelector("#auth-name") as HTMLInputElement, "Bob");
     setInputValue(
       host.querySelector("#auth-email") as HTMLInputElement,
-      "dad@example.com",
+      "bob@example.com",
     );
     setInputValue(
       host.querySelector("#auth-password") as HTMLInputElement,
@@ -306,7 +306,7 @@ describe("Rust Home Server SPA foundation", () => {
       expect(host.querySelector("h1")?.textContent).toBe(
         "Ready for Rust Home Server",
       );
-      expect(host.textContent).toContain("Signed in as Dad");
+      expect(host.textContent).toContain("Signed in as Bob");
     });
   });
 
@@ -321,7 +321,7 @@ describe("Rust Home Server SPA foundation", () => {
 
     setInputValue(
       host.querySelector("#auth-email") as HTMLInputElement,
-      "leo@example.com",
+      "alice@example.com",
     );
     setInputValue(
       host.querySelector("#auth-password") as HTMLInputElement,
@@ -341,8 +341,8 @@ describe("Rust Home Server SPA foundation", () => {
   it("opens AI & API access on the settings page from the user profile, supports mint/revoke, theme switch, and sign-out", async () => {
     currentUser = {
       id: "00000000-0000-0000-0000-000000000001",
-      email: "leo@example.com",
-      name: "Leo",
+      email: "alice@example.com",
+      name: "Alice",
       timezone: "UTC",
       createdAt: "2026-04-20T00:00:00Z",
       updatedAt: "2026-04-20T00:00:00.000000Z",
@@ -381,7 +381,7 @@ describe("Rust Home Server SPA foundation", () => {
     expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
 
     const profileBtn = host.querySelector(
-      'button[aria-label="Account settings for Leo"]',
+      'button[aria-label="Account settings for Alice"]',
     ) as HTMLButtonElement;
     profileBtn.click();
 
@@ -389,7 +389,7 @@ describe("Rust Home Server SPA foundation", () => {
       const heading = host.querySelector("h1");
       expect(heading?.textContent).toBe("Settings");
       expect(document.activeElement).toBe(heading);
-      expect(host.textContent).toContain("leo@example.com");
+      expect(host.textContent).toContain("alice@example.com");
       expect(host.textContent).toContain("AI & API access");
       expect(tokenLoads).toBe(1);
     });
@@ -535,7 +535,7 @@ describe("Rust Home Server SPA foundation", () => {
 
     setInputValue(
       host.querySelector("#auth-email") as HTMLInputElement,
-      "leo@example.com",
+      "alice@example.com",
     );
     setInputValue(
       host.querySelector("#auth-password") as HTMLInputElement,
@@ -566,7 +566,7 @@ describe("Rust Home Server SPA foundation", () => {
     });
 
     const profileBtn = host.querySelector(
-      'button[aria-label="Account settings for Leo"]',
+      'button[aria-label="Account settings for Alice"]',
     ) as HTMLButtonElement;
     profileBtn.click();
 
@@ -624,8 +624,8 @@ describe("Rust Home Server SPA foundation", () => {
     failAppBootstrap = true;
     currentUser = {
       id: "00000000-0000-0000-0000-000000000001",
-      email: "leo@example.com",
-      name: "Leo",
+      email: "alice@example.com",
+      name: "Alice",
       timezone: "UTC",
       createdAt: "2026-04-20T00:00:00Z",
       updatedAt: "2026-04-20T00:00:00.000000Z",
@@ -647,11 +647,11 @@ describe("Rust Home Server SPA foundation", () => {
       expect(host.querySelector("h1")?.textContent).toBe(
         "Ready for Rust Home Server",
       );
-      expect(host.textContent).toContain("Signed in as Leo");
+      expect(host.textContent).toContain("Signed in as Alice");
     });
 
     const profileBtn = host.querySelector(
-      'button[aria-label="Account settings for Leo"]',
+      'button[aria-label="Account settings for Alice"]',
     ) as HTMLButtonElement;
     profileBtn.click();
     await waitFor(() => {
@@ -818,7 +818,7 @@ describe("Rust Home Server SPA foundation", () => {
     const originalLocation = window.location;
     Object.defineProperty(window, "location", {
       configurable: true,
-      value: { ...originalLocation, origin: "https://app.crandalls.cloud", assign: assignSpy },
+      value: { ...originalLocation, origin: "https://app.example.com", assign: assignSpy },
     });
 
     try {
@@ -836,8 +836,8 @@ describe("Rust Home Server SPA foundation", () => {
       signOutBtn!.click();
 
       const expectedSignIn =
-        "https://app.crandalls.cloud/oauth2/sign_in?rd=" +
-        encodeURIComponent("https://app.crandalls.cloud/");
+        "https://app.example.com/oauth2/sign_in?rd=" +
+        encodeURIComponent("https://app.example.com/");
       const expectedLogout = `/oauth2/sign_out?rd=${encodeURIComponent(expectedSignIn)}`;
       await waitFor(() => {
         expect(assignSpy).toHaveBeenCalledWith(expectedLogout);
@@ -868,8 +868,8 @@ describe("Rust Home Server SPA foundation", () => {
   it("renders the household avatar image when avatarUrl is set and initials fallback otherwise", async () => {
     currentUser = {
       id: "00000000-0000-0000-0000-000000000010",
-      email: "robert@example.com",
-      name: "Robert Crandall",
+      email: "alice@example.com",
+      name: "Alice Smith",
       timezone: "UTC",
       avatarUrl: "/api/users/00000000-0000-0000-0000-000000000010/avatar?v=42",
       createdAt: "2026-04-20T00:00:00Z",
@@ -894,7 +894,7 @@ describe("Rust Home Server SPA foundation", () => {
     img.dispatchEvent(new Event("error"));
     await waitFor(() => {
       expect(host.querySelector(".user-avatar")).toBeNull();
-      expect(host.querySelector(".user-avatar-fallback")?.textContent).toBe("RC");
+      expect(host.querySelector(".user-avatar-fallback")?.textContent).toBe("AS");
     });
 
     dispose();
@@ -1442,8 +1442,8 @@ describe("Rust Home Server SPA foundation", () => {
   it("releases profile mutation lock on sign-out/sign-in and ignores stale bootstrap 401/redirect after confirmed PATCH", async () => {
     currentUser = {
       id: "00000000-0000-0000-0000-000000000001",
-      email: "leo@example.com",
-      name: "Leo",
+      email: "alice@example.com",
+      name: "Alice",
       timezone: "UTC",
       createdAt: "2026-04-20T00:00:00Z",
       updatedAt: "2026-04-20T00:00:00.000000Z",
@@ -1454,9 +1454,9 @@ describe("Rust Home Server SPA foundation", () => {
     dispose = render(() => <App />, host);
 
     await waitFor(() => {
-      expect(host.querySelector('button[aria-label="Account settings for Leo"]')).not.toBeNull();
+      expect(host.querySelector('button[aria-label="Account settings for Alice"]')).not.toBeNull();
     });
-    (host.querySelector('button[aria-label="Account settings for Leo"]') as HTMLButtonElement).click();
+    (host.querySelector('button[aria-label="Account settings for Alice"]') as HTMLButtonElement).click();
 
     let select!: HTMLSelectElement;
     await waitFor(() => {
@@ -1536,7 +1536,7 @@ describe("Rust Home Server SPA foundation", () => {
 
     // Sign back in while old PATCH is still unresolved.
     patchMeHandler = null;
-    setInputValue(host.querySelector("#auth-email") as HTMLInputElement, "leo@example.com");
+    setInputValue(host.querySelector("#auth-email") as HTMLInputElement, "alice@example.com");
     setInputValue(
       host.querySelector("#auth-password") as HTMLInputElement,
       "correct-horse-battery",
@@ -1546,9 +1546,9 @@ describe("Rust Home Server SPA foundation", () => {
       .dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
 
     await waitFor(() => {
-      expect(host.querySelector('button[aria-label="Account settings for Leo"]')).not.toBeNull();
+      expect(host.querySelector('button[aria-label="Account settings for Alice"]')).not.toBeNull();
     });
-    (host.querySelector('button[aria-label="Account settings for Leo"]') as HTMLButtonElement).click();
+    (host.querySelector('button[aria-label="Account settings for Alice"]') as HTMLButtonElement).click();
 
     await waitFor(() => {
       select = host.querySelector("#account-timezone") as HTMLSelectElement;

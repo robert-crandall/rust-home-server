@@ -1545,22 +1545,22 @@ async fn multi_user_auth_csrf_and_tokens_flow() {
     let reg_a = client_a
         .post(format!("{base_url}/api/auth/register"))
         .json(&json!({
-            "email": "Leo@Example.com",
+            "email": "Alice@Example.com",
             "password": "very-strong-passphrase",
-            "name": "Leo"
+            "name": "Alice"
         }))
         .send()
         .await
         .unwrap();
     assert_eq!(reg_a.status(), StatusCode::CREATED);
     let user_a: Value = reg_a.json().await.unwrap();
-    assert_eq!(user_a["email"], "leo@example.com");
-    assert_eq!(user_a["name"], "Leo");
+    assert_eq!(user_a["email"], "alice@example.com");
+    assert_eq!(user_a["name"], "Alice");
 
     let dup = bare_client
         .post(format!("{base_url}/api/auth/register"))
         .json(&json!({
-            "email": "leo@example.com",
+            "email": "alice@example.com",
             "password": "another-strong-passphrase"
         }))
         .send()
@@ -1571,9 +1571,9 @@ async fn multi_user_auth_csrf_and_tokens_flow() {
     let reg_b = client_b
         .post(format!("{base_url}/api/auth/register"))
         .json(&json!({
-            "email": "dad@example.com",
-            "password": "dad-strong-passphrase",
-            "name": "Dad"
+            "email": "bob@example.com",
+            "password": "bob-strong-passphrase",
+            "name": "Bob"
         }))
         .send()
         .await
@@ -1584,7 +1584,7 @@ async fn multi_user_auth_csrf_and_tokens_flow() {
     let bad_pw = bare_client
         .post(format!("{base_url}/api/auth/login"))
         .json(&json!({
-            "email": "leo@example.com",
+            "email": "alice@example.com",
             "password": "wrong-password"
         }))
         .send()
@@ -1645,7 +1645,7 @@ async fn multi_user_auth_csrf_and_tokens_flow() {
         .unwrap();
     assert_eq!(bearer_me.status(), StatusCode::OK);
     let bearer_user: Value = bearer_me.json().await.unwrap();
-    assert_eq!(bearer_user["email"], "leo@example.com");
+    assert_eq!(bearer_user["email"], "alice@example.com");
 
     // Unauthenticated /api/auth/me returns 401
     let unauth_me = bare_client
@@ -1737,7 +1737,7 @@ async fn multi_user_auth_csrf_and_tokens_flow() {
     let login_fresh = bare_client
         .post(format!("{base_url}/api/auth/login"))
         .json(&json!({
-            "email": "leo@example.com",
+            "email": "alice@example.com",
             "password": "very-strong-passphrase"
         }))
         .send()
@@ -2539,7 +2539,7 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
     std::fs::write(
         &yaml_path,
         format!(
-            "users:\n  robert@example.com:\n    name: Robert Crandall\n    avatar: \"data:image/png;base64,{png_b64}\"\n"
+            "users:\n  alice@example.com:\n    name: Alice Smith\n    avatar: \"data:image/png;base64,{png_b64}\"\n"
         ),
     )
     .unwrap();
@@ -2569,7 +2569,7 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
     let reg = authed
         .post(format!("{base_url}/api/auth/register"))
         .json(&json!({
-            "email": "robert@example.com",
+            "email": "alice@example.com",
             "password": "very-strong-passphrase"
         }))
         .send()
@@ -2578,7 +2578,7 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
     assert_eq!(reg.status(), StatusCode::CREATED);
     let user: Value = reg.json().await.unwrap();
     let user_id = user["id"].as_str().expect("user id");
-    assert_eq!(user["name"], "Robert Crandall");
+    assert_eq!(user["name"], "Alice Smith");
     let avatar_url = user["avatarUrl"].as_str().expect("avatarUrl");
     assert!(avatar_url.starts_with(&format!("/api/users/{user_id}/avatar")));
 
@@ -2586,7 +2586,7 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
     let login_resp = anon
         .post(format!("{base_url}/api/auth/login"))
         .json(&json!({
-            "email": "robert@example.com",
+            "email": "alice@example.com",
             "password": "very-strong-passphrase"
         }))
         .send()
@@ -2594,7 +2594,7 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
         .unwrap();
     assert_eq!(login_resp.status(), StatusCode::OK);
     let login_user: Value = login_resp.json().await.unwrap();
-    assert_eq!(login_user["name"], "Robert Crandall");
+    assert_eq!(login_user["name"], "Alice Smith");
     assert_eq!(login_user["avatarUrl"], avatar_url);
 
     // Unauthenticated callers cannot fetch avatars
@@ -2654,7 +2654,7 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
         .unwrap();
     assert_eq!(pat_me.status(), StatusCode::OK);
     let pat_user: Value = pat_me.json().await.unwrap();
-    assert_eq!(pat_user["name"], "Robert Crandall");
+    assert_eq!(pat_user["name"], "Alice Smith");
     assert_eq!(pat_user["avatarUrl"], avatar_url);
 
     let pat_avatar = anon
@@ -2669,7 +2669,7 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
     // Updating users.yaml hot-reloads on /api/auth/me without changing the DB row
     std::fs::write(
         &yaml_path,
-        "users:\n  robert@example.com:\n    name: Bobby\n",
+        "users:\n  alice@example.com:\n    name: Allie\n",
     )
     .unwrap();
     let me_resp = authed
@@ -2679,7 +2679,7 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
         .unwrap();
     assert_eq!(me_resp.status(), StatusCode::OK);
     let me_user: Value = me_resp.json().await.unwrap();
-    assert_eq!(me_user["name"], "Bobby");
+    assert_eq!(me_user["name"], "Allie");
     assert!(me_user["avatarUrl"].is_null());
 
     // Previously issued avatar URL now returns 404 after removal
@@ -2695,7 +2695,7 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
         .fetch_one(&tdb.pool)
         .await
         .unwrap();
-    assert_eq!(stored_name, "Robert Crandall");
+    assert_eq!(stored_name, "Alice Smith");
 
     tdb.teardown().await;
 }

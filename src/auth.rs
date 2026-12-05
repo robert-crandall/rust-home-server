@@ -964,8 +964,8 @@ mod tests {
     #[test]
     fn email_validation_rejects_multiple_at_signs() {
         assert_eq!(
-            normalize_and_validate_email("  Sister@Example.com ").unwrap(),
-            "sister@example.com"
+            normalize_and_validate_email("  User@Example.com ").unwrap(),
+            "user@example.com"
         );
         assert!(normalize_and_validate_email("a@b@c.com").is_err());
         assert!(normalize_and_validate_email("user@.example.com").is_err());

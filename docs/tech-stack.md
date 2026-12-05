@@ -1,6 +1,6 @@
 # Tech Stack & Architecture Decisions
 
-`rust-home-server` collapses the two-repo homelab pattern (`robert-crandall/go-home-template` + `robert-crandall/go-home-server`) into a single **Rust + Solid 2.0** starter repository extracted from `robert-crandall/scholarships`.
+`rust-home-server` collapses the two-repo homelab pattern (`robert-crandall/go-home-template` + `robert-crandall/go-home-server`) into a single **Rust + Solid 2.0** starter repository.
 
 ## Stack Summary
 
