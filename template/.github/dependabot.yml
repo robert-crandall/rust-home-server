@@ -21,6 +21,8 @@ updates:
       # their minor/major versions together with the rust-home-server git tag.
       - dependency-name: "axum"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "reqwest"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "sqlx"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "utoipa"

@@ -54,15 +54,18 @@ pub async fn merge_migrators(
 
     let mut merged: Vec<Migration> =
         Vec::with_capacity(core.migrations.len() + app.migrations.len());
-    let mut seen: HashMap<i64, String> = HashMap::new();
+    let mut core_versions: HashMap<i64, String> = HashMap::new();
+    let mut seen: HashMap<(i64, bool), String> = HashMap::new();
 
     for migration in core.iter() {
         if skip_core_versions.contains(&migration.version) {
             continue;
         }
-        if let Some(prev) =
-            seen.insert(migration.version, format!("core:{}", migration.description))
-        {
+        let is_down = migration.migration_type.is_down_migration();
+        if let Some(prev) = seen.insert(
+            (migration.version, is_down),
+            format!("core:{}", migration.description),
+        ) {
             return Err(MigrateError::Source(Box::new(io::Error::new(
                 ErrorKind::InvalidInput,
                 format!(
@@ -71,12 +74,27 @@ pub async fn merge_migrators(
                 ),
             ))));
         }
+        core_versions
+            .entry(migration.version)
+            .or_insert_with(|| format!("core:{}", migration.description));
         merged.push(migration.clone());
     }
 
     for migration in app.iter() {
-        if let Some(prev) = seen.insert(migration.version, format!("app:{}", migration.description))
-        {
+        if let Some(prev) = core_versions.get(&migration.version) {
+            return Err(MigrateError::Source(Box::new(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "duplicate migration version {} ({prev} and app:{})",
+                    migration.version, migration.description
+                ),
+            ))));
+        }
+        let is_down = migration.migration_type.is_down_migration();
+        if let Some(prev) = seen.insert(
+            (migration.version, is_down),
+            format!("app:{}", migration.description),
+        ) {
             return Err(MigrateError::Source(Box::new(io::Error::new(
                 ErrorKind::InvalidInput,
                 format!(
@@ -201,5 +219,36 @@ mod tests {
                 .contains("unknown core migration version 99999999999999"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn merge_migrators_allows_reversible_up_down_pairs_within_app() {
+        let core = fake_migrator(&[(20261122024740, "auth", "SELECT 1;")]);
+        let app = Migrator {
+            migrations: Cow::Owned(vec![
+                Migration::new(
+                    20261206000000,
+                    Cow::Borrowed("add_items"),
+                    MigrationType::ReversibleUp,
+                    Cow::Borrowed("CREATE TABLE items (id INT);"),
+                    false,
+                ),
+                Migration::new(
+                    20261206000000,
+                    Cow::Borrowed("add_items"),
+                    MigrationType::ReversibleDown,
+                    Cow::Borrowed("DROP TABLE items;"),
+                    false,
+                ),
+            ]),
+            ignore_missing: false,
+            locking: true,
+            no_tx: false,
+        };
+
+        let merged = merge_migrators(&core, &app, &[])
+            .await
+            .expect("reversible up/down pair within app must succeed");
+        assert_eq!(merged.iter().count(), 3);
     }
 }
