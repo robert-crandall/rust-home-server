@@ -460,8 +460,8 @@ async fn openrouter_complete_maps_max_tokens_merges_reasoning_and_sends_attribut
             ProviderId::OpenRouter,
             ProviderConfig::openrouter(ApiKey::new("sk-or-test").unwrap())
                 .with_base_url(base_url)
-                .with_app_url("https://journal.home.arpa")
-                .with_app_name("Home Journal"),
+                .with_app_url("https://app.example.com")
+                .with_app_name("Example App"),
         ),
     )
     .unwrap();
@@ -478,9 +478,9 @@ async fn openrouter_complete_maps_max_tokens_merges_reasoning_and_sends_attribut
 
     assert_eq!(
         capture.header("http-referer").as_deref(),
-        Some("https://journal.home.arpa")
+        Some("https://app.example.com")
     );
-    assert_eq!(capture.header("x-title").as_deref(), Some("Home Journal"));
+    assert_eq!(capture.header("x-title").as_deref(), Some("Example App"));
 
     let sent = capture.body();
     assert_eq!(sent["max_tokens"], json!(32_768));

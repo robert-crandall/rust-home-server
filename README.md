@@ -13,7 +13,7 @@ Unlike the two-repo `go-home-server` + `go-home-template` split, this template i
 3. Rename all identifiers, crate names, database names, MCP binary names, and PWA icons in one step:
 
 ```bash
-make init MODULE=github.com/robert-crandall/my-app NAME="My App" ICON=path/to/my-icon.png
+make init MODULE=github.com/you/my-app NAME="My App" ICON=path/to/my-icon.png
 make spec
 ```
 
@@ -104,8 +104,8 @@ volumes:
 
 ```yaml
 users:
-  robert@example.com:
-    name: Robert
+  alice@example.com:
+    name: Alice
     timezone: America/Los_Angeles
     avatar: data:image/webp;base64,UklGR...
 ```

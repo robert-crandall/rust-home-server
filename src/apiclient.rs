@@ -538,8 +538,8 @@ mod tests {
                 let now = chrono::Utc::now();
                 Json(User {
                     id: Uuid::nil(),
-                    email: "robert@example.com".to_string(),
-                    name: "Robert".to_string(),
+                    email: "alice@example.com".to_string(),
+                    name: "Alice".to_string(),
                     timezone: "UTC".to_string(),
                     avatar_url: None,
                     created_at: now,
@@ -562,7 +562,7 @@ mod tests {
         };
         let client = ApiClient::new(&cfg).unwrap();
         let me = client.me().await.unwrap();
-        assert_eq!(me.email, "robert@example.com");
+        assert_eq!(me.email, "alice@example.com");
         server.abort();
     }
 
@@ -682,7 +682,7 @@ mod tests {
 
         let created = mint_token_via_login(
             &format!("http://{addr}"),
-            "robert@example.com",
+            "alice@example.com",
             "pass",
             "mcp",
             Some("login-id.access"),
@@ -735,7 +735,7 @@ mod tests {
 
         let err = mint_token_via_login(
             &format!("http://{redir_addr}"),
-            "robert@example.com",
+            "alice@example.com",
             "pass",
             "mcp",
             Some("login-id.access"),

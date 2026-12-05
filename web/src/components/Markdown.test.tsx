@@ -8,19 +8,19 @@ describe("Markdown", () => {
     const host = document.createElement("div");
     document.body.append(host);
 
-    const [source, setSource] = createSignal("See `print` and [PR #32](https://github.com/robert-crandall/homelab/pull/32)");
+    const [source, setSource] = createSignal("See `web` and [PR #32](https://github.com/acme/infra/pull/32)");
     const dispose = render(() => <Markdown source={source()} class="text-sm" />, host);
     flush();
 
     try {
       const prose = host.querySelector(".md-prose.text-sm");
       expect(prose).not.toBeNull();
-      expect(prose?.querySelector("code")?.textContent).toBe("print");
+      expect(prose?.querySelector("code")?.textContent).toBe("web");
       const link = prose?.querySelector("a");
-      expect(link?.getAttribute("href")).toBe("https://github.com/robert-crandall/homelab/pull/32");
+      expect(link?.getAttribute("href")).toBe("https://github.com/acme/infra/pull/32");
       expect(link?.getAttribute("target")).toBe("_blank");
 
-      setSource("Source: [AirPrint](t3-thread://v2/env-1/thr-2)");
+      setSource("Source: [Deploy checklist](t3-thread://v2/env-1/thr-2)");
       flush();
 
       const updatedLink = host.querySelector(".md-prose a");

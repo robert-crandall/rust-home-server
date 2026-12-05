@@ -8,28 +8,28 @@ function parseHtml(html: string): HTMLDivElement {
 }
 
 describe("renderMarkdown", () => {
-  it("renders the user example with inline code, external link, and rewritten t3-thread link", () => {
+  it("renders inline code, external link, and rewritten t3-thread link", () => {
     const input =
-      "Komodo should pick up the `print` stack on `mediastation` within ~5 minutes of [robert-crandall/homelab#32](https://github.com/robert-crandall/homelab/pull/32) merging. Verify live mDNS coexistence with Unraid's `avahi-daemon` and physical label output on `KNAON Y486AP-AirPrint`. Source thread: [AirPrint Label Crop Service](t3-thread://v2/21341d44-81e3-497a-bc17-532e2447e4fb/e73c7187-cc4a-4631-a76c-0cbf3d9d4068)";
+      "Deploy should pick up the `web` stack on `app-host` within ~5 minutes of [acme/infra#32](https://github.com/acme/infra/pull/32) merging. Verify `dns-sd` registration and output on `Demo-Printer-100`. Source thread: [Printer Service Setup](t3-thread://v2/00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000002)";
 
     const root = parseHtml(renderMarkdown(input));
     const codes = Array.from(root.querySelectorAll("code")).map((el) => el.textContent);
-    expect(codes).toEqual(["print", "mediastation", "avahi-daemon", "KNAON Y486AP-AirPrint"]);
+    expect(codes).toEqual(["web", "app-host", "dns-sd", "Demo-Printer-100"]);
     expect(root.querySelector("del")).toBeNull();
 
     const links = Array.from(root.querySelectorAll("a"));
     expect(links).toHaveLength(2);
 
     const ghLink = links[0]!;
-    expect(ghLink.textContent).toBe("robert-crandall/homelab#32");
-    expect(ghLink.getAttribute("href")).toBe("https://github.com/robert-crandall/homelab/pull/32");
+    expect(ghLink.textContent).toBe("acme/infra#32");
+    expect(ghLink.getAttribute("href")).toBe("https://github.com/acme/infra/pull/32");
     expect(ghLink.getAttribute("target")).toBe("_blank");
     expect(ghLink.getAttribute("rel")).toBe("noopener noreferrer");
 
     const t3Link = links[1]!;
-    expect(t3Link.textContent).toBe("AirPrint Label Crop Service");
+    expect(t3Link.textContent).toBe("Printer Service Setup");
     expect(t3Link.getAttribute("href")).toBe(
-      "t3code://threads/21341d44-81e3-497a-bc17-532e2447e4fb/e73c7187-cc4a-4631-a76c-0cbf3d9d4068",
+      "t3code://threads/00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000002",
     );
     expect(t3Link.getAttribute("target")).toBeNull();
     expect(t3Link.getAttribute("rel")).toBeNull();

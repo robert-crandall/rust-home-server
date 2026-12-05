@@ -8,8 +8,8 @@ import { notifySwUpdateReady } from "../lib/offline/store";
 
 const DEMO_USER: User = {
   id: "00000000-0000-0000-0000-0000000000aa",
-  email: "robert@example.com",
-  name: "Robert",
+  email: "alice@example.com",
+  name: "Alice",
   timezone: "UTC",
   createdAt: "2026-04-20T00:00:00Z",
   updatedAt: "2026-04-20T00:00:00.000000Z",
@@ -503,7 +503,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
 
     expect(host.querySelector("h1")?.textContent).toBe("Ready for Rust Home Server");
 
-    (host.querySelector('button[aria-label="Account settings for Robert"]') as HTMLButtonElement).click();
+    (host.querySelector('button[aria-label="Account settings for Alice"]') as HTMLButtonElement).click();
     await waitFor(() => {
       const select = host.querySelector("#account-timezone") as HTMLSelectElement | null;
       expect(select).not.toBeNull();
@@ -570,9 +570,9 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
     dispose = render(() => <App />, host);
 
     await waitFor(() => {
-      expect(host.querySelector('button[aria-label="Account settings for Robert"]')).not.toBeNull();
+      expect(host.querySelector('button[aria-label="Account settings for Alice"]')).not.toBeNull();
     });
-    (host.querySelector('button[aria-label="Account settings for Robert"]') as HTMLButtonElement).click();
+    (host.querySelector('button[aria-label="Account settings for Alice"]') as HTMLButtonElement).click();
 
     let select!: HTMLSelectElement;
     await waitFor(() => {
