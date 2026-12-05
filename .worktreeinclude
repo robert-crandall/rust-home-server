@@ -1,0 +1,3 @@
+template/.env
+template/.env.local
+.claude/settings.local.json

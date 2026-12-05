@@ -111,18 +111,9 @@ STAGING="${STAGING_PARENT}/app"
 mkdir -p "$STAGING"
 trap 'rm -rf "$STAGING_PARENT"' EXIT
 
-# Copy tracked template/ files cleanly into staging without leaking web/build or node_modules.
-(
-  cd "$REPO_ROOT"
-  while IFS= read -r -d '' relpath; do
-    subpath="${relpath#template/}"
-    case "$subpath" in
-      web/build/*|web/node_modules/*) continue ;;
-    esac
-    mkdir -p "${STAGING}/$(dirname "$subpath")"
-    cp -p "$relpath" "${STAGING}/${subpath}"
-  done < <(git ls-files -z -- template/)
-)
+# Extract committed template/ files from HEAD so copied content matches .template-version
+# and never leaks uncommitted scratch files, web/build, or node_modules.
+git -C "$REPO_ROOT" archive HEAD:template | tar -x -C "$STAGING"
 
 # Validate and render the new app icon in staging before touching DEST.
 TEMPLATE_ICON_SHA256="5fb0b4ada14a40a07f1232a096f3a154e86ed011f287a13b29763282da973a4d"
@@ -211,10 +202,15 @@ fi
 
 if [[ "$SKIP_LOCKFILE" != "1" ]]; then
   echo "Generating standalone Cargo.lock..."
-  cargo generate-lockfile --manifest-path "${STAGING}/Cargo.toml"
+  # Seed from the workspace Cargo.lock so third-party crates stay on tested,
+  # cooldown-vetted versions while Cargo updates only the app & rust-home-server entries.
+  if [[ -f "${REPO_ROOT}/Cargo.lock" ]]; then
+    cp "${REPO_ROOT}/Cargo.lock" "${STAGING}/Cargo.lock"
+  fi
+  cargo fetch --manifest-path "${STAGING}/Cargo.toml"
 fi
 
-git -C "$STAGING" init -q
+git -C "$STAGING" init -q -b main
 
 mkdir -p "$DEST_PARENT"
 if [[ -d "$DEST_ABS" ]]; then

@@ -43,6 +43,15 @@ pub async fn merge_migrators(
     app: &Migrator,
     skip_core_versions: &[i64],
 ) -> Result<Migrator, MigrateError> {
+    for &skip in skip_core_versions {
+        if !core.iter().any(|m| m.version == skip) {
+            return Err(MigrateError::Source(Box::new(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("unknown core migration version {skip} in skip_core_versions"),
+            ))));
+        }
+    }
+
     let mut merged: Vec<Migration> =
         Vec::with_capacity(core.migrations.len() + app.migrations.len());
     let mut seen: HashMap<i64, String> = HashMap::new();
@@ -175,6 +184,21 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("duplicate migration version 20261122024740"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_migrators_rejects_unknown_skip_core_version() {
+        let core = fake_migrator(&[(20261122024740, "auth", "SELECT 1;")]);
+        let app = fake_migrator(&[]);
+
+        let err = merge_migrators(&core, &app, &[99999999999999])
+            .await
+            .expect_err("typo in skip_core_versions must fail");
+        assert!(
+            err.to_string()
+                .contains("unknown core migration version 99999999999999"),
             "unexpected error: {err}"
         );
     }

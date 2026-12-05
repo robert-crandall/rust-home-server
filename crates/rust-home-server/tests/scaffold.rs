@@ -235,7 +235,8 @@ fn scaffold_renders_non_cascading_placeholders_and_compiles_against_git_tag() {
     let custom_template_sha = "0123456789abcdef0123456789abcdef01234567";
 
     // Deliberately pick MODULE containing `home-app` with a different SLUG (`chores`)
-    // to prove placeholder replacement is single-pass and never cascades.
+    // to prove placeholder replacement is single-pass and never cascades, and override
+    // git's default branch to `master` to prove scaffolding always initializes `main`.
     let out = Command::new(&script)
         .args([
             dest.to_str().unwrap(),
@@ -248,6 +249,9 @@ fn scaffold_renders_non_cascading_placeholders_and_compiles_against_git_tag() {
         .env("CORE_GIT", &file_url)
         .env("CORE_TAG", "v0.1.0")
         .env("TEMPLATE_SHA", custom_template_sha)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "init.defaultBranch")
+        .env("GIT_CONFIG_VALUE_0", "master")
         .output()
         .expect("run scaffold.sh");
     assert!(
@@ -256,6 +260,15 @@ fn scaffold_renders_non_cascading_placeholders_and_compiles_against_git_tag() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // Initialized branch must always be `main` so CI and publish workflows trigger.
+    let branch_out = Command::new("git")
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .current_dir(&dest)
+        .output()
+        .expect("check scaffolded default branch");
+    assert!(branch_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&branch_out.stdout).trim(), "main");
 
     // .template-version records the copied template SHA, independent of CORE_TAG.
     assert_eq!(

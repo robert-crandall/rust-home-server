@@ -12,7 +12,9 @@ scaffold: ## Scaffold a standalone app from template/ (DEST=../my-app MODULE=git
 	@scripts/scaffold.sh "$${DEST}" "$${MODULE}" "$${NAME}" "$${ICON}" "$${SLUG}"
 
 icons: ## Regenerate template PWA icons from a square PNG >= 512x512 (ICON=path/to/icon.png)
-	@$(MAKE) -C template icons ICON="$${ICON}"
+	@test -n "$${ICON}" || { echo "Usage: make icons ICON=path/to/icon.png" >&2; exit 1; }
+	@icon_abs="$$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$${ICON}")"; \
+	  $(MAKE) -C template icons ICON="$${icon_abs}"
 
 migration: ## Create a new UTC timestamped core SQL migration in crates/rust-home-server/migrations/ (NAME=add_items)
 	@test -n "$${NAME}" || { echo "Usage: make migration NAME=add_items" >&2; exit 1; }
@@ -52,7 +54,7 @@ mcp-config: ## Print the local stdio MCP client configuration
 	@$(MAKE) -C template mcp-config
 
 run: ## Run the release binary built by `make build`
-	./bin/home-app
+	cd template && ../bin/home-app
 
 dev: ## Run template Vite on :5173 with the Rust API server on :8080
 	@template/scripts/dev.sh

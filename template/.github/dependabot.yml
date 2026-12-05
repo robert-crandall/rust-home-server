@@ -16,6 +16,17 @@ updates:
       - "*"
     cooldown:
       default-days: 7
+    ignore:
+      # Types from these crates appear in rust-home-server's public API; bump
+      # their minor/major versions together with the rust-home-server git tag.
+      - dependency-name: "axum"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "sqlx"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "utoipa"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "utoipa-axum"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
 
   - package-ecosystem: "bun"
     directory: "/web"
