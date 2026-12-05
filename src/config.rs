@@ -3,6 +3,8 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use crate::timezone::{DEFAULT_TIMEZONE, Tz, parse_timezone};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CfAccessConfig {
     pub team_domain: String,
@@ -33,6 +35,7 @@ pub struct Config {
     pub cf_access: Option<CfAccessConfig>,
     pub forward_auth: Option<ForwardAuthConfig>,
     pub household_users_file: Option<PathBuf>,
+    pub default_timezone: Tz,
 }
 
 impl Config {
@@ -158,6 +161,8 @@ impl Config {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
 
+        let default_timezone = parse_default_timezone(vars)?;
+
         Ok(Self {
             database_url,
             listen_addr,
@@ -166,8 +171,39 @@ impl Config {
             cf_access,
             forward_auth,
             household_users_file,
+            default_timezone,
         })
     }
+}
+
+fn parse_default_timezone(vars: &BTreeMap<String, String>) -> Result<Tz, String> {
+    if let Some(raw) = vars
+        .get("DEFAULT_TIMEZONE")
+        .map(String::as_str)
+        .filter(|v| !v.trim().is_empty())
+    {
+        return parse_timezone(raw).map_err(|err| format!("invalid DEFAULT_TIMEZONE: {err}"));
+    }
+
+    if let Some(raw_tz) = vars
+        .get("TZ")
+        .map(String::as_str)
+        .filter(|v| !v.trim().is_empty())
+    {
+        let candidate = raw_tz.trim().strip_prefix(':').unwrap_or(raw_tz);
+        match parse_timezone(candidate) {
+            Ok(tz) => return Ok(tz),
+            Err(err) => {
+                tracing::warn!(
+                    tz = %raw_tz,
+                    %err,
+                    "ignoring non-IANA TZ environment variable; falling back to UTC (set DEFAULT_TIMEZONE to override)"
+                );
+            }
+        }
+    }
+
+    Ok(DEFAULT_TIMEZONE)
 }
 
 pub fn parse_listen_addr(raw: &str) -> Result<SocketAddr, String> {
@@ -369,5 +405,58 @@ mod tests {
         );
         vars.insert("CF_ACCESS_AUD".into(), "aud-tag-123".into());
         assert!(Config::from_map(&vars).is_err());
+    }
+
+    #[test]
+    fn resolves_default_timezone_from_default_timezone_or_tz() {
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "DATABASE_URL".into(),
+            "postgres://localhost/rust_home_server".into(),
+        );
+        assert_eq!(
+            Config::from_map(&vars).unwrap().default_timezone,
+            chrono_tz::UTC
+        );
+
+        // Valid TZ is used when DEFAULT_TIMEZONE is unset.
+        vars.insert("TZ".into(), "America/Los_Angeles".into());
+        assert_eq!(
+            Config::from_map(&vars).unwrap().default_timezone,
+            chrono_tz::America::Los_Angeles
+        );
+
+        // Leading colon in TZ (e.g. ":America/New_York") is accepted.
+        vars.insert("TZ".into(), ":America/New_York".into());
+        assert_eq!(
+            Config::from_map(&vars).unwrap().default_timezone,
+            chrono_tz::America::New_York
+        );
+
+        // Ambient non-IANA TZ (POSIX path or "Local") falls back to UTC instead of failing boot.
+        for ambient in [":/etc/localtime", "Local", "EST5EDT_POSIX"] {
+            vars.insert("TZ".into(), ambient.into());
+            assert_eq!(
+                Config::from_map(&vars).unwrap().default_timezone,
+                chrono_tz::UTC,
+                "ambient TZ={ambient} should fall back to UTC"
+            );
+        }
+
+        // DEFAULT_TIMEZONE overrides TZ (even an invalid TZ).
+        vars.insert("DEFAULT_TIMEZONE".into(), "Europe/London".into());
+        assert_eq!(
+            Config::from_map(&vars).unwrap().default_timezone,
+            chrono_tz::Europe::London
+        );
+
+        // Invalid DEFAULT_TIMEZONE fails fast.
+        for bad in ["Local", "Not/A_Zone", "UTC\n"] {
+            vars.insert("DEFAULT_TIMEZONE".into(), bad.into());
+            assert!(
+                Config::from_map(&vars).is_err(),
+                "DEFAULT_TIMEZONE={bad} must fail startup"
+            );
+        }
     }
 }

@@ -6,3 +6,4 @@ pub mod household;
 pub mod idempotency;
 pub mod llm;
 pub mod routes;
+pub mod timezone;

@@ -1307,6 +1307,7 @@ async fn spawn_in_process_server(pool: PgPool) -> String {
         cf_access: None,
         forward_auth: None,
         household: None,
+        default_timezone: app::timezone::DEFAULT_TIMEZONE,
     };
     let app = build_router(state);
     tokio::spawn(async move {
@@ -1638,6 +1639,7 @@ async fn production_requires_edge_auth_unless_local_auth_enabled() {
         })),
         forward_auth: None,
         household: None,
+        default_timezone: app::timezone::DEFAULT_TIMEZONE,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1726,10 +1728,15 @@ async fn production_requires_edge_auth_unless_local_auth_enabled() {
     let pw = app::auth::hash_password("strong-passphrase".to_string())
         .await
         .unwrap();
-    let (_user, raw_session) =
-        app::auth::register_user_with_session(&tdb.pool, "seeded@example.com", &pw, "Seeded")
-            .await
-            .unwrap();
+    let (_user, raw_session) = app::auth::register_user_with_session(
+        &tdb.pool,
+        "seeded@example.com",
+        &pw,
+        "Seeded",
+        app::timezone::DEFAULT_TIMEZONE_NAME,
+    )
+    .await
+    .unwrap();
     let me = client
         .get(format!("http://{addr}/api/auth/me"))
         .header(COOKIE, format!("rust_home_server_session={raw_session}"))
@@ -2080,6 +2087,7 @@ async fn cloudflare_access_auth_provisioning_and_logout_flow() {
         cf_access: Some(cf_auth),
         forward_auth: None,
         household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
+        default_timezone: app::timezone::DEFAULT_TIMEZONE,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2360,6 +2368,7 @@ async fn household_profiles_override_name_and_serve_authenticated_avatars() {
         cf_access: None,
         forward_auth: None,
         household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
+        default_timezone: app::timezone::DEFAULT_TIMEZONE,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2528,6 +2537,7 @@ async fn idempotency_middleware_dedupes_replays_scopes_users_and_skips_retryable
         cf_access: None,
         forward_auth: None,
         household: None,
+        default_timezone: app::timezone::DEFAULT_TIMEZONE,
     };
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -2924,6 +2934,7 @@ async fn forward_auth_provisioning_isolation_and_cf_access_portability() {
             },
         )),
         household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
+        default_timezone: app::timezone::DEFAULT_TIMEZONE,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -3100,6 +3111,7 @@ async fn forward_auth_provisioning_isolation_and_cf_access_portability() {
         )),
         forward_auth: None,
         household: Some(app::household::HouseholdProfiles::new(yaml_path)),
+        default_timezone: app::timezone::DEFAULT_TIMEZONE,
     };
     let cf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cf_addr = cf_listener.local_addr().unwrap();
@@ -3133,6 +3145,389 @@ async fn forward_auth_provisioning_isolation_and_cf_access_portability() {
         .await
         .unwrap();
     assert_eq!(cf_me["id"], u1["id"]);
+
+    tdb.teardown().await;
+}
+
+#[tokio::test]
+async fn user_timezone_provisioning_and_patch_me() {
+    let Some(tdb) = TestDb::setup().await else {
+        return;
+    };
+
+    // 1. Pre-existing users (omitting timezone on INSERT) default to UTC via migration 0004.
+    let legacy_tz: String = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash, name)
+         VALUES ('legacy@example.com', NULL, 'Legacy')
+         RETURNING timezone",
+    )
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert_eq!(legacy_tz, "UTC");
+
+    // DB CHECK constraint rejects empty and 'Local' directly.
+    assert!(
+        sqlx::query("UPDATE users SET timezone = 'Local' WHERE email = 'legacy@example.com'")
+            .execute(&tdb.pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE users SET timezone = '   ' WHERE email = 'legacy@example.com'")
+            .execute(&tdb.pool)
+            .await
+            .is_err()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let yaml_path = dir.path().join("users.yaml");
+    std::fs::write(
+        &yaml_path,
+        "users:\n  household@example.com:\n    name: Household Alice\n    timezone: America/Los_Angeles\n",
+    )
+    .unwrap();
+
+    // Server with DEFAULT_TIMEZONE=Europe/London and household profile for household@example.com.
+    let local_state = AppState {
+        pool: tdb.pool.clone(),
+        secure_cookies: false,
+        allow_local_auth: false,
+        cf_access: None,
+        forward_auth: None,
+        household: Some(app::household::HouseholdProfiles::new(yaml_path.clone())),
+        default_timezone: chrono_tz::Europe::London,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(local_state))
+            .await
+            .unwrap();
+    });
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 2. Local registration with explicit name still seeds timezone from household profile.
+    let reg_hh = client
+        .post(format!("{base_url}/api/auth/register"))
+        .json(&json!({
+            "email": "household@example.com",
+            "password": "correct-horse-battery",
+            "name": "Self Chosen Name",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_hh.status(), StatusCode::CREATED);
+    let hh_cookie = reg_hh
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let hh_user: Value = reg_hh.json().await.unwrap();
+    assert_eq!(hh_user["name"], "Household Alice");
+    assert_eq!(hh_user["timezone"], "America/Los_Angeles");
+
+    // 3. Local registration without household entry seeds from AppState::default_timezone.
+    let reg_plain = client
+        .post(format!("{base_url}/api/auth/register"))
+        .json(&json!({
+            "email": "plain@example.com",
+            "password": "correct-horse-battery",
+            "name": "Plain User",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_plain.status(), StatusCode::CREATED);
+    let plain_cookie = reg_plain
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let plain_user: Value = reg_plain.json().await.unwrap();
+    assert_eq!(plain_user["name"], "Plain User");
+    assert_eq!(plain_user["timezone"], "Europe/London");
+
+    // Login path also returns stored timezone.
+    let login_resp = client
+        .post(format!("{base_url}/api/auth/login"))
+        .json(&json!({
+            "email": "plain@example.com",
+            "password": "correct-horse-battery",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let login_user: Value = login_resp.json().await.unwrap();
+    assert_eq!(login_user["timezone"], "Europe/London");
+
+    // 4. PATCH /api/auth/me updates timezone and name for non-household user, and enforces CSRF.
+    let csrf_resp = client
+        .patch(format!("{base_url}/api/auth/me"))
+        .header(COOKIE, &plain_cookie)
+        .header(ORIGIN, "http://evil.example")
+        .json(&json!({ "timezone": "Asia/Tokyo" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
+
+    let patch_plain = client
+        .patch(format!("{base_url}/api/auth/me"))
+        .header(COOKIE, &plain_cookie)
+        .json(&json!({
+            "timezone": "Asia/Tokyo",
+            "name": "Updated Plain",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_plain.status(), StatusCode::OK);
+    let updated_plain: Value = patch_plain.json().await.unwrap();
+    assert_eq!(updated_plain["timezone"], "Asia/Tokyo");
+    assert_eq!(updated_plain["name"], "Updated Plain");
+
+    // Validation failures return 400 without modifying stored data.
+    for bad_body in [
+        json!({}),
+        json!({ "timezone": "" }),
+        json!({ "timezone": "Local" }),
+        json!({ "timezone": "Mars/Phobos" }),
+        json!({ "name": "   " }),
+        json!({ "name": "Bad\nName" }),
+    ] {
+        let resp = client
+            .patch(format!("{base_url}/api/auth/me"))
+            .header(COOKIE, &plain_cookie)
+            .json(&bad_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for body {bad_body}"
+        );
+    }
+
+    // X-Expected-User-Id mismatch returns 409 with X-User-Mismatch: 1 without modifying DB.
+    let mismatch_resp = client
+        .patch(format!("{base_url}/api/auth/me"))
+        .header(COOKIE, &plain_cookie)
+        .header("X-Expected-User-Id", Uuid::new_v4().to_string())
+        .json(&json!({ "timezone": "UTC" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatch_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        mismatch_resp
+            .headers()
+            .get("x-user-mismatch")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+
+    // 5. Optimistic concurrency via expectedUpdatedAt (including ABA detection).
+    let tokyo_updated_at = updated_plain["updatedAt"].as_str().unwrap().to_string();
+
+    // Another client changes Asia/Tokyo -> Europe/London -> Asia/Tokyo (ABA).
+    let mid_resp = client
+        .patch(format!("{base_url}/api/auth/me"))
+        .header(COOKIE, &plain_cookie)
+        .json(&json!({ "timezone": "Europe/London" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mid_resp.status(), StatusCode::OK);
+    let back_resp = client
+        .patch(format!("{base_url}/api/auth/me"))
+        .header(COOKIE, &plain_cookie)
+        .json(&json!({ "timezone": "Asia/Tokyo" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(back_resp.status(), StatusCode::OK);
+    let back_user: Value = back_resp.json().await.unwrap();
+    let latest_updated_at = back_user["updatedAt"].as_str().unwrap().to_string();
+    assert_ne!(latest_updated_at, tokyo_updated_at);
+
+    // Stale expectedUpdatedAt from before the ABA sequence returns 409 Conflict.
+    let stale_undo = client
+        .patch(format!("{base_url}/api/auth/me"))
+        .header(COOKIE, &plain_cookie)
+        .json(&json!({
+            "timezone": "UTC",
+            "expectedUpdatedAt": tokyo_updated_at,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_undo.status(), StatusCode::CONFLICT);
+
+    // Verbatim latest updatedAt succeeds.
+    let ok_undo = client
+        .patch(format!("{base_url}/api/auth/me"))
+        .header(COOKIE, &plain_cookie)
+        .json(&json!({
+            "timezone": "Europe/London",
+            "expectedUpdatedAt": latest_updated_at,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_undo.status(), StatusCode::OK);
+    let undone_plain: Value = ok_undo.json().await.unwrap();
+    assert_eq!(undone_plain["timezone"], "Europe/London");
+
+    // 6. PAT bearer auth can read and PATCH /api/auth/me.
+    let token_resp = client
+        .post(format!("{base_url}/api/tokens"))
+        .header(COOKIE, &plain_cookie)
+        .json(&json!({ "name": "tz-cli" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(token_resp.status(), StatusCode::CREATED);
+    let token_body: Value = token_resp.json().await.unwrap();
+    let pat = token_body["token"].as_str().unwrap();
+
+    let pat_patch = client
+        .patch(format!("{base_url}/api/auth/me"))
+        .header(AUTHORIZATION, format!("Bearer {pat}"))
+        .json(&json!({ "timezone": "America/New_York" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pat_patch.status(), StatusCode::OK);
+    let pat_user: Value = pat_patch.json().await.unwrap();
+    assert_eq!(pat_user["timezone"], "America/New_York");
+
+    let pat_me: Value = client
+        .get(format!("{base_url}/api/auth/me"))
+        .header(AUTHORIZATION, format!("Bearer {pat}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pat_me["timezone"], "America/New_York");
+
+    // 7. Household-managed display name rejects explicit name updates (even combined with timezone)
+    // with 409 without partially updating timezone; timezone-only PATCH still succeeds.
+    let combined_conflict = client
+        .patch(format!("{base_url}/api/auth/me"))
+        .header(COOKIE, &hh_cookie)
+        .json(&json!({
+            "name": "Override Attempt",
+            "timezone": "Europe/Paris",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(combined_conflict.status(), StatusCode::CONFLICT);
+
+    let after_conflict: Value = client
+        .get(format!("{base_url}/api/auth/me"))
+        .header(COOKIE, &hh_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_conflict["timezone"], "America/Los_Angeles");
+    assert_eq!(after_conflict["name"], "Household Alice");
+
+    let hh_tz_patch = client
+        .patch(format!("{base_url}/api/auth/me"))
+        .header(COOKIE, &hh_cookie)
+        .json(&json!({ "timezone": "Europe/Paris" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hh_tz_patch.status(), StatusCode::OK);
+    let hh_patched: Value = hh_tz_patch.json().await.unwrap();
+    assert_eq!(hh_patched["timezone"], "Europe/Paris");
+    assert_eq!(hh_patched["name"], "Household Alice");
+
+    // Updating users.yaml timezone later does NOT overwrite the user's saved timezone.
+    std::fs::write(
+        &yaml_path,
+        "users:\n  household@example.com:\n    name: Household Alice\n    timezone: Pacific/Auckland\n  edge@example.com:\n    name: Edge Bob\n    timezone: America/Chicago\n",
+    )
+    .unwrap();
+    let hh_me_after_yaml: Value = client
+        .get(format!("{base_url}/api/auth/me"))
+        .header(COOKIE, &hh_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hh_me_after_yaml["timezone"], "Europe/Paris");
+
+    // 8. Forward-auth edge provisioning seeds from household profile or falls back to default_timezone.
+    let secret = "forward-auth-timezone-secret-0123456789abcdef";
+    let fa_state = AppState {
+        pool: tdb.pool.clone(),
+        secure_cookies: false,
+        allow_local_auth: false,
+        cf_access: None,
+        forward_auth: Some(app::auth::ForwardAuth::new(
+            app::config::ForwardAuthConfig {
+                secret: secret.to_string(),
+            },
+        )),
+        household: Some(app::household::HouseholdProfiles::new(yaml_path)),
+        default_timezone: chrono_tz::America::Denver,
+    };
+    let fa_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fa_addr = fa_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(fa_listener, build_router(fa_state))
+            .await
+            .unwrap();
+    });
+
+    let edge_hh: Value = client
+        .get(format!("http://{fa_addr}/api/auth/me"))
+        .header("X-Forward-Auth-Secret", secret)
+        .header("X-Auth-Request-Email", "edge@example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(edge_hh["timezone"], "America/Chicago");
+
+    let edge_default: Value = client
+        .get(format!("http://{fa_addr}/api/auth/me"))
+        .header("X-Forward-Auth-Secret", secret)
+        .header("X-Auth-Request-Email", "newcomer@example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(edge_default["timezone"], "America/Denver");
 
     tdb.teardown().await;
 }

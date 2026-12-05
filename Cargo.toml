@@ -26,6 +26,7 @@ argon2 = { version = "0.5", features = ["std"] }
 axum = { version = "0.8", features = ["macros"] }
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10.4"
 dotenvy = "0.15"
 hex = "0.4"
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }

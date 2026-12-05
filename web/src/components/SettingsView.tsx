@@ -1,5 +1,40 @@
-import { createSignal, For, onSettled, Show } from "solid-js";
+import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { api, type ApiToken, type CreatedApiToken, type User } from "../lib/api/client";
+import { useAuth } from "../lib/auth";
+import { useOffline } from "../lib/offline/store";
+import { useToast } from "./UndoToast";
+
+function detectBrowserTimezone(): string | null {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone?.trim();
+    if (!tz || tz.toLowerCase() === "local") return null;
+    return tz;
+  } catch {
+    return null;
+  }
+}
+
+function listSupportedTimezones(
+  current: string,
+  browserTimezone: string | null,
+): string[] {
+  const zones = new Set<string>(["UTC"]);
+  if (current) zones.add(current);
+  if (browserTimezone) zones.add(browserTimezone);
+  try {
+    const supported = (
+      Intl as unknown as { supportedValuesOf?: (key: string) => string[] }
+    ).supportedValuesOf?.("timeZone");
+    if (Array.isArray(supported)) {
+      for (const tz of supported) {
+        if (tz) zones.add(tz);
+      }
+    }
+  } catch {
+    // Fallback to UTC + current + detected browser timezone.
+  }
+  return Array.from(zones).sort();
+}
 
 export function SettingsView(props: {
   user: User;
@@ -9,6 +44,10 @@ export function SettingsView(props: {
   onAvatarError: (url: string) => void;
   onBack: () => void;
 }) {
+  const auth = useAuth();
+  const offline = useOffline();
+  const toast = useToast();
+  const [timezoneError, setTimezoneError] = createSignal<string | null>(null);
   const [tokensLoaded, setTokensLoaded] = createSignal(false);
   const [tokens, setTokens] = createSignal<ApiToken[]>([]);
   const [tokenName, setTokenName] = createSignal("");
@@ -21,9 +60,51 @@ export function SettingsView(props: {
   const [creating, setCreating] = createSignal(false);
   const canCopy = () =>
     typeof navigator !== "undefined" && Boolean(navigator.clipboard?.writeText);
+  const currentTimezone = () => props.user.timezone || "UTC";
+  const browserTimezone = detectBrowserTimezone();
+  const timezoneOptions = createMemo(() =>
+    listSupportedTimezones(currentTimezone(), browserTimezone),
+  );
+  const timezoneDisabled = () => auth.updatingProfile() || !offline.online();
   let headingEl: HTMLHeadingElement | undefined;
+  let timezoneSelectEl: HTMLSelectElement | undefined;
   let tokenLoadSeq = 0;
   let mounted = true;
+
+  async function saveTimezone(nextTimezone: string) {
+    const prevTimezone = currentTimezone();
+    const expectedUpdatedAt = props.user.updatedAt || undefined;
+    if (!nextTimezone || nextTimezone === prevTimezone) return;
+
+    setTimezoneError(null);
+    const result = await auth.updateProfile({
+      timezone: nextTimezone,
+      ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
+    });
+    if (!mounted) return;
+    if (result.error || !result.user) {
+      if (timezoneSelectEl) {
+        timezoneSelectEl.value = currentTimezone();
+      }
+      setTimezoneError(result.error ?? "Could not update timezone.");
+      return;
+    }
+
+    const savedTimezone = result.user.timezone;
+    const savedUpdatedAt = result.user.updatedAt;
+    const undo = expectedUpdatedAt
+      ? async () => {
+          const undoResult = await auth.updateProfile({
+            timezone: prevTimezone,
+            expectedUpdatedAt: savedUpdatedAt,
+          });
+          if (undoResult.error) {
+            throw new Error(undoResult.error);
+          }
+        }
+      : undefined;
+    toast.showToast(`Timezone set to ${savedTimezone}`, undo);
+  }
 
   async function loadTokens() {
     const seq = ++tokenLoadSeq;
@@ -184,6 +265,63 @@ export function SettingsView(props: {
               <span class="font-semibold truncate">{props.displayName}</span>
               <span class="text-sm text-muted truncate">{props.user.email}</span>
             </div>
+          </div>
+
+          <div class="border-t border-base-300 pt-4 flex flex-col gap-2">
+            <div class="flex flex-col gap-0.5">
+              <label class="text-sm font-semibold" for="account-timezone">
+                Timezone
+              </label>
+              <p class="text-xs text-muted">
+                Used for dates and daily boundaries.
+              </p>
+            </div>
+
+            <Show when={timezoneError()}>
+              {(msg) => (
+                <div class="alert alert-error alert-soft text-sm" role="alert">
+                  {msg()}
+                </div>
+              )}
+            </Show>
+
+            <div class="flex flex-wrap items-center gap-2.5">
+              <select
+                ref={timezoneSelectEl}
+                id="account-timezone"
+                class="select w-full sm:max-w-xs"
+                value={currentTimezone()}
+                disabled={timezoneDisabled()}
+                onChange={(e) => void saveTimezone(e.currentTarget.value)}
+              >
+                <For each={timezoneOptions()}>
+                  {(tz) => (
+                    <option value={tz} selected={tz === currentTimezone()}>
+                      {tz}
+                    </option>
+                  )}
+                </For>
+              </select>
+
+              <Show
+                when={browserTimezone && browserTimezone !== currentTimezone()}
+              >
+                <button
+                  type="button"
+                  class="btn btn-outline btn-sm"
+                  disabled={timezoneDisabled()}
+                  onClick={() => void saveTimezone(browserTimezone!)}
+                >
+                  Use {browserTimezone}
+                </button>
+              </Show>
+            </div>
+
+            <Show when={!offline.online()}>
+              <p class="text-xs text-muted">
+                Connect to the server to change your timezone.
+              </p>
+            </Show>
           </div>
         </div>
       </section>
