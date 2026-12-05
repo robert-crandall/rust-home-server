@@ -24,6 +24,7 @@ interface AuthSnapshot {
   registrationOpen: boolean;
   cloudflareAccessEnabled: boolean;
   forwardAuthEnabled: boolean;
+  uploadsEnabled: boolean;
 }
 
 function readAuthSnapshot(): AuthSnapshot | null {
@@ -51,6 +52,7 @@ function readAuthSnapshot(): AuthSnapshot | null {
         registrationOpen: Boolean(parsed.registrationOpen),
         cloudflareAccessEnabled: Boolean(parsed.cloudflareAccessEnabled),
         forwardAuthEnabled: Boolean(parsed.forwardAuthEnabled),
+        uploadsEnabled: Boolean(parsed.uploadsEnabled),
       };
     }
   } catch {
@@ -112,6 +114,7 @@ export interface AuthStore {
   registrationOpen: Accessor<boolean>;
   cloudflareAccessEnabled: Accessor<boolean>;
   forwardAuthEnabled: Accessor<boolean>;
+  uploadsEnabled: Accessor<boolean>;
   cfAccessExpired: Accessor<boolean>;
   updatingProfile: Accessor<boolean>;
   markCfAccessExpired: () => void;
@@ -142,6 +145,9 @@ export function AuthProvider(props: { children: JSX.Element }) {
   const [forwardAuthEnabled, setForwardAuthEnabledSignal] = createSignal(
     initialSnapshot?.forwardAuthEnabled ?? false,
   );
+  const [uploadsEnabled, setUploadsEnabledSignal] = createSignal(
+    initialSnapshot?.uploadsEnabled ?? false,
+  );
   const [cfAccessExpired, setCfAccessExpired] = createSignal(false);
   const [updatingProfile, setUpdatingProfile] = createSignal(false);
 
@@ -151,6 +157,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   let currentCloudflareAccessEnabled =
     initialSnapshot?.cloudflareAccessEnabled ?? false;
   let currentForwardAuthEnabled = initialSnapshot?.forwardAuthEnabled ?? false;
+  let currentUploadsEnabled = initialSnapshot?.uploadsEnabled ?? false;
   let authGeneration = 0;
   let sessionEpoch = 0;
   let verifiedSeq = 0;
@@ -170,6 +177,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
       registrationOpen: currentRegistrationOpen,
       cloudflareAccessEnabled: currentCloudflareAccessEnabled,
       forwardAuthEnabled: currentForwardAuthEnabled,
+      uploadsEnabled: currentUploadsEnabled,
     });
   }
 
@@ -195,13 +203,20 @@ export function AuthProvider(props: { children: JSX.Element }) {
     }
   }
 
-  function applyAppFlags(regOpen: boolean, cfEnabled: boolean, faEnabled: boolean) {
+  function applyAppFlags(
+    regOpen: boolean,
+    cfEnabled: boolean,
+    faEnabled: boolean,
+    upEnabled: boolean,
+  ) {
     currentRegistrationOpen = regOpen;
     currentCloudflareAccessEnabled = cfEnabled;
     currentForwardAuthEnabled = faEnabled;
+    currentUploadsEnabled = upEnabled;
     setRegistrationOpenSignal(regOpen);
     setCloudflareAccessEnabledSignal(cfEnabled);
     setForwardAuthEnabledSignal(faEnabled);
+    setUploadsEnabledSignal(upEnabled);
     persistIfSignedIn();
   }
 
@@ -278,6 +293,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
           appRes.value.data.registrationOpen,
           appRes.value.data.cloudflareAccessEnabled,
           Boolean(appRes.value.data.forwardAuthEnabled),
+          Boolean(appRes.value.data.uploadsEnabled),
         );
       }
     }
@@ -484,6 +500,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
           appRes.data.registrationOpen,
           appRes.data.cloudflareAccessEnabled,
           Boolean(appRes.data.forwardAuthEnabled),
+          Boolean(appRes.data.uploadsEnabled),
         );
       }
     } catch {
@@ -535,6 +552,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
           appRes.data.registrationOpen,
           appRes.data.cloudflareAccessEnabled,
           Boolean(appRes.data.forwardAuthEnabled),
+          Boolean(appRes.data.uploadsEnabled),
         );
       }
     } catch {
@@ -550,6 +568,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
     registrationOpen,
     cloudflareAccessEnabled,
     forwardAuthEnabled,
+    uploadsEnabled,
     cfAccessExpired,
     updatingProfile,
     markCfAccessExpired,
