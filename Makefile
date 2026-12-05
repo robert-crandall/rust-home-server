@@ -51,7 +51,7 @@ mcp-token: ## Sign in and mint an MCP token into ~/.config/home-app.json
 	cargo run --locked -p home-app --bin home-app-mcp -- token
 
 mcp-config: ## Print the local stdio MCP client configuration
-	@$(MAKE) -C template mcp-config
+	@$(MAKE) --no-print-directory -C template mcp-config
 
 run: ## Run the release binary built by `make build`
 	cd template && ../bin/home-app

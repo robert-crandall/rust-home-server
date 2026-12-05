@@ -160,6 +160,36 @@ fn scaffold_rejects_invalid_inputs_without_creating_destination() {
             envs: &[("SKIP_LOCKFILE", "1")],
         },
         InvalidCase {
+            label: "colliding slug openapi",
+            dest: work.path().join("bad-openapi-slug"),
+            args: &[
+                "github.com/acme/openapi",
+                "Chores",
+                valid_icon.to_str().unwrap(),
+            ],
+            envs: &[("SKIP_LOCKFILE", "1")],
+        },
+        InvalidCase {
+            label: "JSX braces in NAME",
+            dest: work.path().join("bad-name-braces"),
+            args: &[
+                "github.com/acme/chores",
+                "My {Household}",
+                valid_icon.to_str().unwrap(),
+            ],
+            envs: &[("SKIP_LOCKFILE", "1")],
+        },
+        InvalidCase {
+            label: "HTML angle brackets in NAME",
+            dest: work.path().join("bad-name-angles"),
+            args: &[
+                "github.com/acme/chores",
+                "My <App>",
+                valid_icon.to_str().unwrap(),
+            ],
+            envs: &[("SKIP_LOCKFILE", "1")],
+        },
+        InvalidCase {
             label: "both CORE_TAG and CORE_REV",
             dest: work.path().join("bad-both-refs"),
             args: &[
@@ -417,5 +447,35 @@ fn scaffold_defaults_to_exact_version_tag_or_head_rev() {
             .unwrap()
             .trim(),
         untagged_sha
+    );
+
+    // 3. Caller-supplied CORE_GIT and CORE_TAG containing placeholder tokens are preserved verbatim.
+    let dest_custom_dep = work.path().join("custom-dep-app");
+    let custom_git = "https://github.com/acme/home-app-core";
+    let custom_tag = "v1.0.0-home-app";
+    let out = Command::new(tagged_repo.path().join("scripts/scaffold.sh"))
+        .args([
+            dest_custom_dep.to_str().unwrap(),
+            "github.com/acme/chores",
+            "Chores",
+            icon.to_str().unwrap(),
+        ])
+        .current_dir(tagged_repo.path())
+        .env("SKIP_LOCKFILE", "1")
+        .env("CORE_GIT", custom_git)
+        .env("CORE_TAG", custom_tag)
+        .output()
+        .expect("run scaffold.sh with placeholder-like CORE_GIT/CORE_TAG");
+    assert!(
+        out.status.success(),
+        "custom dep scaffold failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let custom_cargo = fs::read_to_string(dest_custom_dep.join("Cargo.toml")).unwrap();
+    assert!(
+        custom_cargo.contains(&format!(
+            r#"rust-home-server = {{ git = "{custom_git}", tag = "{custom_tag}" }}"#
+        )),
+        "expected caller CORE_GIT/CORE_TAG preserved verbatim in Cargo.toml:\n{custom_cargo}"
     );
 }

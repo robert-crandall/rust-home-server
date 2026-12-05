@@ -44,8 +44,8 @@ if [[ -n "$TEMPLATE_SHA" && ! "$TEMPLATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
   exit 1
 fi
 
-if [[ "$NAME" == *\"* || "$NAME" == *\\* || "$NAME" == *[[:cntrl:]]* ]]; then
-  echo "Error: NAME must not contain quotes, backslashes, or control characters." >&2
+if [[ "$NAME" == *\"* || "$NAME" == *\\* || "$NAME" == *'{'* || "$NAME" == *'}'* || "$NAME" == *'<'* || "$NAME" == *'>'* || "$NAME" == *[[:cntrl:]]* ]]; then
+  echo "Error: NAME must not contain quotes, backslashes, angle brackets, braces, or control characters." >&2
   exit 1
 fi
 
@@ -58,8 +58,8 @@ if [[ ! "$SLUG" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
   exit 1
 fi
 
-if [[ "$SLUG" == "rust-home-server" || "$SLUG" == "rust_home_server" ]]; then
-  echo "Error: SLUG '$SLUG' collides with the rust-home-server library dependency name." >&2
+if [[ "$SLUG" == "rust-home-server" || "$SLUG" == "rust_home_server" || "$SLUG" == "openapi" ]]; then
+  echo "Error: SLUG '$SLUG' is reserved (collides with rust-home-server or the openapi binary)." >&2
   exit 1
 fi
 
@@ -122,7 +122,9 @@ TEMPLATE_ICON_SHA256="5fb0b4ada14a40a07f1232a096f3a154e86ed011f287a13b29763282da
   python3 -B scripts/render-icons.py --reject-sha256 "$TEMPLATE_ICON_SHA256" -- "$ICON_ABS"
 )
 
-# Rewrite Cargo.toml dependency from workspace path to pinned git dep and append macOS build-override profile.
+# Render placeholders first, then rewrite Cargo.toml's workspace path dependency to the
+# pinned git dependency and append the macOS build-override profile so caller-supplied
+# CORE_GIT / CORE_TAG values are never altered by placeholder substitution.
 STAGING_DIR="$STAGING" \
 DEP_SPEC="$DEP_SPEC" \
 NEW_REPO="$NEW_REPO" \
@@ -140,23 +142,6 @@ new_repo = os.environ["NEW_REPO"]
 name = os.environ["NAME"]
 slug = os.environ["SLUG"]
 crate_slug = os.environ["CRATE_SLUG"]
-
-cargo_toml = staging / "Cargo.toml"
-raw_cargo = cargo_toml.read_text()
-needle = 'rust-home-server = { path = "../crates/rust-home-server" }'
-if needle not in raw_cargo:
-    raise SystemExit(f"Error: expected workspace dependency line not found in template/Cargo.toml")
-updated_cargo = raw_cargo.replace(needle, dep_spec, 1)
-profile_block = """
-# Keep line-table debuginfo on host proc-macros/build-scripts during release builds so
-# newer Apple ld/dyld versions do not emit a mis-aligned Mach-O LINKEDIT string pool
-# for libsqlx_macros.dylib (zero effect on the final release binaries).
-[profile.release.build-override]
-debug = 1
-"""
-if "[profile.release.build-override]" not in updated_cargo:
-    updated_cargo = updated_cargo.rstrip() + "\n" + profile_block
-cargo_toml.write_text(updated_cargo)
 
 # Single-pass, non-cascading placeholder substitution (longest tokens first).
 replacements = [
@@ -194,6 +179,23 @@ if unexpected_case_variants:
         "Error: template files contain unmapped placeholder casing:\n"
         + "\n".join(unexpected_case_variants)
     )
+
+cargo_toml = staging / "Cargo.toml"
+raw_cargo = cargo_toml.read_text()
+needle = 'rust-home-server = { path = "../crates/rust-home-server" }'
+if needle not in raw_cargo:
+    raise SystemExit("Error: expected workspace dependency line not found in template/Cargo.toml")
+updated_cargo = raw_cargo.replace(needle, dep_spec, 1)
+profile_block = """
+# Keep line-table debuginfo on host proc-macros/build-scripts during release builds so
+# newer Apple ld/dyld versions do not emit a mis-aligned Mach-O LINKEDIT string pool
+# for libsqlx_macros.dylib (zero effect on the final release binaries).
+[profile.release.build-override]
+debug = 1
+"""
+if "[profile.release.build-override]" not in updated_cargo:
+    updated_cargo = updated_cargo.rstrip() + "\n" + profile_block
+cargo_toml.write_text(updated_cargo)
 PY
 
 if [[ "$TEMPLATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
