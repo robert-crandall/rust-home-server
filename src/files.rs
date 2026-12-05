@@ -38,6 +38,7 @@ const MAX_THUMB_PIXELS: u64 = 50_000_000;
 const MAX_THUMB_DIMENSION: u32 = 50_000;
 const MAX_THUMB_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CONCURRENT_THUMBS: usize = 2;
+const MAX_WEBP_CHUNKS: usize = 1024;
 
 pub fn default_upload_body_limit() -> usize {
     DEFAULT_UPLOAD_MAX_BYTES.saturating_add(MULTIPART_OVERHEAD_BYTES)
@@ -463,9 +464,12 @@ pub async fn upload_file(
             Ok(file) => Ok(file),
             Err(err) => {
                 tracing::error!(?err, "failed inserting uploaded file metadata");
-                // Only unlink finalized blobs when Postgres definitively rejected the INSERT;
-                // transport/pool errors may occur after autocommit succeeded.
-                if matches!(err, sqlx::Error::Database(_)) {
+                // Only unlink finalized blobs when Postgres rejected the INSERT or no connection
+                // was acquired; transport errors may occur after autocommit succeeded.
+                if matches!(
+                    err,
+                    sqlx::Error::Database(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed
+                ) {
                     remove_file_best_effort(&final_path).await;
                     if has_thumbnail {
                         remove_file_best_effort(&thumb_dst).await;
@@ -578,11 +582,6 @@ pub async fn delete_file(
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     let store = require_uploads(&state)?;
-    let mut tx = state.pool.begin().await.map_err(|err| {
-        tracing::error!(?err, "failed starting file delete transaction");
-        ApiError::internal("failed to delete file")
-    })?;
-
     let Some(deleted) = sqlx::query_as::<_, DeletedFileRow>(
         "DELETE FROM files
          WHERE id = $1 AND user_id = $2
@@ -590,7 +589,7 @@ pub async fn delete_file(
     )
     .bind(id)
     .bind(user.id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&state.pool)
     .await
     .map_err(|err| {
         tracing::error!(?err, "failed deleting file metadata");
@@ -600,60 +599,14 @@ pub async fn delete_file(
         return Err(ApiError::not_found("file not found"));
     };
 
-    // Stage reversible renames + DB commit inside one spawned task so a mid-flight client
-    // disconnect cannot roll back the DB transaction without restoring staged renames.
-    let commit_store = store.clone();
-    let orig_path = commit_store.original_path(&deleted.storage_key);
-    let orig_staged = commit_store
-        .dir()
-        .join(format!(".del-{}", deleted.storage_key));
-    let thumb_path = commit_store.thumbnail_path(&deleted.storage_key);
-    let thumb_staged = commit_store
-        .dir()
-        .join(format!(".del-{}", thumbnail_name(&deleted.storage_key)));
+    // Delete metadata first so crashes or unlink errors never leave a live DB row pointing at
+    // missing files; best-effort unlink logs any filesystem failure for operator cleanup.
+    remove_file_best_effort(&store.original_path(&deleted.storage_key)).await;
+    if deleted.has_thumbnail {
+        remove_file_best_effort(&store.thumbnail_path(&deleted.storage_key)).await;
+    }
 
-    let has_thumbnail = deleted.has_thumbnail;
-    let commit_handle = tokio::spawn(async move {
-        let orig_moved = stage_delete_rename(&orig_path, &orig_staged).await?;
-        let thumb_moved = if has_thumbnail {
-            match stage_delete_rename(&thumb_path, &thumb_staged).await {
-                Ok(moved) => moved,
-                Err(err) => {
-                    if orig_moved {
-                        let _ = tokio::fs::rename(&orig_staged, &orig_path).await;
-                    }
-                    return Err(err);
-                }
-            }
-        } else {
-            false
-        };
-
-        if let Err(err) = tx.commit().await {
-            tracing::error!(?err, "failed committing file delete transaction");
-            if thumb_moved {
-                let _ = tokio::fs::rename(&thumb_staged, &thumb_path).await;
-            }
-            if orig_moved {
-                let _ = tokio::fs::rename(&orig_staged, &orig_path).await;
-            }
-            return Err(ApiError::internal("failed to delete file"));
-        }
-
-        if orig_moved {
-            remove_file_best_effort(&orig_staged).await;
-        }
-        if thumb_moved {
-            remove_file_best_effort(&thumb_staged).await;
-        }
-
-        Ok(StatusCode::NO_CONTENT)
-    });
-
-    commit_handle.await.map_err(|err| {
-        tracing::error!(?err, "file delete commit task panicked");
-        ApiError::internal("failed to delete file")
-    })?
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn require_uploads(state: &AppState) -> Result<&UploadStore, ApiError> {
@@ -723,26 +676,18 @@ async fn stream_disk_file(
     Ok(resp)
 }
 
-async fn stage_delete_rename(src: &Path, dst: &Path) -> Result<bool, ApiError> {
-    match tokio::fs::rename(src, dst).await {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err) => {
-            tracing::error!(?err, path = %src.display(), "failed staging uploaded file for deletion");
-            Err(ApiError::internal("failed to delete file"))
-        }
-    }
-}
-
 async fn sync_dir_best_effort(dir: &Path) {
     #[cfg(unix)]
     {
         let dir = dir.to_path_buf();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(handle) = std::fs::File::open(&dir)
-                && let Err(err) = handle.sync_all()
-            {
-                tracing::warn!(?err, path = %dir.display(), "failed syncing upload directory");
+        let _ = tokio::task::spawn_blocking(move || match std::fs::File::open(&dir) {
+            Ok(handle) => {
+                if let Err(err) = handle.sync_all() {
+                    tracing::warn!(?err, path = %dir.display(), "failed syncing upload directory");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(?err, path = %dir.display(), "failed opening upload directory for sync");
             }
         })
         .await;
@@ -1080,7 +1025,8 @@ fn validate_webp_bounds(file: &mut std::fs::File) -> Result<bool, String> {
     }
     // Scan all the way to EOF (not just `riff_end`) because `image-webp` scans past a short RIFF
     // length header when locating VP8/VP8L chunks.
-    validate_webp_chunks(file, 12, file_len, 0)
+    let mut chunks_seen = 0usize;
+    validate_webp_chunks(file, 12, file_len, 0, &mut chunks_seen)
 }
 
 fn validate_webp_chunks(
@@ -1088,11 +1034,16 @@ fn validate_webp_chunks(
     mut pos: u64,
     end: u64,
     depth: u8,
+    chunks_seen: &mut usize,
 ) -> Result<bool, String> {
     if depth > 1 {
         return Ok(true);
     }
     while pos < end {
+        *chunks_seen += 1;
+        if *chunks_seen > MAX_WEBP_CHUNKS {
+            return Ok(false);
+        }
         if end - pos < 8 {
             return Err("truncated webp chunk header".to_string());
         }
@@ -1143,7 +1094,7 @@ fn validate_webp_chunks(
                     }
                 }
             }
-            b"ANMF" => {
+            b"ANMF" if depth == 0 => {
                 if chunk_len < 16 {
                     return Err("truncated ANMF chunk".to_string());
                 }
@@ -1155,9 +1106,15 @@ fn validate_webp_chunks(
                 if !dimensions_within_thumb_budget(w, h) {
                     return Ok(false);
                 }
-                if !validate_webp_chunks(file, data_start + 16, data_end, depth + 1)? {
+                if !validate_webp_chunks(file, data_start + 16, data_end, depth + 1, chunks_seen)? {
                     return Ok(false);
                 }
+            }
+            b"ALPH" => {}
+            // Inside ANMF, `image-webp` passes any chunk following `ALPH` straight to the VP8
+            // decoder without checking its FourCC, so reject unknown ANMF subchunks up front.
+            _ if depth > 0 => {
+                return Err("unexpected subchunk inside ANMF".to_string());
             }
             _ => {}
         }
@@ -1515,6 +1472,42 @@ mod tests {
             "oversized VP8 chunk trailing a short RIFF header must be skipped before decoding"
         );
         assert!(!short_riff_tmp.exists());
+
+        // 3c. Animated WebP with unknown subchunk tag following ALPH inside ANMF (image-webp
+        //     passes any post-ALPH chunk to VP8 decoding without checking its FourCC).
+        let mut anmf_payload = Vec::new();
+        anmf_payload.extend_from_slice(&[0u8; 16]); // 1x1 frame at (0, 0)
+        anmf_payload.extend_from_slice(b"ALPH");
+        anmf_payload.extend_from_slice(&2u32.to_le_bytes());
+        anmf_payload.extend_from_slice(&[0x00, 0xff]); // 1-pixel uncompressed alpha
+        anmf_payload.extend_from_slice(b"JUNK");
+        anmf_payload.extend_from_slice(&10u32.to_le_bytes());
+        anmf_payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a]);
+        anmf_payload.extend_from_slice(&16_383u16.to_le_bytes());
+        anmf_payload.extend_from_slice(&16_383u16.to_le_bytes());
+
+        let mut anmf_body = Vec::new();
+        anmf_body.extend_from_slice(b"WEBP");
+        anmf_body.extend_from_slice(b"VP8X");
+        anmf_body.extend_from_slice(&10u32.to_le_bytes());
+        anmf_body.extend_from_slice(&[0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // alpha + animation, 1x1
+        anmf_body.extend_from_slice(b"ANMF");
+        anmf_body.extend_from_slice(&u32::try_from(anmf_payload.len()).unwrap().to_le_bytes());
+        anmf_body.extend_from_slice(&anmf_payload);
+
+        let mut anmf_bomb = Vec::new();
+        anmf_bomb.extend_from_slice(b"RIFF");
+        anmf_bomb.extend_from_slice(&u32::try_from(anmf_body.len()).unwrap().to_le_bytes());
+        anmf_bomb.extend_from_slice(&anmf_body);
+
+        let anmf_src = tmp.path().join("anmf-alph-bomb.webp");
+        let anmf_tmp = tmp.path().join(".tmp-anmf-alph-bomb.thumb.jpg");
+        std::fs::write(&anmf_src, &anmf_bomb).unwrap();
+        assert!(
+            generate_thumbnail_temp(&anmf_src, ImageFormat::WebP, &anmf_tmp).is_err(),
+            "unknown post-ALPH subchunk inside ANMF must be rejected before decoding"
+        );
+        assert!(!anmf_tmp.exists());
 
         // 4. Hostile WebP declaring an EXIF chunk extending past EOF must be rejected without allocating.
         let mut webp_exif_bomb = Vec::new();
