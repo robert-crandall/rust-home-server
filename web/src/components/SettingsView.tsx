@@ -73,10 +73,14 @@ export function SettingsView(props: {
 
   async function saveTimezone(nextTimezone: string) {
     const prevTimezone = currentTimezone();
+    const expectedUpdatedAt = props.user.updatedAt || undefined;
     if (!nextTimezone || nextTimezone === prevTimezone) return;
 
     setTimezoneError(null);
-    const result = await auth.updateProfile({ timezone: nextTimezone });
+    const result = await auth.updateProfile({
+      timezone: nextTimezone,
+      ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
+    });
     if (!mounted) return;
     if (result.error || !result.user) {
       if (timezoneSelectEl) {
@@ -88,15 +92,18 @@ export function SettingsView(props: {
 
     const savedTimezone = result.user.timezone;
     const savedUpdatedAt = result.user.updatedAt;
-    toast.showToast(`Timezone set to ${savedTimezone}`, async () => {
-      const undoResult = await auth.updateProfile({
-        timezone: prevTimezone,
-        expectedUpdatedAt: savedUpdatedAt,
-      });
-      if (undoResult.error) {
-        throw new Error(undoResult.error);
-      }
-    });
+    const undo = expectedUpdatedAt
+      ? async () => {
+          const undoResult = await auth.updateProfile({
+            timezone: prevTimezone,
+            expectedUpdatedAt: savedUpdatedAt,
+          });
+          if (undoResult.error) {
+            throw new Error(undoResult.error);
+          }
+        }
+      : undefined;
+    toast.showToast(`Timezone set to ${savedTimezone}`, undo);
   }
 
   async function loadTokens() {

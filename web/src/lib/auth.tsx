@@ -45,7 +45,7 @@ function readAuthSnapshot(): AuthSnapshot | null {
       const updatedAt =
         typeof parsed.user.updatedAt === "string" && parsed.user.updatedAt.trim()
           ? parsed.user.updatedAt
-          : parsed.user.createdAt ?? "";
+          : "";
       return {
         user: { ...parsed.user, timezone, updatedAt },
         registrationOpen: Boolean(parsed.registrationOpen),
@@ -153,8 +153,15 @@ export function AuthProvider(props: { children: JSX.Element }) {
   let currentForwardAuthEnabled = initialSnapshot?.forwardAuthEnabled ?? false;
   let authGeneration = 0;
   let sessionEpoch = 0;
-  let profileMutationActive = false;
+  let verifiedSeq = 0;
+  let activeProfileMutationEpoch: number | null = null;
   let authChannel: BroadcastChannel | null = null;
+
+  function advanceSessionEpoch() {
+    sessionEpoch += 1;
+    activeProfileMutationEpoch = null;
+    setUpdatingProfile(false);
+  }
 
   function persistIfSignedIn() {
     if (!currentUser) return;
@@ -169,14 +176,18 @@ export function AuthProvider(props: { children: JSX.Element }) {
   function applyUser(next: User | null, isServerVerified = false) {
     const prevId = currentUser?.id ?? null;
     if (prevId && next && prevId !== next.id) {
-      sessionEpoch += 1;
+      advanceSessionEpoch();
       // User switched on a shared device: drop previous read cache only so
       // any unsynced outbox items in the previous user's DB are not destroyed.
       void clearUserReadCache(prevId);
     }
     currentUser = next;
     setUserSignal(next);
-    setVerified(Boolean(next && isServerVerified));
+    const nextVerified = Boolean(next && isServerVerified);
+    setVerified(nextVerified);
+    if (nextVerified) {
+      verifiedSeq += 1;
+    }
     if (next) {
       setCfAccessExpired(false);
       persistIfSignedIn();
@@ -215,7 +226,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
 
   function handleUnauthorized(fromBroadcast = false) {
     authGeneration += 1;
-    sessionEpoch += 1;
+    advanceSessionEpoch();
     const prevId = currentUser?.id ?? null;
     if (prevId !== null && readAuthSnapshot()?.user.id === prevId) {
       clearAuthSnapshot();
@@ -245,6 +256,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
 
   async function refreshBootstrap() {
     const gen = ++authGeneration;
+    const startedVerifiedSeq = verifiedSeq;
     const [appRes, meRes] = await Promise.allSettled([
       api.GET("/api/app"),
       api.GET("/api/auth/me"),
@@ -257,8 +269,10 @@ export function AuthProvider(props: { children: JSX.Element }) {
 
     if (appRes.status === "fulfilled") {
       if (isCloudflareAccessRedirect(appRes.value.response)) {
-        setVerified(false);
-        setCfAccessExpired(true);
+        if (verifiedSeq === startedVerifiedSeq) {
+          setVerified(false);
+          setCfAccessExpired(true);
+        }
       } else if (appRes.value.data) {
         applyAppFlags(
           appRes.value.data.registrationOpen,
@@ -271,8 +285,10 @@ export function AuthProvider(props: { children: JSX.Element }) {
     if (meRes.status === "fulfilled") {
       const { data, response } = meRes.value;
       if (isCloudflareAccessRedirect(response)) {
-        setVerified(false);
-        setCfAccessExpired(true);
+        if (verifiedSeq === startedVerifiedSeq) {
+          setVerified(false);
+          setCfAccessExpired(true);
+        }
       } else if (data) {
         const effective =
           currentUser &&
@@ -282,7 +298,9 @@ export function AuthProvider(props: { children: JSX.Element }) {
             : data;
         applyUser(effective, true);
       } else if (response?.status === 401) {
-        handleUnauthorized(false);
+        if (verifiedSeq === startedVerifiedSeq) {
+          handleUnauthorized(false);
+        }
       }
       // On 5xx/408/425/429 keep any hydrated cached user intact.
     }
@@ -360,12 +378,12 @@ export function AuthProvider(props: { children: JSX.Element }) {
     if (!startedUserId) {
       return { error: "Not signed in." };
     }
-    if (profileMutationActive) {
+    const startedEpoch = sessionEpoch;
+    if (activeProfileMutationEpoch === startedEpoch) {
       return { error: "A profile update is already in progress." };
     }
 
-    const startedEpoch = sessionEpoch;
-    profileMutationActive = true;
+    activeProfileMutationEpoch = startedEpoch;
     setUpdatingProfile(true);
     try {
       const { data, error, response } = await api.PATCH("/api/auth/me", {
@@ -388,6 +406,9 @@ export function AuthProvider(props: { children: JSX.Element }) {
         return { error: error?.error ?? "Session changed. Reloading account." };
       }
       if (error || !data) {
+        if (response?.status === 409) {
+          void refreshBootstrap();
+        }
         return { error: error?.error ?? "Could not update profile." };
       }
       if (data.id !== startedUserId) {
@@ -397,6 +418,10 @@ export function AuthProvider(props: { children: JSX.Element }) {
       if (!currentUser || isNewerOrEqualProfile(data, currentUser)) {
         applyUser(data, true);
         broadcastUserProfile(data);
+      } else {
+        verifiedSeq += 1;
+        setVerified(true);
+        setCfAccessExpired(false);
       }
       // Always return this PATCH's own receipt so compensating Undo checks its
       // exact updatedAt and fails with 409 rather than overwriting a newer edit.
@@ -404,8 +429,10 @@ export function AuthProvider(props: { children: JSX.Element }) {
     } catch {
       return { error: "Could not reach the server to save your changes." };
     } finally {
-      profileMutationActive = false;
-      setUpdatingProfile(false);
+      if (activeProfileMutationEpoch === startedEpoch) {
+        activeProfileMutationEpoch = null;
+        setUpdatingProfile(false);
+      }
     }
   }
 
@@ -422,7 +449,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
         return { error: error?.error ?? "Unable to sign in." };
       }
       authGeneration += 1;
-      sessionEpoch += 1;
+      advanceSessionEpoch();
       applyUser(data, true);
       return {};
     } catch {
@@ -448,7 +475,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
       return { error: "Could not reach the server to create your account." };
     }
     authGeneration += 1;
-    sessionEpoch += 1;
+    advanceSessionEpoch();
     applyUser(created, true);
     try {
       const appRes = await api.GET("/api/app");
@@ -478,7 +505,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
       return { error: "Could not reach the server to sign out." };
     }
     authGeneration += 1;
-    sessionEpoch += 1;
+    advanceSessionEpoch();
     clearAuthSnapshot();
     if (signingOutUserId) {
       await deleteUserOfflineDatabase(signingOutUserId);

@@ -1072,7 +1072,10 @@ describe("Rust Home Server SPA foundation", () => {
       expect(select.value).toBe("America/Los_Angeles");
       expect(host.textContent).toContain("Timezone set to America/Los_Angeles");
     });
-    expect(patchMePayloads[0]).toEqual({ timezone: "America/Los_Angeles" });
+    expect(patchMePayloads[0]).toEqual({
+      timezone: "America/Los_Angeles",
+      expectedUpdatedAt: "2026-04-20T00:00:00.000000Z",
+    });
 
     const savedSnapshot = JSON.parse(
       localStorage.getItem("rust-home-server:auth:v1") ?? "{}",
@@ -1132,6 +1135,22 @@ describe("Rust Home Server SPA foundation", () => {
       expect(host.textContent).toContain("Could not undo:");
     });
     expect(currentUser.timezone).toBe("Europe/Paris");
+
+    // 5. Stale initial save (server already moved to Asia/Tokyo with newer updatedAt) returns 409
+    // and revalidates the dropdown to Asia/Tokyo instead of allowing an Undo back to stale Europe/Paris.
+    currentUser = {
+      ...currentUser!,
+      timezone: "Asia/Tokyo",
+      updatedAt: "2026-04-20T00:00:02.000000Z",
+    };
+    select.value = "America/Chicago";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await waitFor(() => {
+      expect(select.value).toBe("Asia/Tokyo");
+      expect(host.textContent).toContain("profile was updated elsewhere");
+    });
   });
 
   it("ignores late PATCH response after sign-out and prevents stale bootstrap from clobbering a newer PATCH", async () => {
@@ -1418,5 +1437,228 @@ describe("Rust Home Server SPA foundation", () => {
     } finally {
       peerChannel.close();
     }
+  });
+
+  it("releases profile mutation lock on sign-out/sign-in and ignores stale bootstrap 401/redirect after confirmed PATCH", async () => {
+    currentUser = {
+      id: "00000000-0000-0000-0000-000000000001",
+      email: "leo@example.com",
+      name: "Leo",
+      timezone: "UTC",
+      createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
+    };
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    await waitFor(() => {
+      expect(host.querySelector('button[aria-label="Account settings for Leo"]')).not.toBeNull();
+    });
+    (host.querySelector('button[aria-label="Account settings for Leo"]') as HTMLButtonElement).click();
+
+    let select!: HTMLSelectElement;
+    await waitFor(() => {
+      select = host.querySelector("#account-timezone") as HTMLSelectElement;
+      expect(select).not.toBeNull();
+    });
+
+    // 1. Hold a bootstrap GET /api/auth/me, confirm a PATCH to Europe/Berlin, then release
+    // the stale GET as 401; the confirmed session must stay signed in on Europe/Berlin.
+    holdNextGetMe = true;
+    window.dispatchEvent(new Event("online"));
+    await waitFor(() => {
+      expect(pendingGetMe).not.toBeNull();
+    });
+
+    select.value = "Europe/Berlin";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    await waitFor(() => {
+      expect(select.value).toBe("Europe/Berlin");
+    });
+
+    pendingGetMe!(jsonResponse({ error: "authentication required" }, 401));
+    pendingGetMe = null;
+    await new Promise((r) => setTimeout(r, 25));
+    flush();
+    expect(host.querySelector("h1")?.textContent).toBe("Settings");
+    expect(select.value).toBe("Europe/Berlin");
+
+    // Same protection for a stale Cloudflare Access opaqueredirect bootstrap response.
+    holdNextGetMe = true;
+    window.dispatchEvent(new Event("online"));
+    await waitFor(() => {
+      expect(pendingGetMe).not.toBeNull();
+    });
+
+    select.value = "Asia/Tokyo";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    await waitFor(() => {
+      expect(select.value).toBe("Asia/Tokyo");
+    });
+
+    pendingGetMe!({
+      type: "opaqueredirect",
+      status: 0,
+      ok: false,
+      headers: new Headers(),
+      text: async () => "",
+    } as unknown as Response);
+    pendingGetMe = null;
+    await new Promise((r) => setTimeout(r, 25));
+    flush();
+    expect(host.querySelector('a[href="/api/auth/reauth"]')).toBeNull();
+    expect(select.value).toBe("Asia/Tokyo");
+
+    // 2. Start a pending PATCH, sign out and sign back in; the new session must NOT be locked,
+    // and settling the old PATCH must not break the new session's in-flight save.
+    let resolveOldPatch!: (resp: Response) => void;
+    patchMeHandler = () =>
+      new Promise<Response>((resolve) => {
+        resolveOldPatch = resolve;
+      });
+
+    select.value = "America/Denver";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    expect(select.disabled).toBe(true);
+
+    const signOutBtn = Array.from(host.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Sign out",
+    )!;
+    signOutBtn.click();
+    await waitFor(() => {
+      expect(host.querySelector("h1")?.textContent).toBe("Sign in");
+    });
+
+    // Sign back in while old PATCH is still unresolved.
+    patchMeHandler = null;
+    setInputValue(host.querySelector("#auth-email") as HTMLInputElement, "leo@example.com");
+    setInputValue(
+      host.querySelector("#auth-password") as HTMLInputElement,
+      "correct-horse-battery",
+    );
+    host
+      .querySelector("form")!
+      .dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
+
+    await waitFor(() => {
+      expect(host.querySelector('button[aria-label="Account settings for Leo"]')).not.toBeNull();
+    });
+    (host.querySelector('button[aria-label="Account settings for Leo"]') as HTMLButtonElement).click();
+
+    await waitFor(() => {
+      select = host.querySelector("#account-timezone") as HTMLSelectElement;
+      expect(select).not.toBeNull();
+      expect(select.disabled).toBe(false);
+    });
+
+    // New session can immediately save a timezone, and settling the old PATCH is ignored.
+    let resolveNewPatch!: (resp: Response) => void;
+    patchMeHandler = () =>
+      new Promise<Response>((resolve) => {
+        resolveNewPatch = resolve;
+      });
+    select.value = "Europe/London";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    expect(select.disabled).toBe(true);
+
+    // Settling the old session's PATCH must not unlock the new session's in-flight PATCH.
+    resolveOldPatch(jsonResponse({ error: "authentication required" }, 401));
+    await new Promise((r) => setTimeout(r, 25));
+    flush();
+    expect(select.disabled).toBe(true);
+    expect(host.querySelector("h1")?.textContent).toBe("Settings");
+
+    resolveNewPatch(
+      jsonResponse({
+        ...currentUser!,
+        timezone: "Europe/London",
+        updatedAt: "2026-04-20T00:00:05.000000Z",
+      }),
+    );
+    await waitFor(() => {
+      expect(select.disabled).toBe(false);
+      expect(select.value).toBe("Europe/London");
+    });
+  });
+
+  it("omits expectedUpdatedAt and Undo when saving from an unversioned legacy snapshot, then enables Undo once versioned", async () => {
+    const userId = "00000000-0000-0000-0000-000000000024";
+    currentUser = {
+      id: userId,
+      email: "legacy@example.com",
+      name: "Legacy User",
+      timezone: "UTC",
+      createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
+    };
+    localStorage.setItem(
+      "rust-home-server:auth:v1",
+      JSON.stringify({
+        user: {
+          id: userId,
+          email: "legacy@example.com",
+          name: "Legacy User",
+          createdAt: "2026-04-20T00:00:00Z",
+        },
+        registrationOpen: false,
+        cloudflareAccessEnabled: false,
+        forwardAuthEnabled: false,
+      }),
+    );
+
+    holdNextGetMe = true;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    dispose = render(() => <App />, host);
+
+    await waitFor(() => {
+      expect(pendingGetMe).not.toBeNull();
+      expect(host.querySelector('button[aria-label="Account settings for Legacy User"]')).not.toBeNull();
+    });
+    (host.querySelector('button[aria-label="Account settings for Legacy User"]') as HTMLButtonElement).click();
+
+    let select!: HTMLSelectElement;
+    await waitFor(() => {
+      select = host.querySelector("#account-timezone") as HTMLSelectElement;
+      expect(select).not.toBeNull();
+      expect(select.value).toBe("UTC");
+    });
+
+    // First save from unversioned snapshot omits expectedUpdatedAt and shows toast without Undo.
+    select.value = "America/Chicago";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await waitFor(() => {
+      expect(select.value).toBe("America/Chicago");
+      expect(host.textContent).toContain("Timezone set to America/Chicago");
+    });
+    expect(patchMePayloads[0]).toEqual({ timezone: "America/Chicago" });
+    expect(
+      Array.from(host.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === "Undo"),
+    ).toBeUndefined();
+
+    // Subsequent save now has server-issued updatedAt, sends expectedUpdatedAt, and offers Undo.
+    select.value = "Europe/Paris";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await waitFor(() => {
+      expect(select.value).toBe("Europe/Paris");
+      expect(host.textContent).toContain("Timezone set to Europe/Paris");
+      expect(
+        Array.from(host.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === "Undo"),
+      ).toBeDefined();
+    });
+    expect(patchMePayloads[1]).toEqual({
+      timezone: "Europe/Paris",
+      expectedUpdatedAt: "2026-04-20T00:00:00.000001Z",
+    });
   });
 });
