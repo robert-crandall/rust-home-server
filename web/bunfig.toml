@@ -1,2 +1,6 @@
 [run]
 bun = true
+
+[install]
+# Require newly resolved npm packages to be at least 7 days old (in seconds).
+minimumReleaseAge = 604800
