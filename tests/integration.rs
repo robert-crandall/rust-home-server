@@ -45,6 +45,189 @@ fn bun_lockfile_uses_default_registry_resolution() {
 }
 
 #[test]
+fn migrations_use_utc_timestamp_prefixes() {
+    // Older downstream apps that already applied sequential `000N_` migrations
+    // before switching to timestamps list those frozen filenames here.
+    const LEGACY_SEQUENTIAL_MIGRATIONS: &[&str] = &[];
+
+    let dir = repo_root().join("migrations");
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read migrations/")
+        .map(|entry| {
+            entry
+                .expect("read migrations entry")
+                .file_name()
+                .into_string()
+                .expect("migration filename is valid UTF-8")
+        })
+        .filter(|name| name.ends_with(".sql"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "expected at least one SQL migration");
+
+    let mut seen_versions = std::collections::BTreeMap::<i64, String>::new();
+    for name in files {
+        let (prefix, rest) = name
+            .split_once('_')
+            .unwrap_or_else(|| panic!("migration {name} must use YYYYMMDDHHMMSS_<snake_case>.sql"));
+        let version: i64 = prefix
+            .parse()
+            .unwrap_or_else(|_| panic!("migration {name} must have a numeric version prefix"));
+        if let Some(prev) = seen_versions.insert(version, name.clone()) {
+            panic!("duplicate migration version {version}: {prev} and {name}");
+        }
+
+        if LEGACY_SEQUENTIAL_MIGRATIONS.contains(&name.as_str()) {
+            continue;
+        }
+
+        assert!(
+            prefix.len() == 14
+                && prefix.bytes().all(|b| b.is_ascii_digit())
+                && chrono::NaiveDateTime::parse_from_str(prefix, "%Y%m%d%H%M%S").is_ok(),
+            "migration {name} must start with a valid 14-digit UTC timestamp (YYYYMMDDHHMMSS), not sequential numbers; run `make migration NAME=<snake_case>`"
+        );
+        let stem = rest.strip_suffix(".sql").expect("filtered to .sql");
+        assert!(
+            !stem.is_empty()
+                && stem.as_bytes()[0].is_ascii_lowercase()
+                && stem
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+            "migration {name} description must be lowercase snake_case starting with [a-z]"
+        );
+    }
+}
+
+#[test]
+fn make_migration_creates_valid_timestamped_file_and_rejects_invalid_names() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let makefile = repo_root().join("Makefile");
+
+    for bad in ["", "BadName", "123_start", "bad-dash", "../escape"] {
+        let output = std::process::Command::new("make")
+            .arg("-f")
+            .arg(&makefile)
+            .arg("migration")
+            .arg(format!("NAME={bad}"))
+            .current_dir(temp.path())
+            .output()
+            .expect("run make migration");
+        assert!(
+            !output.status.success(),
+            "expected make migration NAME={bad:?} to fail"
+        );
+    }
+
+    let output = std::process::Command::new("make")
+        .arg("--no-print-directory")
+        .arg("-f")
+        .arg(&makefile)
+        .arg("migration")
+        .arg("NAME=add_sample_items")
+        .current_dir(temp.path())
+        .output()
+        .expect("run make migration");
+    assert!(
+        output.status.success(),
+        "make migration failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let rel_path = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("created "))
+        .expect("stdout includes 'created <path>'");
+    let file_name = rel_path
+        .strip_prefix("migrations/")
+        .expect("file created under migrations/");
+    let (ts, rest) = file_name
+        .split_once('_')
+        .expect("timestamp prefix separator");
+    assert_eq!(ts.len(), 14);
+    assert!(chrono::NaiveDateTime::parse_from_str(ts, "%Y%m%d%H%M%S").is_ok());
+    assert_eq!(rest, "add_sample_items.sql");
+    assert!(temp.path().join(rel_path).is_file());
+    assert!(!temp.path().join(format!("migrations/.{ts}.lock")).exists());
+
+    // Pin `date` via a PATH stub so same-second collision tests are deterministic.
+    const FIXED_TS: &str = "20261205010203";
+    let fake_bin = temp.path().join("bin");
+    std::fs::create_dir(&fake_bin).expect("create fake bin");
+    let fake_date = fake_bin.join("date");
+    std::fs::write(&fake_date, format!("#!/bin/sh\necho {FIXED_TS}\n")).expect("write fake date");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_date, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake date");
+    }
+    let stubbed_path = std::env::join_paths(
+        std::iter::once(fake_bin).chain(
+            std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ),
+    )
+    .expect("join PATH");
+
+    std::fs::write(
+        temp.path()
+            .join(format!("migrations/{FIXED_TS}_existing_other.sql")),
+        "",
+    )
+    .expect("seed colliding timestamp file");
+    let collide = std::process::Command::new("make")
+        .arg("-f")
+        .arg(&makefile)
+        .arg("migration")
+        .arg("NAME=different_name_same_second")
+        .env("PATH", &stubbed_path)
+        .current_dir(temp.path())
+        .output()
+        .expect("run colliding make migration");
+    assert!(
+        !collide.status.success(),
+        "expected make migration to reject duplicate timestamp version even with a different NAME"
+    );
+    assert!(
+        !temp
+            .path()
+            .join(format!("migrations/.{FIXED_TS}.lock"))
+            .exists(),
+        "collision failure should clean up its timestamp lock"
+    );
+
+    // Pre-seed timestamp lock dir to verify concurrent callers fail without
+    // creating a duplicate migration or removing another caller's lock.
+    let lock_temp = tempfile::tempdir().expect("lock tempdir");
+    let lock_dir = lock_temp
+        .path()
+        .join(format!("migrations/.{FIXED_TS}.lock"));
+    std::fs::create_dir_all(&lock_dir).expect("seed timestamp lock dir");
+    let locked = std::process::Command::new("make")
+        .arg("-f")
+        .arg(&makefile)
+        .arg("migration")
+        .arg("NAME=concurrent_second_caller")
+        .env("PATH", &stubbed_path)
+        .current_dir(lock_temp.path())
+        .output()
+        .expect("run locked make migration");
+    assert!(
+        !locked.status.success(),
+        "expected make migration to fail when timestamp lock is held"
+    );
+    assert!(lock_dir.is_dir());
+    let created_sql: Vec<_> = std::fs::read_dir(lock_temp.path().join("migrations"))
+        .expect("read locked migrations dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".sql"))
+        .collect();
+    assert!(created_sql.is_empty());
+}
+
+#[test]
 fn built_spa_includes_compiled_daisyui_themes() {
     let build_dir = repo_root().join("web/build");
     let index_html =
@@ -3155,7 +3338,7 @@ async fn user_timezone_provisioning_and_patch_me() {
         return;
     };
 
-    // 1. Pre-existing users (omitting timezone on INSERT) default to UTC via migration 0004.
+    // 1. Pre-existing users (omitting timezone on INSERT) default to UTC via the user_timezone migration.
     let legacy_tz: String = sqlx::query_scalar(
         "INSERT INTO users (email, password_hash, name)
          VALUES ('legacy@example.com', NULL, 'Legacy')
