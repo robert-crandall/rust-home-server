@@ -6,7 +6,7 @@ import {
   type SwCacheStorageLike,
   type SwNotificationOptions,
 } from "./sw-core";
-import { registerServiceWorker } from "./sw-register";
+import { registerAppServiceWorker, registerServiceWorker } from "./sw-register";
 
 function createFakeCaches() {
   const stores = new Map<string, Map<string, Response>>();
@@ -343,6 +343,71 @@ describe("service worker core handlers", () => {
       (installingWorker as unknown as { state: string }).state = "installed";
       for (const cb of stateListeners) cb();
       expect(isSwUpdateReady()).toBe(true);
+    } finally {
+      if (originalSw) {
+        Object.defineProperty(navigator, "serviceWorker", originalSw);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      }
+    }
+  });
+
+  it("attaches update tracking once when recovery registration succeeds after boot failure", async () => {
+    const updateListeners: Array<() => void> = [];
+    const stateListeners: Array<() => void> = [];
+    const postMessage = vi.fn();
+    const installingWorker = {
+      state: "installing",
+      postMessage,
+      addEventListener(event: string, cb: () => void) {
+        if (event === "statechange") stateListeners.push(cb);
+      },
+    } as unknown as ServiceWorker;
+    const recoveredReg = {
+      active: {},
+      waiting: null,
+      installing: null as ServiceWorker | null,
+      update: vi.fn(async () => {}),
+      addEventListener(event: string, cb: () => void) {
+        if (event === "updatefound") updateListeners.push(cb);
+      },
+    } as unknown as ServiceWorkerRegistration;
+
+    let attempts = 0;
+    const registerMock = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("transient boot failure");
+      return recoveredReg;
+    });
+    const swContainer = {
+      controller: {},
+      register: registerMock,
+      addEventListener: vi.fn(),
+    };
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+
+    try {
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: swContainer,
+      });
+
+      const { triggerSwUpdate } = await import("./store.svelte");
+      registerServiceWorker({ force: true, onReload: vi.fn() });
+      await new Promise((r) => setTimeout(r, 10));
+
+      const first = await registerAppServiceWorker({ force: true });
+      const second = await registerAppServiceWorker({ force: true });
+      expect(first).toBe(recoveredReg);
+      expect(second).toBe(recoveredReg);
+      expect(updateListeners).toHaveLength(1);
+
+      (recoveredReg as unknown as { installing: ServiceWorker }).installing = installingWorker;
+      updateListeners[0]!();
+      (installingWorker as unknown as { state: string }).state = "installed";
+      stateListeners[0]!();
+      expect(triggerSwUpdate()).toBe(true);
+      expect(postMessage).toHaveBeenCalledWith({ type: "SKIP_WAITING" });
     } finally {
       if (originalSw) {
         Object.defineProperty(navigator, "serviceWorker", originalSw);

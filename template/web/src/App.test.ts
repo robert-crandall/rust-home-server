@@ -41,6 +41,10 @@ describe("Home App SPA foundation", () => {
   let cloudflareAccessEnabled: boolean;
   let forwardAuthEnabled: boolean;
   let uploadsEnabled: boolean;
+  let pushVapidEnabled: boolean;
+  let pushVapidPublicKey: string | null;
+  let pushSubscriptions: Array<{ endpoint: string; createdAt: string }>;
+  let pushTestCalls: number;
   let simulateEdgeRedirect: boolean;
   let logoutUrl: string | null;
   let tokens: ApiToken[];
@@ -82,6 +86,10 @@ describe("Home App SPA foundation", () => {
     cloudflareAccessEnabled = false;
     forwardAuthEnabled = false;
     uploadsEnabled = false;
+    pushVapidEnabled = false;
+    pushVapidPublicKey = null;
+    pushSubscriptions = [];
+    pushTestCalls = 0;
     simulateEdgeRedirect = false;
     logoutUrl = null;
     tokens = [];
@@ -274,6 +282,39 @@ describe("Home App SPA foundation", () => {
         const id = url.pathname.slice("/api/tokens/".length);
         tokens = tokens.filter((item) => item.id !== id);
         return new Response(null, { status: 204 });
+      }
+
+      if (url.pathname === "/api/push/vapid-public-key" && method === "GET") {
+        return jsonResponse({
+          enabled: pushVapidEnabled,
+          publicKey: pushVapidEnabled ? pushVapidPublicKey : null,
+        });
+      }
+
+      if (url.pathname === "/api/push/subscriptions" && method === "GET") {
+        return jsonResponse(pushSubscriptions);
+      }
+
+      if (url.pathname === "/api/push/subscribe" && method === "POST") {
+        const body = (await req.json()) as { endpoint: string };
+        pushSubscriptions = [
+          { endpoint: body.endpoint, createdAt: "2026-12-06T00:00:00Z" },
+          ...pushSubscriptions.filter((item) => item.endpoint !== body.endpoint),
+        ];
+        return new Response(null, { status: 204 });
+      }
+
+      if (url.pathname === "/api/push/unsubscribe" && method === "POST") {
+        const body = (await req.json()) as { endpoint: string };
+        pushSubscriptions = pushSubscriptions.filter(
+          (item) => item.endpoint !== body.endpoint,
+        );
+        return new Response(null, { status: 204 });
+      }
+
+      if (url.pathname === "/api/push/test" && method === "POST") {
+        pushTestCalls += 1;
+        return jsonResponse({ sent: 1, failed: 0, removed: 0 });
       }
 
       return jsonResponse({ error: `unhandled ${method} ${url.pathname}` }, 404);
@@ -2047,6 +2088,184 @@ describe("Home App SPA foundation", () => {
         Object.defineProperty(window, "PushManager", originalPushManager);
       } else {
         delete (window as unknown as Record<string, unknown>).PushManager;
+      }
+    }
+  });
+
+  it("hides Notifications in Settings when VAPID is disabled and supports single-button enable, test, and disable when enabled", async () => {
+    currentUser = {
+      id: "00000000-0000-0000-0000-000000000030",
+      email: "push@example.com",
+      name: "Push User",
+      timezone: "UTC",
+      createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
+    };
+
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+    const originalPm = Object.getOwnPropertyDescriptor(window, "PushManager");
+    const originalNotif = Object.getOwnPropertyDescriptor(window, "Notification");
+
+    let currentSub: {
+      endpoint: string;
+      options: { applicationServerKey: ArrayBuffer | null };
+      toJSON: () => { endpoint: string; keys: { p256dh: string; auth: string } };
+      unsubscribe: ReturnType<typeof vi.fn>;
+    } | null = null;
+    let perm: NotificationPermission = "default";
+    const requestPermission = vi.fn(async () => {
+      perm = "granted";
+      return perm;
+    });
+    const subscribe = vi.fn(async () => {
+      perm = "granted";
+      currentSub = {
+        endpoint: "https://web.push.apple.com/settings-one-tap",
+        options: { applicationServerKey: null },
+        toJSON: () => ({
+          endpoint: "https://web.push.apple.com/settings-one-tap",
+          keys: { p256dh: "BSettingsKey", auth: "SettingsAuth" },
+        }),
+        unsubscribe: vi.fn(async () => {
+          currentSub = null;
+          return true;
+        }),
+      };
+      return currentSub;
+    });
+    const registration = {
+      active: {},
+      pushManager: {
+        getSubscription: vi.fn(async () => currentSub),
+        subscribe,
+      },
+    };
+
+    try {
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: {
+          getRegistration: vi.fn(async () => registration),
+          ready: Promise.resolve(registration),
+        },
+      });
+      Object.defineProperty(window, "PushManager", {
+        configurable: true,
+        value: function PushManager() {},
+      });
+      Object.defineProperty(window, "Notification", {
+        configurable: true,
+        value: {
+          get permission() {
+            return perm;
+          },
+          requestPermission,
+        },
+      });
+
+      // 1. Hidden when VAPID is disabled on the server.
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      app = mount(App, { target: host });
+
+      await waitFor(() => {
+        expect(
+          host.querySelector('button[aria-label="Account settings for Push User"]'),
+        ).not.toBeNull();
+      });
+      (
+        host.querySelector(
+          'button[aria-label="Account settings for Push User"]',
+        ) as HTMLButtonElement
+      ).click();
+
+      await waitFor(() => {
+        expect(host.querySelector("#account-timezone")).not.toBeNull();
+      });
+      expect(host.querySelector("#notifications-heading")).toBeNull();
+
+      unmountApp();
+      host.remove();
+
+      // 2. Single-button enable when VAPID is enabled.
+      pushVapidEnabled = true;
+      pushVapidPublicKey = "BAECAwQ";
+      const host2 = document.createElement("div");
+      document.body.appendChild(host2);
+      app = mount(App, { target: host2 });
+
+      await waitFor(() => {
+        expect(
+          host2.querySelector('button[aria-label="Account settings for Push User"]'),
+        ).not.toBeNull();
+      });
+      (
+        host2.querySelector(
+          'button[aria-label="Account settings for Push User"]',
+        ) as HTMLButtonElement
+      ).click();
+
+      let enableBtn: HTMLButtonElement | undefined;
+      await waitFor(() => {
+        expect(host2.querySelector("#notifications-heading")?.textContent?.trim()).toBe(
+          "Notifications",
+        );
+        enableBtn = Array.from(host2.querySelectorAll("button")).find(
+          (btn) => btn.textContent?.trim() === "Enable notifications",
+        );
+        expect(enableBtn).toBeDefined();
+      });
+      // Allow pre-warmed active registration to settle before the tap.
+      await new Promise((r) => setTimeout(r, 10));
+      enableBtn!.click();
+
+      await waitFor(() => {
+        expect(host2.textContent).toContain("Notifications are enabled on this device.");
+      });
+      // One-tap fast path invoked pushManager.subscribe() directly without a separate permission prompt step.
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      expect(requestPermission).not.toHaveBeenCalled();
+      expect(pushSubscriptions.map((s) => s.endpoint)).toEqual([
+        "https://web.push.apple.com/settings-one-tap",
+      ]);
+
+      const testBtn = Array.from(host2.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Send test",
+      )!;
+      testBtn.click();
+      await waitFor(() => {
+        expect(pushTestCalls).toBe(1);
+        expect(host2.textContent).toContain("Test notification sent");
+      });
+
+      const disableBtn = Array.from(host2.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Disable",
+      )!;
+      disableBtn.click();
+      await waitFor(() => {
+        expect(
+          Array.from(host2.querySelectorAll("button")).find(
+            (btn) => btn.textContent?.trim() === "Enable notifications",
+          ),
+        ).toBeDefined();
+      });
+      expect(pushSubscriptions).toEqual([]);
+      host2.remove();
+    } finally {
+      if (originalSw) {
+        Object.defineProperty(navigator, "serviceWorker", originalSw);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      }
+      if (originalPm) {
+        Object.defineProperty(window, "PushManager", originalPm);
+      } else {
+        delete (window as unknown as Record<string, unknown>).PushManager;
+      }
+      if (originalNotif) {
+        Object.defineProperty(window, "Notification", originalNotif);
+      } else {
+        delete (window as unknown as Record<string, unknown>).Notification;
       }
     }
   });

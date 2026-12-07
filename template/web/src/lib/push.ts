@@ -4,8 +4,11 @@ import {
   type PushTestResponse,
   type SubscribePushRequest,
 } from "./api/client";
+import { registerAppServiceWorker } from "./offline/sw-register";
 
 export const PUSH_CLEANUP_TIMEOUT_MS = 3000;
+export const SW_READY_TIMEOUT_MS = 10_000;
+export const SW_POLL_INTERVAL_MS = 250;
 
 export interface DevicePushSubscription {
   endpoint: string;
@@ -39,6 +42,10 @@ export interface PushLifecycleDeps {
     expectedUserId?: string,
   ) => Promise<{ ok: boolean; error?: string }>;
   expectedUserId?: string;
+  /** Pre-warmed VAPID public key so one-tap WebKit subscribe needs no preceding network await. */
+  vapidPublicKey?: string | null;
+  /** Pre-warmed active ServiceWorkerRegistration so PushManager.subscribe() runs synchronously inside transient user activation. */
+  activeRegistration?: PushRegistrationLike | null;
   postUnsubscribe?: (endpoint: string) => Promise<boolean>;
   postTest?: () => Promise<{
     ok: boolean;
@@ -48,7 +55,17 @@ export interface PushLifecycleDeps {
   timeoutMs?: number;
 }
 
+export interface ActiveRegistrationDeps {
+  getRegistration: () => Promise<ServiceWorkerRegistration | undefined>;
+  ready: () => Promise<ServiceWorkerRegistration>;
+  /** Optional recovery hook invoked once when no worker is active, installing, or waiting. */
+  register?: () => Promise<ServiceWorkerRegistration | undefined>;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+}
+
 export interface PushRegistrationLike {
+  active?: ServiceWorker | null;
   pushManager: {
     getSubscription(): Promise<BrowserPushSubscriptionLike | null>;
     subscribe(options: {
@@ -187,6 +204,62 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   });
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Waits for a Service Worker registration with an active worker, bounded by a
+ * deadline so a stalled `navigator.serviceWorker.ready` (an iOS quirk) never
+ * hangs forever. When no worker is active, installing, or waiting, invokes the
+ * optional `register` recovery hook once before polling.
+ */
+export async function waitForActiveRegistration(
+  deps: ActiveRegistrationDeps,
+): Promise<ServiceWorkerRegistration> {
+  const timeoutMs = deps.timeoutMs ?? SW_READY_TIMEOUT_MS;
+  const pollIntervalMs = deps.pollIntervalMs ?? SW_POLL_INTERVAL_MS;
+  const deadline = Date.now() + timeoutMs;
+
+  const first = await deps.getRegistration().catch(() => undefined);
+  if (first?.active) return first;
+
+  let readyReg: ServiceWorkerRegistration | undefined;
+  if (deps.register && (!first || (!first.installing && !first.waiting))) {
+    void deps.register().then(
+      (reg) => {
+        if (reg?.active) readyReg = reg;
+      },
+      () => {},
+    );
+  }
+  void deps.ready().then(
+    (reg) => {
+      if (reg?.active) readyReg = reg;
+    },
+    () => {},
+  );
+
+  for (;;) {
+    if (readyReg) return readyReg;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error("Service Worker did not become active in time");
+    }
+    await delay(Math.min(pollIntervalMs, remaining));
+    const reg = await deps.getRegistration().catch(() => undefined);
+    if (reg?.active) return reg;
+  }
+}
+
+export function waitForAppServiceWorker(): Promise<ServiceWorkerRegistration> {
+  return waitForActiveRegistration({
+    getRegistration: () => navigator.serviceWorker.getRegistration(),
+    ready: () => navigator.serviceWorker.ready,
+    register: () => registerAppServiceWorker(),
+  });
+}
+
 async function defaultGetRegistration(): Promise<PushRegistrationLike | null> {
   if (
     typeof navigator === "undefined" ||
@@ -196,11 +269,29 @@ async function defaultGetRegistration(): Promise<PushRegistrationLike | null> {
   ) {
     return null;
   }
-  // Use getRegistration() instead of navigator.serviceWorker.ready so calls
-  // never hang indefinitely when no Service Worker is registered.
+  // Use getRegistration() instead of navigator.serviceWorker.ready so read/cleanup
+  // calls never hang indefinitely when no Service Worker is registered.
   const reg = await navigator.serviceWorker.getRegistration();
   if (!reg || !reg.pushManager) return null;
   return reg as unknown as PushRegistrationLike;
+}
+
+async function defaultGetActiveRegistration(): Promise<PushRegistrationLike | null> {
+  if (
+    typeof navigator === "undefined" ||
+    !("serviceWorker" in navigator) ||
+    typeof window === "undefined" ||
+    !("PushManager" in window)
+  ) {
+    return null;
+  }
+  try {
+    const reg = await waitForAppServiceWorker();
+    if (!reg.pushManager) return null;
+    return reg as unknown as PushRegistrationLike;
+  } catch {
+    return null;
+  }
 }
 
 export async function getVapidPublicKey(): Promise<{
@@ -327,11 +418,17 @@ export async function isDeviceSubscribedOnServer(
 }
 
 /**
- * Requests notification permission (first await to preserve iOS Safari user
- * gesture), subscribes via PushManager (handling VAPID key rotation), and
- * saves the subscription to the server. Rolls back a newly created browser
- * subscription if the server save fails while preserving pre-existing working
- * subscriptions during transient failures.
+ * Subscribes this browser for Web Push in a single user gesture and saves the
+ * subscription to the server.
+ *
+ * When `vapidPublicKey` and an active `activeRegistration` are pre-warmed and
+ * permission is `"default"`, calls `PushManager.subscribe()` directly with zero
+ * preceding `await`s so WebKit (iOS/iPadOS Safari PWAs) prompts for permission
+ * and subscribes in a single tap. Otherwise requests permission as the first
+ * `await` before resolving the VAPID key and active Service Worker.
+ *
+ * Rolls back a newly created browser subscription if the server save fails
+ * while preserving pre-existing working subscriptions during transient failures.
  */
 export async function subscribeToPush(
   deps: PushLifecycleDeps = {},
@@ -348,75 +445,140 @@ export async function subscribeToPush(
   const getPerm = deps.getPermission ?? (() => Notification.permission);
   const reqPerm = deps.requestPermission ?? (() => Notification.requestPermission());
 
-  // Request permission as the very first await so iOS Safari keeps user activation.
   let permission = getPerm();
-  if (permission === "default") {
-    permission = await reqPerm();
-  }
-  if (permission !== "granted") {
+  if (permission === "denied") {
     return {
       ok: false,
       permission,
-      error:
-        permission === "denied"
-          ? "Notification permission is blocked in browser settings."
-          : "Notification permission was not granted.",
+      error: "Notification permission is blocked in browser settings.",
     };
   }
 
-  const keyInfo = await (deps.getVapidKey ?? getVapidPublicKey)();
-  if (keyInfo.error || !keyInfo.enabled || !keyInfo.publicKey) {
-    return {
-      ok: false,
-      permission,
-      error: keyInfo.error ?? "Push notifications are not enabled on this server.",
-    };
-  }
+  const warmKey = deps.vapidPublicKey?.trim() || null;
+  const warmReg =
+    deps.activeRegistration && deps.activeRegistration.active !== null
+      ? deps.activeRegistration
+      : null;
 
-  const reg = await (deps.getRegistration ?? defaultGetRegistration)();
-  if (!reg) {
-    return {
-      ok: false,
-      permission,
-      error: "Service Worker is not active yet. Reload and try again.",
-    };
-  }
-
-  const applicationServerKey = urlBase64ToUint8Array(keyInfo.publicKey);
-  let rawSub = await reg.pushManager.getSubscription();
+  let rawSub: BrowserPushSubscriptionLike | null = null;
   let createdLocally = false;
 
-  if (
-    rawSub &&
-    rawSub.options?.applicationServerKey &&
-    !arrayBuffersEqual(rawSub.options.applicationServerKey, applicationServerKey)
-  ) {
-    // VAPID key rotated: replace the stale browser subscription cleanly.
-    const removed = await rawSub.unsubscribe().catch(() => false);
-    if (!removed) {
-      return {
-        ok: false,
-        permission,
-        error: "Could not remove the previous push subscription. Try again.",
-      };
-    }
-    rawSub = null;
-  }
-
-  if (!rawSub) {
+  // One-tap WebKit fast path: zero awaits before PushManager.subscribe() so
+  // iOS Safari prompts for permission and creates the subscription in one tap.
+  if (permission === "default" && warmKey && warmReg) {
+    let applicationServerKey: Uint8Array<ArrayBuffer>;
     try {
-      rawSub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey,
-      });
+      applicationServerKey = urlBase64ToUint8Array(warmKey);
     } catch {
       return {
         ok: false,
         permission,
-        error: "Could not subscribe this browser to push notifications.",
+        error: "Invalid VAPID public key from server.",
       };
     }
-    createdLocally = true;
+    try {
+      rawSub = await warmReg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey,
+      });
+      createdLocally = true;
+      permission = "granted";
+    } catch {
+      const afterPerm = getPerm();
+      return {
+        ok: false,
+        permission: afterPerm,
+        error:
+          afterPerm === "denied"
+            ? "Notification permission is blocked in browser settings."
+            : "Could not subscribe this browser to push notifications.",
+      };
+    }
+  } else {
+    // Request permission as the very first await so iOS Safari keeps user activation.
+    if (permission === "default") {
+      permission = await reqPerm();
+    }
+    if (permission !== "granted") {
+      return {
+        ok: false,
+        permission,
+        error:
+          permission === "denied"
+            ? "Notification permission is blocked in browser settings."
+            : "Notification permission was not granted.",
+      };
+    }
+
+    let publicKey = warmKey;
+    if (!publicKey) {
+      const keyInfo = await (deps.getVapidKey ?? getVapidPublicKey)();
+      if (keyInfo.error || !keyInfo.enabled || !keyInfo.publicKey) {
+        return {
+          ok: false,
+          permission,
+          error: keyInfo.error ?? "Push notifications are not enabled on this server.",
+        };
+      }
+      publicKey = keyInfo.publicKey;
+    }
+
+    let applicationServerKey: Uint8Array<ArrayBuffer>;
+    try {
+      applicationServerKey = urlBase64ToUint8Array(publicKey);
+    } catch {
+      return {
+        ok: false,
+        permission,
+        error: "Invalid VAPID public key from server.",
+      };
+    }
+
+    const reg =
+      warmReg ??
+      (await (deps.getRegistration ?? defaultGetActiveRegistration)());
+    if (!reg) {
+      return {
+        ok: false,
+        permission,
+        error: "Service Worker is not active yet. Reload and try again.",
+      };
+    }
+
+    rawSub = await reg.pushManager.getSubscription();
+
+    if (
+      rawSub &&
+      rawSub.options?.applicationServerKey &&
+      !arrayBuffersEqual(rawSub.options.applicationServerKey, applicationServerKey)
+    ) {
+      // VAPID key rotated: replace the stale browser subscription cleanly.
+      const removed = await rawSub.unsubscribe().catch(() => false);
+      if (!removed) {
+        return {
+          ok: false,
+          permission,
+          error: "Could not remove the previous push subscription. Try again.",
+        };
+      }
+      rawSub = null;
+    }
+
+    if (!rawSub) {
+      try {
+        rawSub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey,
+        });
+      } catch {
+        return {
+          ok: false,
+          permission,
+          error: "Could not subscribe this browser to push notifications.",
+        };
+      }
+      createdLocally = true;
+    }
   }
 
   const sub = toDeviceSubscription(rawSub);

@@ -13,6 +13,7 @@ import {
   subscribeToPush,
   unsubscribeFromPush,
   urlBase64ToUint8Array,
+  waitForActiveRegistration,
   type BrowserPushSubscriptionLike,
 } from "./push";
 
@@ -565,5 +566,133 @@ describe("push helpers", () => {
         }
       }
     }
+  });
+
+  it("subscribes directly in one tap when VAPID key and active registration are pre-warmed", async () => {
+    const requestPermission = vi.fn(async () => "granted" as NotificationPermission);
+    const getVapidKey = vi.fn(async () => ({ enabled: true, publicKey: "BAECAwQ" }));
+    const createdSub = makeFakeSub({ endpoint: "https://web.push.apple.com/one-tap" });
+    const subscribe = vi.fn(async () => createdSub);
+    const postSubscribe = vi.fn(async () => ({ ok: true }));
+
+    const result = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "default",
+      requestPermission,
+      getVapidKey,
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => null),
+          subscribe,
+        },
+      },
+      postSubscribe,
+      expectedUserId: "user-1",
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      endpoint: "https://web.push.apple.com/one-tap",
+      permission: "granted",
+    });
+    expect(subscribe).toHaveBeenCalledTimes(1);
+    expect(requestPermission).not.toHaveBeenCalled();
+    expect(getVapidKey).not.toHaveBeenCalled();
+    expect(postSubscribe).toHaveBeenCalledWith(
+      {
+        endpoint: "https://web.push.apple.com/one-tap",
+        keys: { p256dh: "BTestKey", auth: "TestAuth" },
+      },
+      "user-1",
+    );
+
+    // Reports blocked permission if user declines the native prompt inside subscribe().
+    let perm: NotificationPermission = "default";
+    const deniedRes = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => perm,
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => null),
+          subscribe: vi.fn(async () => {
+            perm = "denied";
+            throw new DOMException("User denied push permission", "NotAllowedError");
+          }),
+        },
+      },
+    });
+    expect(deniedRes).toEqual({
+      ok: false,
+      permission: "denied",
+      error: "Notification permission is blocked in browser settings.",
+    });
+  });
+
+  it("recovers Service Worker registration in waitForActiveRegistration and bounds rejecting/stalled hooks", async () => {
+    const fakeReg = (active: boolean) =>
+      ({ active: active ? ({} as ServiceWorker) : null }) as ServiceWorkerRegistration;
+    const neverReady = () => new Promise<ServiceWorkerRegistration>(() => {});
+
+    let activated = false;
+    const register = vi.fn(async () => {
+      activated = true;
+      return fakeReg(false);
+    });
+    const reg = await waitForActiveRegistration({
+      getRegistration: async () => (activated ? fakeReg(true) : undefined),
+      ready: neverReady,
+      register,
+      timeoutMs: 1000,
+      pollIntervalMs: 5,
+    });
+    expect(reg.active).toBeTruthy();
+    expect(register).toHaveBeenCalledTimes(1);
+
+    const skippedRegister = vi.fn(async () => fakeReg(true));
+    let polls = 0;
+    const reg2 = await waitForActiveRegistration({
+      getRegistration: async () => {
+        polls += 1;
+        return polls >= 2
+          ? fakeReg(true)
+          : ({ active: null, installing: {} } as unknown as ServiceWorkerRegistration);
+      },
+      ready: neverReady,
+      register: skippedRegister,
+      timeoutMs: 1000,
+      pollIntervalMs: 5,
+    });
+    expect(reg2.active).toBeTruthy();
+    expect(skippedRegister).not.toHaveBeenCalled();
+
+    const rejectingRegister = vi.fn(async () => {
+      throw new Error("register failed");
+    });
+    await expect(
+      waitForActiveRegistration({
+        getRegistration: async () => undefined,
+        ready: neverReady,
+        register: rejectingRegister,
+        timeoutMs: 35,
+        pollIntervalMs: 10,
+      }),
+    ).rejects.toThrow(/did not become active/);
+
+    const stalledRegister = vi.fn(
+      () => new Promise<ServiceWorkerRegistration | undefined>(() => {}),
+    );
+    await expect(
+      waitForActiveRegistration({
+        getRegistration: async () => undefined,
+        ready: neverReady,
+        register: stalledRegister,
+        timeoutMs: 35,
+        pollIntervalMs: 10,
+      }),
+    ).rejects.toThrow(/did not become active/);
   });
 });
