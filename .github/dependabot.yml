@@ -28,7 +28,7 @@ updates:
       # jsdom >=27 / >=30.1.0 pulls in transitive deps incompatible with our Vitest setup
       - dependency-name: "jsdom"
         versions: [">=27.0.0"]
-      # TypeScript 7 (tsgo native preview) is not yet supported by vite-plugin-solid / ESLint
+      # TypeScript 7 (tsgo native preview) is not yet supported by svelte-check
       - dependency-name: "typescript"
         versions: [">=6.0.0"]
 

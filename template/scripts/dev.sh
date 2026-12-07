@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Dev loop: Vite on :5173 for Solid 2.0 HMR + diagnostics, proxying /api and
+# Dev loop: Vite on :5173 for Svelte 5 HMR, proxying /api and
 # /healthz to the Rust server on :8080.
 set -euo pipefail
 

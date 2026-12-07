@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import solid from "@solidjs/vite-plugin";
+import { svelte } from "@sveltejs/vite-plugin-svelte";
 import tailwindcss from "@tailwindcss/vite";
 import { transformWithOxc, type Plugin } from "vite";
 import { defineConfig } from "vitest/config";
@@ -110,7 +110,10 @@ function offlineServiceWorkerPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [tailwindcss(), solid(), offlineServiceWorkerPlugin()],
+  resolve: {
+    conditions: process.env.VITEST ? ["browser"] : undefined,
+  },
+  plugins: [tailwindcss(), svelte(), offlineServiceWorkerPlugin()],
   build: {
     outDir: "build",
     emptyOutDir: true,

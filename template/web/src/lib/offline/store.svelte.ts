@@ -1,12 +1,5 @@
-import type { JSX } from "@solidjs/web";
-import {
-  createContext,
-  createEffect,
-  createSignal,
-  onSettled,
-  useContext,
-  type Accessor,
-} from "solid-js";
+import { getContext, setContext } from "svelte";
+import { createSignal, type Accessor } from "../reactive.svelte";
 import { OfflineReadCache } from "./cache";
 import {
   OfflineOutbox,
@@ -47,9 +40,24 @@ export interface OfflineStore {
   applySwUpdate: () => void;
 }
 
-const SYNCING_DEBOUNCE_MS = 250;
+export interface OfflineStoreCallbacks {
+  getOnRevalidate?: () => (() => Promise<void>) | undefined;
+  getOnReconcileUncached?: () =>
+    | ((item: OutboxItem, response: Response) => Promise<void>)
+    | undefined;
+  getOnUnauthorized?: () => (() => void) | undefined;
+  getOnUserMismatch?: () => (() => void) | undefined;
+  getOnCloudflareAccessExpired?: () => (() => void) | undefined;
+}
 
-const OfflineContext = createContext<OfflineStore>();
+export interface ManagedOfflineStore extends OfflineStore {
+  startForUser: (userId: string) => void;
+  setAuthState: (verified: boolean, cfExpired: boolean) => void;
+  attachListeners: () => () => void;
+}
+
+const SYNCING_DEBOUNCE_MS = 250;
+const OFFLINE_CONTEXT_KEY = Symbol("home-app:offline-context");
 
 // Optional module-level SW update hook wired by sw-register in production.
 const swUpdateListeners = new Set<() => void>();
@@ -98,17 +106,9 @@ export function resetSwUpdateStateForTests(): void {
   swUpdatePending = false;
 }
 
-export function OfflineProvider(props: {
-  userId: string;
-  verified: boolean;
-  cfAccessExpired?: boolean;
-  onRevalidate?: () => Promise<void>;
-  onReconcileUncached?: (item: OutboxItem, response: Response) => Promise<void>;
-  onUnauthorized?: () => void;
-  onUserMismatch?: () => void;
-  onCloudflareAccessExpired?: () => void;
-  children: JSX.Element;
-}) {
+export function createOfflineStore(
+  callbacks: OfflineStoreCallbacks = {},
+): ManagedOfflineStore {
   const initialOnline =
     typeof navigator !== "undefined" && typeof navigator.onLine === "boolean"
       ? navigator.onLine
@@ -176,6 +176,61 @@ export function OfflineProvider(props: {
     storage = null;
   }
 
+  function createOutboxForStorage(
+    opened: OfflineStorage,
+    gen: number,
+  ): OfflineOutbox {
+    return new OfflineOutbox(opened, {
+      canSend: () => gen === activeGeneration && isVerified && !isCfAccessExpired,
+      onSnapshot: (snap) => {
+        if (gen === activeGeneration) applySnapshot(snap);
+      },
+      onItemSynced: (item, response) => {
+        if (gen !== activeGeneration) return;
+        for (const cb of syncedListeners) {
+          cb(item, response.clone());
+        }
+      },
+      onItemDiscarded: (item) => {
+        if (gen !== activeGeneration) return;
+        for (const cb of discardedListeners) {
+          cb(item);
+        }
+      },
+      onReconcileUncached: callbacks.getOnReconcileUncached?.()
+        ? (item, response) => {
+            if (gen !== activeGeneration) {
+              return Promise.reject(new Error("Offline outbox is no longer active"));
+            }
+            const cb = callbacks.getOnReconcileUncached?.();
+            if (!cb) {
+              return Promise.reject(
+                new Error("onReconcileUncached callback is unavailable"),
+              );
+            }
+            return cb(item, response);
+          }
+        : undefined,
+      onUnauthorized: () => {
+        if (gen === activeGeneration) callbacks.getOnUnauthorized?.()?.();
+      },
+      onUserMismatch: () => {
+        if (gen === activeGeneration) callbacks.getOnUserMismatch?.()?.();
+      },
+      onCloudflareAccessExpired: () => {
+        if (gen === activeGeneration) {
+          callbacks.getOnCloudflareAccessExpired?.()?.();
+        }
+      },
+      onNetworkOffline: () => {
+        if (gen === activeGeneration) setOnline(false);
+      },
+      onNetworkOnline: () => {
+        if (gen === activeGeneration) setOnline(true);
+      },
+    });
+  }
+
   function startForUser(userId: string) {
     const gen = ++activeGeneration;
     teardownInstances();
@@ -196,37 +251,7 @@ export function OfflineProvider(props: {
       storage = opened;
       setDegradedStorage(opened.degraded);
 
-      const outbox = new OfflineOutbox(opened, {
-        canSend: () => isVerified && !isCfAccessExpired,
-        onSnapshot: (snap) => {
-          if (gen === activeGeneration) applySnapshot(snap);
-        },
-        onItemSynced: (item, response) => {
-          for (const cb of syncedListeners) {
-            cb(item, response.clone());
-          }
-        },
-        onItemDiscarded: (item) => {
-          for (const cb of discardedListeners) {
-            cb(item);
-          }
-        },
-        onReconcileUncached: props.onReconcileUncached
-          ? (item, response) => props.onReconcileUncached!(item, response)
-          : undefined,
-        onUnauthorized: () => {
-          props.onUnauthorized?.();
-        },
-        onUserMismatch: () => {
-          props.onUserMismatch?.();
-        },
-        onCloudflareAccessExpired: () => {
-          props.onCloudflareAccessExpired?.();
-        },
-        onNetworkOffline: () => setOnline(false),
-        onNetworkOnline: () => setOnline(true),
-      });
-
+      const outbox = createOutboxForStorage(opened, gen);
       const cache = new OfflineReadCache(opened, () => outbox.getMutationSeq());
       outboxInstance = outbox;
       cacheInstance = cache;
@@ -255,26 +280,7 @@ export function OfflineProvider(props: {
         const fallback = new MemoryOfflineStorage(userId, true);
         storage = fallback;
         setDegradedStorage(true);
-        const fallbackOutbox = new OfflineOutbox(fallback, {
-          canSend: () => isVerified && !isCfAccessExpired,
-          onSnapshot: (snap) => {
-            if (gen === activeGeneration) applySnapshot(snap);
-          },
-          onItemSynced: (item, response) => {
-            for (const cb of syncedListeners) cb(item, response.clone());
-          },
-          onItemDiscarded: (item) => {
-            for (const cb of discardedListeners) cb(item);
-          },
-          onReconcileUncached: props.onReconcileUncached
-            ? (item, response) => props.onReconcileUncached!(item, response)
-            : undefined,
-          onUnauthorized: () => props.onUnauthorized?.(),
-          onUserMismatch: () => props.onUserMismatch?.(),
-          onCloudflareAccessExpired: () => props.onCloudflareAccessExpired?.(),
-          onNetworkOffline: () => setOnline(false),
-          onNetworkOnline: () => setOnline(true),
-        });
+        const fallbackOutbox = createOutboxForStorage(fallback, gen);
         outboxInstance = fallbackOutbox;
         cacheInstance = new OfflineReadCache(fallback, () =>
           fallbackOutbox.getMutationSeq(),
@@ -284,28 +290,18 @@ export function OfflineProvider(props: {
     })();
   }
 
-  createEffect(
-    () => props.userId,
-    (userId) => {
-      startForUser(userId);
-    },
-  );
-
-  createEffect(
-    () => ({ verified: props.verified, cfExpired: Boolean(props.cfAccessExpired) }),
-    (state) => {
-      isVerified = state.verified;
-      isCfAccessExpired = state.cfExpired;
-      if (state.verified && !state.cfExpired && outboxInstance) {
-        outboxInstance.resumeAfterAuth(false);
-        if (outboxInstance.getSnapshot().pendingCount > 0) {
-          void outboxInstance.flush();
-        }
+  function setAuthState(verified: boolean, cfExpired: boolean) {
+    isVerified = verified;
+    isCfAccessExpired = cfExpired;
+    if (verified && !cfExpired && outboxInstance) {
+      outboxInstance.resumeAfterAuth(false);
+      if (outboxInstance.getSnapshot().pendingCount > 0) {
+        void outboxInstance.flush();
       }
-    },
-  );
+    }
+  }
 
-  onSettled(() => {
+  function attachListeners(): () => void {
     const unsubscribeSw = subscribeSwUpdate(() => setSwUpdateReady(true));
     if (swUpdatePending) {
       setSwUpdateReady(true);
@@ -322,7 +318,11 @@ export function OfflineProvider(props: {
       setOnline(false);
     };
     const onVisibility = () => {
-      if (document.visibilityState === "visible" && isVerified && !isCfAccessExpired) {
+      if (
+        document.visibilityState === "visible" &&
+        isVerified &&
+        !isCfAccessExpired
+      ) {
         void outboxInstance?.flush();
       }
     };
@@ -346,7 +346,7 @@ export function OfflineProvider(props: {
       window.removeEventListener("pageshow", onPageShow);
       teardownInstances();
     };
-  });
+  }
 
   async function ensureOutbox(): Promise<OfflineOutbox> {
     const gen = activeGeneration;
@@ -357,7 +357,7 @@ export function OfflineProvider(props: {
     return outboxInstance;
   }
 
-  const store: OfflineStore = {
+  return {
     ready,
     online,
     degradedStorage,
@@ -383,7 +383,7 @@ export function OfflineProvider(props: {
     flush: async () => {
       const outbox = await ensureOutbox();
       if (!isVerified && !isCfAccessExpired) {
-        await props.onRevalidate?.();
+        await callbacks.getOnRevalidate?.()?.();
         return;
       }
       if (!isVerified || isCfAccessExpired) return;
@@ -408,13 +408,18 @@ export function OfflineProvider(props: {
     applySwUpdate: () => {
       triggerSwUpdate();
     },
+    startForUser,
+    setAuthState,
+    attachListeners,
   };
+}
 
-  return <OfflineContext value={store}>{props.children}</OfflineContext>;
+export function setOfflineContext(store: OfflineStore): void {
+  setContext(OFFLINE_CONTEXT_KEY, store);
 }
 
 export function useOffline(): OfflineStore {
-  const store = useContext(OfflineContext);
+  const store = getContext<OfflineStore | undefined>(OFFLINE_CONTEXT_KEY);
   if (!store) {
     throw new Error("useOffline must be used inside <OfflineProvider>");
   }

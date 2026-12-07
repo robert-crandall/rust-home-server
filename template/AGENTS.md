@@ -10,7 +10,7 @@ Guidance for AI coding agents working in `owner/home-app`.
   - `src/routes.rs` registers app-specific API routes merged into `core_openapi_router(&META, ...)` before `finalize_router` so app routes inherit OpenAPI generation, CSRF/origin defense, and `Idempotency-Key` deduplication.
   - `src/bin/server.rs` owns `#[derive(Embed)] #[folder = "web/build"]` so `src/bin/openapi.rs` stays independent of `web/build` and `DATABASE_URL`.
   - `src/bin/mcp.rs` exposes local `stdio` MCP tools using `rust_home_server::apiclient::{ApiClient, ClientConfig}`.
-- **App-owned frontend (`web/`)**: Solid `2.0`, Tailwind CSS `4` + DaisyUI `5`, Vite `8`, Vitest `5`, Bun `1.3+`, `openapi-fetch` + `openapi-typescript`. Layout and chrome (`AppShell`, navigation, domain views) are 100% app-owned; replace or reshape `AppShell.tsx` freely to fit this app.
+- **App-owned frontend (`web/`)**: Svelte `5` (runes mode via `@sveltejs/vite-plugin-svelte` + `svelte-check`), Tailwind CSS `4` + DaisyUI `5`, Vite `8`, Vitest `5`, Bun `1.3+`, `openapi-fetch` + `openapi-typescript`. Layout and chrome (`AppShell`, navigation, domain views) are 100% app-owned; replace or reshape `AppShell.svelte` / `AppShellContent.svelte` freely to fit this app.
 - **Dependency cooldown**: `web/bunfig.toml` sets `minimumReleaseAge = 604800` (7 days) for newly resolved Bun packages, and `.github/dependabot.yml` sets `cooldown.default-days: 7`. Keep `axum`, `sqlx`, `utoipa`, and `utoipa-axum` minor/major bumps aligned with `rust-home-server`.
 
 ## Authentication & Security Model
@@ -31,24 +31,24 @@ Guidance for AI coding agents working in `owner/home-app`.
 - Never rename or edit a migration that has already run (`sqlx::migrate!` verifies version and SHA-384 checksum).
 - `rust_home_server::db::connect_and_migrate_with` merges `CORE_MIGRATOR` and `APP_MIGRATOR` into one strict sorted migrator and rejects duplicate versions before touching Postgres.
 
-## Solid 2.0 Rules (Do Not Write Solid 1.x or React)
+## Svelte 5 Rules (Runes Mode)
 
-Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2.0 differs from Solid 1.x and React in ways that compiler and runtime diagnostics enforce:
+`web/svelte.config.js` enables runes mode for all app `.svelte` and `.svelte.ts` files. Keep `web/` idiomatic Svelte 5:
 
-1. **Imports & JSX**:
-   - `tsconfig.json` must keep `"jsx": "preserve"` and `"jsxImportSource": "@solidjs/web"`.
-   - Import `render` and `type JSX` from `"@solidjs/web"`.
-   - Import `createSignal`, `createMemo`, `createEffect`, `createStore`, `reconcile`, `createContext`, `useContext`, `Show`, `For`, `Switch`, `Match`, `Loading`, `Errored`, `onSettled`, `flush`, `refresh`, and `isPending` from `"solid-js"`. Subpaths `"solid-js/web"` and `"solid-js/store"` do not exist in Solid 2.0.
+1. **Runes & Plain Vite SPA**:
+   - This app is a plain Vite SPA (`web/index.html` + `web/src/main.ts` -> `web/build/` embedded via `rust-embed`), not SvelteKit. Keep `offlineServiceWorkerPlugin()` in `web/vite.config.ts`.
+   - Use `$props()`, `$state()`, `$state.raw()`, `$derived()` / `$derived.by()`, and `$effect()` instead of Svelte 4 `export let` / `$:` / stores.
+   - Use `$state.raw` (and `createSignal` in `web/src/lib/reactive.svelte.ts`) for offline cache payloads, outbox snapshots, auth user objects, and any data passed to IndexedDB or `BroadcastChannel` so unproxied values serialize cleanly via `structuredClone` without `DataCloneError`.
 2. **Effects & Lifecycle**:
-   - `createEffect` always takes **two** arguments: `createEffect(() => compute(), (value) => apply(value))`. Never read reactive signals inside the effect callback (`[STRICT_READ_UNTRACKED]`). Prefer derived functions or `createMemo` over syncing signals in an effect.
-   - Use `onSettled(() => { ...; return () => cleanup(); })` for DOM mount and cleanup (`onMount` and `onCleanup` are removed).
-3. **Context, Props, and HTML Attributes**:
-   - Render context directly as `<AuthContext value={store}>` (`<AuthContext.Provider>` is removed).
-   - Never destructure `props` in component parameters (`function Card(props: Props)` -> `props.title`). Pass values, not signal accessors (`<Card title={title()} />`).
-   - Conditional classes use `class={["base", { active: isSelected() }]}` (`classList` is removed).
-   - Use standard lowercase HTML attribute names (`for`, `class`, `minlength`, `maxlength`, `autocomplete`), not React camelCase (`htmlFor`, `className`, `minLength`, `maxLength`).
+   - `$effect` tracks every reactive read synchronously in its body. Read only the intended trigger values at the top of `$effect`, then wrap imperative calls (`store.startForUser`, `store.setAuthState`, etc.) in `untrack(...)` from `"svelte"`.
+   - Use `onMount(() => { ...; return () => cleanup(); })` for DOM listeners, timers, and subscription teardown.
+3. **Context, Props, and Events**:
+   - Provide stores via `setContext`/`getContext` wrappers (`web/src/lib/auth.svelte.ts`, `web/src/lib/offline/store.svelte.ts`, `web/src/lib/toast.svelte.ts`) mounted by thin provider components (`AuthProvider.svelte`, `OfflineProvider.svelte`, `ToastProvider.svelte`).
+   - Use lowercase HTML event attributes (`onclick`, `oninput`, `onchange`, `onsubmit`), not `on:click`.
+   - Conditional classes use `class={["base", { active: isSelected }]}`.
 4. **Testing Reactivity**:
-   - Signal and store writes flush on a microtask. In synchronous Vitest assertions, call `flush()` from `"solid-js"` after dispatching events or updating signals before inspecting the DOM.
+   - `web/vite.config.ts` sets `resolve.conditions: ["browser"]` when `process.env.VITEST` is truthy so Svelte 5 resolves its browser runtime under `jsdom`.
+   - Mount components with `mount` / `unmount` and call `flushSync()` from `"svelte"` after dispatching DOM events or mutating reactive state before inspecting the DOM.
 
 ## ADHD-Friendly UI & Theme Rules
 
@@ -56,7 +56,7 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
 - **Sticky desktop sidebars**: Pin persistent desktop navigation sidebars (`md:sticky md:top-0 md:self-start md:h-dvh md:overflow-y-auto`), and when a fixed mobile drawer shares the selector, reset `align-self: auto; height: auto` alongside `position: fixed; inset: 0 auto 0 0; overscroll-behavior: contain`.
 - **DaisyUI 5 + semantic theme tokens**: Configure DaisyUI 5 themes (`light` and `dark`, with `themes: false`) and semantic `@theme` tokens in `web/src/themes.css`, keeping only minimal `@layer base` / `@layer utilities` recipes in `web/src/app.css`. Never hardcode hex palettes or `dark:` color patches inside components.
 - **Zero-FOUC theme switching**: `web/public/theme.js` owns `window.appTheme` (`system`, `light`, `dark`); UI controls call `window.appTheme` instead of duplicating `localStorage` logic.
-- **Sanitized GitHub-Flavored Markdown (`<Markdown>`)**: Use `web/src/components/Markdown.tsx` for user-authored prose or notes; customize colors via `--md-*` CSS custom properties in `web/src/themes.css`.
+- **Sanitized GitHub-Flavored Markdown (`<Markdown>`)**: Use `web/src/components/Markdown.svelte` for user-authored prose or notes; customize colors via `--md-*` CSS custom properties in `web/src/themes.css`.
 
 ## Commit-First Mutations & Compensating Undo
 
@@ -69,7 +69,7 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
 ## Offline Capabilities & Sync Architecture
 
 - **Build-time Service Worker (`web/vite.config.ts` -> `web/build/sw.js`)**: `web/src/lib/offline/sw-core.ts` is import-free, unit-tested in Vitest, and emitted as a classic script IIFE with a SHA-256 `BUILD_HASH`. `/api/*`, `/healthz`, `/sw.js`, `/cdn-cgi/*`, and `/oauth2/*` bypass the Service Worker.
-- **Offline-aware Auth (`web/src/lib/auth.tsx`)**: Hydrates synchronously from `localStorage` (`home-app:auth:v1`), keeps cached identity on network errors/`5xx`, clears auth + `read_cache` (preserving `outbox`) on `401` or user switch, and deletes the IndexedDB database on explicit sign-out.
+- **Offline-aware Auth (`web/src/lib/auth.svelte.ts` + `web/src/components/AuthProvider.svelte`)**: Hydrates synchronously from `localStorage` (`home-app:auth:v1`), keeps cached identity on network errors/`5xx`, clears auth + `read_cache` (preserving `outbox`) on `401` or user switch, and deletes the IndexedDB database on explicit sign-out.
 - **IndexedDB Read Cache & Ordered Lane Outbox (`web/src/lib/offline/`)**: Use `useOffline().cache()` for user-scoped SWR reads and `useOffline().enqueue(...)` for offline-capable mutations (replayed FIFO per `lane` with UUIDv4 `Idempotency-Key` headers backed by `rust_home_server::idempotency`).
 
 ## Commands
@@ -77,7 +77,7 @@ Read `web/node_modules/solid-js/CHEATSHEET.md` whenever touching `web/`. Solid 2
 - `make setup` - install frontend deps, initialize `.env`, build `web/build`.
 - `make dev` - start Rust API server (`:8080`) and Vite HMR (`:5173`).
 - `make spec` - regenerate `docs/openapi.json` and `web/src/lib/api/schema.d.ts`.
-- `make check` - run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `tsc --noEmit`.
+- `make check` - run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `svelte-check`.
 - `make test` - run Rust tests and Vitest suite.
 - `make migration NAME=<snake_case>` - create a UTC-timestamped SQL migration.
 - `make icons ICON=path/to/icon.png` - regenerate `web/public/icon-192.png` and `web/public/icon-512.png`.

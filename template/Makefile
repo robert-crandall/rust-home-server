@@ -33,7 +33,7 @@ setup: ## First run after cloning: frontend deps, .env, and an initial frontend 
 	@test -f .env || { cp .env.example .env && echo "wrote .env from .env.example"; }
 	cd web && bun run build
 
-build: ## Build the Solid 2.0 SPA, then compile the release binary into bin/
+build: ## Build the Svelte 5 SPA, then compile the release binary into bin/
 	cd web && bun run build
 	mkdir -p bin
 	cargo build --locked --release --bin home-app
@@ -60,7 +60,7 @@ run: ## Run the release binary built by `make build`
 dev: ## Run Vite on :5173 with the Rust API server on :8080
 	@scripts/dev.sh
 
-WEB_SOURCES := web/index.html web/vite.config.ts web/package.json $(wildcard web/public/*) $(shell find web/src -type f)
+WEB_SOURCES := web/index.html web/vite.config.ts web/svelte.config.js web/package.json $(wildcard web/public/*) $(shell find web/src -type f)
 
 web/build/index.html: $(WEB_SOURCES)
 	cd web && bun run build
@@ -69,7 +69,7 @@ test: web/build/index.html ## Run Rust unit/integration tests and frontend Vites
 	cargo test --locked
 	cd web && bun run test
 
-check: web/build/index.html ## Run rustfmt check, clippy (-D warnings), and frontend tsc
+check: web/build/index.html ## Run rustfmt check, clippy (-D warnings), and frontend svelte-check
 	cargo fmt --all -- --check
 	cargo clippy --all-targets --locked -- -D warnings
 	cd web && bun run check

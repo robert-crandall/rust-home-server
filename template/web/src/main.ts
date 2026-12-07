@@ -1,5 +1,5 @@
-import { render } from "@solidjs/web";
-import { App } from "./App";
+import { mount } from "svelte";
+import App from "./App.svelte";
 import "./app.css";
 import { registerServiceWorker } from "./lib/offline/sw-register";
 
@@ -9,4 +9,4 @@ if (!root) {
 }
 
 registerServiceWorker();
-render(() => <App />, root);
+mount(App, { target: root });

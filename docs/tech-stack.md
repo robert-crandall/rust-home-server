@@ -1,6 +1,6 @@
 # Tech Stack & Architecture Decisions
 
-`rust-home-server` is a single-repository Cargo workspace pairing a **versioned Rust library crate** (`crates/rust-home-server`) with a **runnable starter template** (`template/`, featuring an app-owned **Solid 2.0** frontend). Downstream homelab apps depend on the Rust crate by Git tag/rev so backend upgrades flow via `cargo update`, while owning their frontend layout and UI freely.
+`rust-home-server` is a single-repository Cargo workspace pairing a **versioned Rust library crate** (`crates/rust-home-server`) with a **runnable starter template** (`template/`, featuring an app-owned **Svelte 5** frontend). Downstream homelab apps depend on the Rust crate by Git tag/rev so backend upgrades flow via `cargo update`, while owning their frontend layout and UI freely.
 
 ## Stack Summary
 
@@ -11,7 +11,7 @@
 | Database | PostgreSQL `18`, `sqlx 0.8` (`runtime-tokio-rustls`) | Embedded UTC-timestamped core migrations (`CORE_MIGRATOR`) merge with each app's `APP_MIGRATOR` into a single strict sorted `Migrator`, rejecting duplicate versions and validating SHA-384 checksums. |
 | Authentication | Argon2id (`m=19 MiB, t=2, p=1`), 30-day sliding cookie sessions (`AppMeta.session_cookie`), `pat_` bearer tokens, `forward_auth` / Cloudflare Access | Per-app session cookies and MCP config slugs are parameterized through `AppMeta` rather than compile-time string replacement. |
 | MCP server | `<slug>-mcp` (`rmcp 3.11` over `stdio`) | Thin app binary backed by `rust_home_server::apiclient::{ApiClient, ClientConfig}`; mints and stores `~/.config/<slug>.json` (`0600`). |
-| Frontend | App-owned Solid `2.0`, Tailwind CSS `4` + DaisyUI `5`, Vite `8`, Vitest `5`, Bun `1.3+`, `openapi-fetch`, `marked` + `dompurify` | Starter UI copied once from `template/web/` and owned by each app so layouts, navigation, and chrome evolve independently without frontend package lock-in. |
+| Frontend | App-owned Svelte `5` (runes mode), Tailwind CSS `4` + DaisyUI `5`, Vite `8`, Vitest `5`, Bun `1.3+`, `openapi-fetch`, `marked` + `dompurify` | Starter UI copied once from `template/web/` and owned by each app so layouts, navigation, and chrome evolve independently without frontend package lock-in. |
 | Container & CD | Multi-stage `Dockerfile` (`cargo-chef` dependency layer) -> `gcr.io/distroless/cc-debian12:nonroot`, GHCR | Single binary with embedded `web/build`, cached third-party crate builds, built-in `["/app", "healthcheck"]` probe, immutable `:sha-<40hex>` tags, and serialized `:main` promotion. |
 
 ## Key Invariants
@@ -33,7 +33,7 @@ In `APP_ENV=production`, the server requires either `FORWARD_AUTH_SECRET` (trust
 
 ### 4. Commit-First Mutations & Compensating Undo
 
-`AppShell` mounts `ToastProvider` (`template/web/src/components/UndoToast.tsx`) so feature views can offer undo without delaying writes behind client timers. Mutations commit to the server first and display the 6.5-second undo toast only after `2xx` confirmation, so closing a tab or installed PWA never drops an action. Clicking **Undo** issues a compensating API call (such as `POST /api/<resource>/{id}/restore` against a `deleted_at` soft-delete or a `PATCH` guarded by `expectedUpdatedAt`), while keeping credential revocations (`DELETE /api/tokens/{id}`) immediate and non-undoable.
+`AppShell` mounts `ToastProvider` (`template/web/src/components/ToastProvider.svelte`) so feature views can offer undo without delaying writes behind client timers. Mutations commit to the server first and display the 6.5-second undo toast only after `2xx` confirmation, so closing a tab or installed PWA never drops an action. Clicking **Undo** issues a compensating API call (such as `POST /api/<resource>/{id}/restore` against a `deleted_at` soft-delete or a `PATCH` guarded by `expectedUpdatedAt`), while keeping credential revocations (`DELETE /api/tokens/{id}`) immediate and non-undoable.
 
 ### 5. Offline Shell, Cached Reads & Idempotent Mutation Outbox
 

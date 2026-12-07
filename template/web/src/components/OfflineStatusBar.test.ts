@@ -1,10 +1,14 @@
-import { render } from "@solidjs/web";
-import { flush } from "solid-js";
+import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { App } from "../App";
+import App from "../App.svelte";
 import type { User } from "../lib/api/client";
 import { openOfflineStorage } from "../lib/offline/storage";
-import { notifySwUpdateReady } from "../lib/offline/store";
+import {
+  createOfflineStore,
+  notifySwUpdateReady,
+  type OfflineStore,
+} from "../lib/offline/store.svelte";
+import ProviderHarness from "../test/ProviderHarness.svelte";
 
 const DEMO_USER: User = {
   id: "00000000-0000-0000-0000-0000000000aa",
@@ -26,7 +30,7 @@ async function waitFor(assertion: () => void, timeoutMs = 1500): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown;
   while (Date.now() < deadline) {
-    flush();
+    flushSync();
     try {
       assertion();
       return;
@@ -39,7 +43,7 @@ async function waitFor(assertion: () => void, timeoutMs = 1500): Promise<void> {
 }
 
 describe("Offline AuthProvider & OfflineStatusBar", () => {
-  let dispose: (() => void) | undefined;
+  let app: Record<string, unknown> | undefined;
 
   beforeEach(() => {
     window.appTheme = {
@@ -54,8 +58,10 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
   });
 
   afterEach(() => {
-    dispose?.();
-    dispose = undefined;
+    if (app) {
+      unmount(app);
+      app = undefined;
+    }
     vi.restoreAllMocks();
   });
 
@@ -73,8 +79,8 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
-    flush();
+    app = mount(App, { target: host });
+    flushSync();
 
     // Hydrated synchronously from snapshot before any network response settles.
     expect(host.querySelector("h1")?.textContent).toBe("Ready for Home App");
@@ -121,7 +127,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       expect(host.querySelector("h1")?.textContent).toBe("Sign in");
@@ -154,7 +160,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       const section = host.querySelector('section[aria-label="Sync status"]');
@@ -213,7 +219,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       const section = host.querySelector('section[aria-label="Sync status"]');
@@ -237,7 +243,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       (b) => b.textContent?.trim() === "Cancel",
     )!;
     cancelBtn.click();
-    flush();
+    flushSync();
 
     // Discard removes the conflicted item and hides the bar (once online & synced).
     const discardBtn = Array.from(host.querySelectorAll("button")).find(
@@ -309,7 +315,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     // Wait a beat while /api/auth/me is unresolved: queued mutation MUST NOT fire yet.
     await new Promise((r) => setTimeout(r, 40));
@@ -373,7 +379,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     let syncNowBtn: HTMLButtonElement | undefined;
     await waitFor(() => {
@@ -429,7 +435,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     let reauthLink: HTMLAnchorElement | null = null;
     await waitFor(() => {
@@ -444,35 +450,33 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
   });
 
   it("clones synced responses so multiple onItemSynced subscribers can each read JSON", async () => {
-    const { OfflineProvider, useOffline } = await import("../lib/offline/store");
     vi.spyOn(globalThis, "fetch").mockResolvedValue(jsonResp({ saved: 42 }, 201));
 
     const resultsA: unknown[] = [];
     const resultsB: unknown[] = [];
-    let enqueueFn!: ReturnType<typeof useOffline>["enqueue"];
+    let store!: OfflineStore;
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(
-      () => (
-        <OfflineProvider userId="clone-user" verified={true}>
-          {(() => {
-            const offline = useOffline();
-            enqueueFn = offline.enqueue;
-            offline.onItemSynced((_item, resp) => {
-              void resp.json().then((data) => resultsA.push(data));
-            });
-            offline.onItemSynced((_item, resp) => {
-              void resp.json().then((data) => resultsB.push(data));
-            });
-            return null;
-          })()}
-        </OfflineProvider>
-      ),
-      host,
-    );
+    app = mount(ProviderHarness, {
+      target: host,
+      props: {
+        provider: "offline",
+        userId: "clone-user",
+        verified: true,
+        onOffline: (offline: OfflineStore) => {
+          store = offline;
+          offline.onItemSynced((_item, resp) => {
+            void resp.json().then((data) => resultsA.push(data));
+          });
+          offline.onItemSynced((_item, resp) => {
+            void resp.json().then((data) => resultsB.push(data));
+          });
+        },
+      },
+    });
 
-    await enqueueFn({ method: "POST", path: "/api/items", label: "Create" });
+    await store.enqueue({ method: "POST", path: "/api/items", label: "Create" });
     await waitFor(() => {
       expect(resultsA).toEqual([{ saved: 42 }]);
       expect(resultsB).toEqual([{ saved: 42 }]);
@@ -498,12 +502,16 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
-    flush();
+    app = mount(App, { target: host });
+    flushSync();
 
     expect(host.querySelector("h1")?.textContent).toBe("Ready for Home App");
 
-    (host.querySelector('button[aria-label="Account settings for Alice"]') as HTMLButtonElement).click();
+    (
+      host.querySelector(
+        'button[aria-label="Account settings for Alice"]',
+      ) as HTMLButtonElement
+    ).click();
     await waitFor(() => {
       const select = host.querySelector("#account-timezone") as HTMLSelectElement | null;
       expect(select).not.toBeNull();
@@ -567,12 +575,18 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
-      expect(host.querySelector('button[aria-label="Account settings for Alice"]')).not.toBeNull();
+      expect(
+        host.querySelector('button[aria-label="Account settings for Alice"]'),
+      ).not.toBeNull();
     });
-    (host.querySelector('button[aria-label="Account settings for Alice"]') as HTMLButtonElement).click();
+    (
+      host.querySelector(
+        'button[aria-label="Account settings for Alice"]',
+      ) as HTMLButtonElement
+    ).click();
 
     let select!: HTMLSelectElement;
     await waitFor(() => {
@@ -583,7 +597,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
     // Cloudflare Access redirect on PATCH flags cfAccessExpired without dropping user or outbox.
     select.value = "America/Los_Angeles";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
 
     await waitFor(() => {
       expect(host.querySelector('a[href="/api/auth/reauth"]')).not.toBeNull();
@@ -595,11 +609,46 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
     patchMode = "401";
     select.value = "Europe/Paris";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
 
     await waitFor(() => {
       expect(host.querySelector("h1")?.textContent).toBe("Sign in");
     });
     expect(await storage.listOutbox()).toHaveLength(1);
+  });
+
+  it("keeps committed-uncached outbox item pending if onReconcileUncached is removed after init", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(null, {
+        status: 201,
+        headers: {
+          "idempotency-replayed": "true",
+          "idempotency-committed-uncached": "true",
+        },
+      }),
+    );
+
+    let reconcile: (() => Promise<void>) | undefined = async () => {};
+    const store = createOfflineStore({
+      getOnReconcileUncached: () => reconcile,
+    });
+    const cleanup = store.attachListeners();
+    try {
+      store.setAuthState(true, false);
+      store.startForUser("reconcile-removed-user");
+      await waitFor(() => {
+        expect(store.ready()).toBe(true);
+      });
+
+      reconcile = undefined;
+      await store.enqueue({ method: "POST", path: "/api/items", label: "Create" });
+      await store.flush();
+
+      expect(store.items()).toHaveLength(1);
+      expect(store.items()[0]?.status).toBe("pending");
+      expect(store.items()[0]?.attempts).toBe(1);
+    } finally {
+      cleanup();
+    }
   });
 });

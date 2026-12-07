@@ -2,7 +2,8 @@
 @import "./themes.css";
 @import "./styles/markdown.css";
 @source not "./**/*.test.ts";
-@source not "./**/*.test.tsx";
+@source not "./**/*.svelte.test.ts";
+@source not "./test/**";
 
 @layer base {
   html {
