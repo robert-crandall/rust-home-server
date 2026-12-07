@@ -3,7 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App.svelte";
 import type { User } from "../lib/api/client";
 import { openOfflineStorage } from "../lib/offline/storage";
-import { notifySwUpdateReady, type OfflineStore } from "../lib/offline/store.svelte";
+import {
+  createOfflineStore,
+  notifySwUpdateReady,
+  type OfflineStore,
+} from "../lib/offline/store.svelte";
 import ProviderHarness from "../test/ProviderHarness.svelte";
 
 const DEMO_USER: User = {
@@ -611,5 +615,40 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       expect(host.querySelector("h1")?.textContent).toBe("Sign in");
     });
     expect(await storage.listOutbox()).toHaveLength(1);
+  });
+
+  it("keeps committed-uncached outbox item pending if onReconcileUncached is removed after init", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(null, {
+        status: 201,
+        headers: {
+          "idempotency-replayed": "true",
+          "idempotency-committed-uncached": "true",
+        },
+      }),
+    );
+
+    let reconcile: (() => Promise<void>) | undefined = async () => {};
+    const store = createOfflineStore({
+      getOnReconcileUncached: () => reconcile,
+    });
+    const cleanup = store.attachListeners();
+    try {
+      store.setAuthState(true, false);
+      store.startForUser("reconcile-removed-user");
+      await waitFor(() => {
+        expect(store.ready()).toBe(true);
+      });
+
+      reconcile = undefined;
+      await store.enqueue({ method: "POST", path: "/api/items", label: "Create" });
+      await store.flush();
+
+      expect(store.items()).toHaveLength(1);
+      expect(store.items()[0]?.status).toBe("pending");
+      expect(store.items()[0]?.attempts).toBe(1);
+    } finally {
+      cleanup();
+    }
   });
 });

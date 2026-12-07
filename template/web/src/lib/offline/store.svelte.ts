@@ -199,9 +199,16 @@ export function createOfflineStore(
       },
       onReconcileUncached: callbacks.getOnReconcileUncached?.()
         ? (item, response) => {
-            if (gen !== activeGeneration) return Promise.resolve();
+            if (gen !== activeGeneration) {
+              return Promise.reject(new Error("Offline outbox is no longer active"));
+            }
             const cb = callbacks.getOnReconcileUncached?.();
-            return cb ? cb(item, response) : Promise.resolve();
+            if (!cb) {
+              return Promise.reject(
+                new Error("onReconcileUncached callback is unavailable"),
+              );
+            }
+            return cb(item, response);
           }
         : undefined,
       onUnauthorized: () => {
