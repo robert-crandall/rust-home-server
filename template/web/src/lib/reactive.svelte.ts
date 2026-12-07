@@ -1,3 +1,5 @@
+import { untrack } from "svelte";
+
 export type Accessor<T> = () => T;
 
 export type Setter<T> = (next: T | ((prev: T) => T)) => T;
@@ -12,11 +14,12 @@ export function createSignal<T>(initial: T): [Accessor<T>, Setter<T>] {
   let value = $state.raw<T>(initial);
   const get: Accessor<T> = () => value;
   const set: Setter<T> = (next) => {
-    value =
+    const resolved =
       typeof next === "function"
-        ? (next as (prev: T) => T)(value)
+        ? (next as (prev: T) => T)(untrack(() => value))
         : next;
-    return value;
+    value = resolved;
+    return resolved;
   };
   return [get, set];
 }

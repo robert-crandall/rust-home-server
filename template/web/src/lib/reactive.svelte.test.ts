@@ -41,4 +41,35 @@ describe("createSignal ($state.raw adapter)", () => {
       nested: { tags: ["work"], count: 3 },
     });
   });
+
+  it("does not track signal reads when calling the setter inside an effect", () => {
+    const [trigger, setTrigger] = createSignal(0);
+    const [target, setTarget] = createSignal(0);
+    let effectRuns = 0;
+
+    const cleanup = $effect.root(() => {
+      $effect(() => {
+        void trigger();
+        effectRuns += 1;
+        setTarget((prev) => prev + 1);
+      });
+    });
+
+    try {
+      flushSync();
+      expect(effectRuns).toBe(1);
+      expect(target()).toBe(1);
+
+      setTarget(10);
+      flushSync();
+      expect(effectRuns).toBe(1);
+
+      setTrigger(1);
+      flushSync();
+      expect(effectRuns).toBe(2);
+      expect(target()).toBe(11);
+    } finally {
+      cleanup();
+    }
+  });
 });

@@ -44,16 +44,16 @@
   });
 
   $effect(() => {
-    const nextVerified = verified;
-    const nextCfExpired = Boolean(cfAccessExpired);
-    untrack(() => store.setAuthState(nextVerified, nextCfExpired));
-  });
-
-  $effect(() => {
     const nextUserId = userId;
     if (nextUserId === lastUserId) return;
     lastUserId = nextUserId;
     untrack(() => store.startForUser(nextUserId));
+  });
+
+  $effect(() => {
+    const nextVerified = verified;
+    const nextCfExpired = Boolean(cfAccessExpired);
+    untrack(() => store.setAuthState(nextVerified, nextCfExpired));
   });
 
   onMount(() => store.attachListeners());

@@ -180,7 +180,6 @@ export function createOfflineStore(
     opened: OfflineStorage,
     gen: number,
   ): OfflineOutbox {
-    const reconcileUncached = callbacks.getOnReconcileUncached?.();
     return new OfflineOutbox(opened, {
       canSend: () => gen === activeGeneration && isVerified && !isCfAccessExpired,
       onSnapshot: (snap) => {
@@ -198,8 +197,12 @@ export function createOfflineStore(
           cb(item);
         }
       },
-      onReconcileUncached: reconcileUncached
-        ? (item, response) => reconcileUncached(item, response)
+      onReconcileUncached: callbacks.getOnReconcileUncached?.()
+        ? (item, response) => {
+            if (gen !== activeGeneration) return Promise.resolve();
+            const cb = callbacks.getOnReconcileUncached?.();
+            return cb ? cb(item, response) : Promise.resolve();
+          }
         : undefined,
       onUnauthorized: () => {
         if (gen === activeGeneration) callbacks.getOnUnauthorized?.()?.();
