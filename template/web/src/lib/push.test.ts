@@ -721,6 +721,69 @@ describe("push helpers", () => {
     });
     expect(staleAfterSave.ok).toBe(false);
     expect(lateStaleUnsub).toHaveBeenCalledTimes(1);
+
+    // Account switch where the newly active user already claimed the same endpoint
+    // preserves that browser subscription instead of tearing it down.
+    const claimedUnsub = vi.fn(async () => true);
+    const claimedSwitch = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "default",
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => null),
+          subscribe: vi.fn(async () =>
+            makeFakeSub({
+              endpoint: "https://web.push.apple.com/claimed-by-b",
+              unsubscribe: claimedUnsub,
+            }),
+          ),
+        },
+      },
+      isStale: () => true,
+      isActiveSession: () => true,
+      listSubscriptions: async () => ({
+        subscriptions: [
+          {
+            endpoint: "https://web.push.apple.com/claimed-by-b",
+            createdAt: "2026-12-06T00:00:00Z",
+          },
+        ],
+      }),
+    });
+    expect(claimedSwitch.ok).toBe(false);
+    expect(claimedUnsub).not.toHaveBeenCalled();
+
+    // Account switch where the newly active user does NOT own the endpoint still unsubscribes it.
+    let switchedAfterSave = false;
+    const unclaimedUnsub = vi.fn(async () => true);
+    const unclaimedSwitch = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "default",
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => null),
+          subscribe: vi.fn(async () =>
+            makeFakeSub({
+              endpoint: "https://web.push.apple.com/unclaimed",
+              unsubscribe: unclaimedUnsub,
+            }),
+          ),
+        },
+      },
+      isStale: () => switchedAfterSave,
+      isActiveSession: () => true,
+      postSubscribe: async () => {
+        switchedAfterSave = true;
+        return { ok: true };
+      },
+      listSubscriptions: async () => ({ subscriptions: [] }),
+    });
+    expect(unclaimedSwitch.ok).toBe(false);
+    expect(unclaimedUnsub).toHaveBeenCalledTimes(1);
   });
 
   it("recovers Service Worker registration in waitForActiveRegistration and bounds rejecting/stalled hooks", async () => {
@@ -812,5 +875,30 @@ describe("push helpers", () => {
         pollIntervalMs: 5,
       }),
     ).rejects.toThrow(/did not become active/);
+
+    // Installing worker that fails after initial lookup triggers once-only recovery during polling.
+    let phase = 0;
+    const recoverAfterInstallFail = vi.fn(async () => {
+      phase = 2;
+      return fakeReg(false);
+    });
+    const recoveredReg = await waitForActiveRegistration({
+      getRegistration: async () => {
+        if (phase === 0) {
+          phase = 1;
+          return { active: null, installing: {} } as unknown as ServiceWorkerRegistration;
+        }
+        if (phase === 1) {
+          return undefined;
+        }
+        return fakeReg(true);
+      },
+      ready: neverReady,
+      register: recoverAfterInstallFail,
+      timeoutMs: 1000,
+      pollIntervalMs: 5,
+    });
+    expect(recoveredReg.active).toBeTruthy();
+    expect(recoverAfterInstallFail).toHaveBeenCalledTimes(1);
   });
 });

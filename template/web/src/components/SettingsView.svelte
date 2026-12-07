@@ -174,6 +174,7 @@
   async function handleEnablePush() {
     if (pushBusy || pushWarmingSw || auth.loggingOut() || !offline.online()) return;
     const initiatingUserId = user.id;
+    const initiatingSessionEpoch = auth.sessionEpoch();
     ++pushLoadSeq;
     pushBusy = true;
     pushError = null;
@@ -182,7 +183,12 @@
         vapidPublicKey,
         activeRegistration,
         expectedUserId: initiatingUserId,
-        isStale: () => auth.loggingOut() || auth.user()?.id !== initiatingUserId,
+        isStale: () =>
+          !mounted ||
+          auth.loggingOut() ||
+          auth.sessionEpoch() !== initiatingSessionEpoch ||
+          auth.user()?.id !== initiatingUserId,
+        isActiveSession: () => !auth.loggingOut() && Boolean(auth.user()),
       });
       if (!mounted) return;
       pushCapability = getPushCapability();

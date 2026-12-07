@@ -120,6 +120,7 @@ export interface AuthStore {
   cfAccessExpired: Accessor<boolean>;
   updatingProfile: Accessor<boolean>;
   loggingOut: Accessor<boolean>;
+  sessionEpoch: () => number;
   markCfAccessExpired: () => void;
   markUnauthorized: () => void;
   revalidate: () => Promise<void>;
@@ -649,6 +650,7 @@ export function createAuthStore(): ManagedAuthStore {
     cfAccessExpired,
     updatingProfile,
     loggingOut,
+    sessionEpoch: () => sessionEpoch,
     markCfAccessExpired,
     markUnauthorized,
     revalidate: refreshBootstrap,

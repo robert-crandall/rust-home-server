@@ -44,6 +44,8 @@ export interface PushLifecycleDeps {
   expectedUserId?: string;
   /** Returns true if the initiating session signed out or switched users while enrollment was in flight. */
   isStale?: () => boolean;
+  /** Returns true if another authenticated session is currently active (not signing out) so stale rollback checks ownership before unsubscribing. */
+  isActiveSession?: () => boolean;
   /** Pre-warmed VAPID public key so one-tap WebKit subscribe needs no preceding network await. */
   vapidPublicKey?: string | null;
   /** Pre-warmed active ServiceWorkerRegistration so PushManager.subscribe() runs synchronously inside transient user activation. */
@@ -238,14 +240,24 @@ export async function waitForActiveRegistration(
   }
 
   let readyReg: ServiceWorkerRegistration | undefined;
-  if (deps.register && (!first || (!first.installing && !first.waiting))) {
+  let recoveryAttempted = false;
+  const maybeRecover = (reg: ServiceWorkerRegistration | undefined) => {
+    if (
+      recoveryAttempted ||
+      !deps.register ||
+      (reg && (reg.installing || reg.waiting))
+    ) {
+      return;
+    }
+    recoveryAttempted = true;
     void deps.register().then(
-      (reg) => {
-        if (reg?.active) readyReg = reg;
+      (recovered) => {
+        if (recovered?.active) readyReg = recovered;
       },
       () => {},
     );
-  }
+  };
+  maybeRecover(first);
   void deps.ready().then(
     (reg) => {
       if (reg?.active) readyReg = reg;
@@ -263,6 +275,9 @@ export async function waitForActiveRegistration(
     if (readyReg) return readyReg;
     const reg = await getBoundedRegistration();
     if (reg?.active) return reg;
+    if (deadline - Date.now() > 0) {
+      maybeRecover(reg);
+    }
   }
 }
 
@@ -618,7 +633,7 @@ export async function subscribeToPush(
   const sub = toDeviceSubscription(rawSub);
   if (deps.isStale?.()) {
     if (createdLocally) {
-      await sub.unsubscribe().catch(() => false);
+      await rollbackStaleLocalSubscription(sub, deps);
     }
     return {
       ok: false,
@@ -646,7 +661,11 @@ export async function subscribeToPush(
   );
   if (!saved.ok) {
     if (createdLocally) {
-      await sub.unsubscribe().catch(() => false);
+      if (deps.isStale?.()) {
+        await rollbackStaleLocalSubscription(sub, deps);
+      } else {
+        await sub.unsubscribe().catch(() => false);
+      }
     }
     return {
       ok: false,
@@ -656,7 +675,7 @@ export async function subscribeToPush(
   }
   if (deps.isStale?.()) {
     if (createdLocally) {
-      await sub.unsubscribe().catch(() => false);
+      await rollbackStaleLocalSubscription(sub, deps);
     }
     return {
       ok: false,
@@ -666,6 +685,33 @@ export async function subscribeToPush(
   }
 
   return { ok: true, endpoint: sub.endpoint, permission };
+}
+
+async function rollbackStaleLocalSubscription(
+  sub: DevicePushSubscription,
+  deps: PushLifecycleDeps,
+): Promise<void> {
+  if (deps.isActiveSession?.()) {
+    const listSubs = deps.listSubscriptions ?? listServerSubscriptions;
+    const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
+    try {
+      const server = await withTimeout(listSubs(), timeoutMs);
+      if (server.error || !server.subscriptions) {
+        return;
+      }
+      const normalized = normalizeEndpoint(sub.endpoint);
+      if (
+        server.subscriptions.some(
+          (item) => normalizeEndpoint(item.endpoint) === normalized,
+        )
+      ) {
+        return;
+      }
+    } catch {
+      return;
+    }
+  }
+  await sub.unsubscribe().catch(() => false);
 }
 
 async function unsubscribeBounded(
