@@ -630,6 +630,50 @@ describe("push helpers", () => {
       permission: "denied",
       error: "Notification permission is blocked in browser settings.",
     });
+
+    // Stale session before postSubscribe skips server write and tears down local sub.
+    const staleUnsub = vi.fn(async () => true);
+    const stalePost = vi.fn(async () => ({ ok: true }));
+    const staleBeforeSave = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "default",
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => null),
+          subscribe: vi.fn(async () => makeFakeSub({ unsubscribe: staleUnsub })),
+        },
+      },
+      isStale: () => true,
+      postSubscribe: stalePost,
+    });
+    expect(staleBeforeSave.ok).toBe(false);
+    expect(stalePost).not.toHaveBeenCalled();
+    expect(staleUnsub).toHaveBeenCalledTimes(1);
+
+    // Stale session after postSubscribe tears down the newly created local sub.
+    let becameStale = false;
+    const lateStaleUnsub = vi.fn(async () => true);
+    const staleAfterSave = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "default",
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => null),
+          subscribe: vi.fn(async () => makeFakeSub({ unsubscribe: lateStaleUnsub })),
+        },
+      },
+      isStale: () => becameStale,
+      postSubscribe: async () => {
+        becameStale = true;
+        return { ok: true };
+      },
+    });
+    expect(staleAfterSave.ok).toBe(false);
+    expect(lateStaleUnsub).toHaveBeenCalledTimes(1);
   });
 
   it("recovers Service Worker registration in waitForActiveRegistration and bounds rejecting/stalled hooks", async () => {

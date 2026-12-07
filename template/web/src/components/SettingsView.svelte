@@ -84,6 +84,7 @@
   let pushCapability = $state<PushCapability>(getPushCapability());
   let pushSubscribed = $state(false);
   let pushBusy = $state(false);
+  let pushWarmingSw = $state(false);
   let pushError = $state<string | null>(null);
 
   const canCopy = $derived(
@@ -95,26 +96,27 @@
     listSupportedTimezones(currentTimezone, browserTimezone),
   );
   const timezoneDisabled = $derived(auth.updatingProfile() || !offline.online());
-  const pushControlsDisabled = $derived(pushBusy || !offline.online());
+  const pushControlsDisabled = $derived(
+    pushBusy || auth.loggingOut() || !offline.online(),
+  );
 
   let headingEl = $state<HTMLHeadingElement | undefined>(undefined);
   let timezoneSelectEl = $state<HTMLSelectElement | undefined>(undefined);
   let tokenLoadSeq = 0;
   let pushLoadSeq = 0;
   let activeRegistration: PushRegistrationLike | null = null;
-  let warmingRegistration = false;
   let mounted = true;
 
   function warmActiveRegistration() {
     if (
-      warmingRegistration ||
+      pushWarmingSw ||
       activeRegistration?.active ||
       typeof navigator === "undefined" ||
       !("serviceWorker" in navigator)
     ) {
       return;
     }
-    warmingRegistration = true;
+    pushWarmingSw = true;
     void waitForAppServiceWorker()
       .then((reg) => {
         if (mounted && reg.active) {
@@ -123,18 +125,28 @@
       })
       .catch(() => {})
       .finally(() => {
-        warmingRegistration = false;
+        if (mounted) {
+          pushWarmingSw = false;
+        }
       });
   }
 
   async function refreshPushState() {
-    if (pushBusy) return;
+    if (pushBusy || auth.loggingOut()) return;
     const seq = ++pushLoadSeq;
     const capability = getPushCapability();
     pushCapability = capability;
 
-    const vapid = await getVapidPublicKey();
-    if (!mounted || seq !== pushLoadSeq || pushBusy) return;
+    const [vapid, reg] = await Promise.all([
+      getVapidPublicKey(),
+      capability.supported
+        ? navigator.serviceWorker.getRegistration().catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]);
+    if (!mounted || seq !== pushLoadSeq || pushBusy || auth.loggingOut()) return;
+    // Preserve the previously known state on transient/offline fetch errors so
+    // the Notifications card (and its offline hint) stays visible.
+    if (vapid.error) return;
     if (!vapid.enabled || !vapid.publicKey) {
       pushServerEnabled = false;
       vapidPublicKey = null;
@@ -142,46 +154,41 @@
       return;
     }
 
+    if (capability.supported) {
+      if (reg?.active) {
+        activeRegistration = reg as unknown as PushRegistrationLike;
+      } else if (!pushWarmingSw) {
+        activeRegistration = null;
+        warmActiveRegistration();
+      }
+    }
+
     pushServerEnabled = true;
     vapidPublicKey = vapid.publicKey;
 
-    if (!capability.supported) {
-      pushSubscribed = false;
-      return;
-    }
-
-    const reg = await navigator.serviceWorker
-      .getRegistration()
-      .catch(() => undefined);
-    if (!mounted || seq !== pushLoadSeq || pushBusy) return;
-    if (reg?.active) {
-      activeRegistration = reg as unknown as PushRegistrationLike;
-    } else {
-      activeRegistration = null;
-      warmActiveRegistration();
-    }
-
-    if (capability.permission !== "granted") {
+    if (!capability.supported || capability.permission !== "granted") {
       pushSubscribed = false;
       return;
     }
 
     const status = await isDeviceSubscribedOnServer();
-    if (!mounted || seq !== pushLoadSeq || pushBusy) return;
+    if (!mounted || seq !== pushLoadSeq || pushBusy || auth.loggingOut()) return;
     if (!status.error) {
       pushSubscribed = status.subscribed;
     }
   }
 
   async function handleEnablePush() {
-    if (pushBusy || !offline.online()) return;
+    if (pushBusy || pushWarmingSw || auth.loggingOut() || !offline.online()) return;
+    const initiatingUserId = user.id;
     pushBusy = true;
     pushError = null;
     try {
       const result = await subscribeToPush({
         vapidPublicKey,
         activeRegistration,
-        expectedUserId: user.id,
+        expectedUserId: initiatingUserId,
+        isStale: () => auth.loggingOut() || auth.user()?.id !== initiatingUserId,
       });
       if (!mounted) return;
       pushCapability = getPushCapability();
@@ -199,7 +206,7 @@
   }
 
   async function handleDisablePush() {
-    if (pushBusy || !offline.online()) return;
+    if (pushBusy || auth.loggingOut() || !offline.online()) return;
     pushBusy = true;
     pushError = null;
     try {
@@ -219,7 +226,7 @@
   }
 
   async function handleTestPush() {
-    if (pushBusy || !offline.online()) return;
+    if (pushBusy || auth.loggingOut() || !offline.online()) return;
     pushBusy = true;
     pushError = null;
     try {
@@ -550,10 +557,16 @@
             <button
               type="button"
               class="btn btn-primary btn-sm"
-              disabled={pushControlsDisabled}
+              disabled={pushControlsDisabled || pushWarmingSw}
               onclick={() => void handleEnablePush()}
             >
-              {pushBusy ? "Enabling..." : "Enable notifications"}
+              {#if pushBusy}
+                Enabling...
+              {:else if pushWarmingSw}
+                Preparing...
+              {:else}
+                Enable notifications
+              {/if}
             </button>
           </div>
         {/if}

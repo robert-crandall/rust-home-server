@@ -42,6 +42,8 @@ export interface PushLifecycleDeps {
     expectedUserId?: string,
   ) => Promise<{ ok: boolean; error?: string }>;
   expectedUserId?: string;
+  /** Returns true if the initiating session signed out or switched users while enrollment was in flight. */
+  isStale?: () => boolean;
   /** Pre-warmed VAPID public key so one-tap WebKit subscribe needs no preceding network await. */
   vapidPublicKey?: string | null;
   /** Pre-warmed active ServiceWorkerRegistration so PushManager.subscribe() runs synchronously inside transient user activation. */
@@ -582,6 +584,16 @@ export async function subscribeToPush(
   }
 
   const sub = toDeviceSubscription(rawSub);
+  if (deps.isStale?.()) {
+    if (createdLocally) {
+      await sub.unsubscribe().catch(() => false);
+    }
+    return {
+      ok: false,
+      permission,
+      error: "Session changed; notifications were not enabled.",
+    };
+  }
   if (!sub.endpoint || !sub.keys) {
     if (createdLocally) {
       await sub.unsubscribe().catch(() => false);
@@ -608,6 +620,16 @@ export async function subscribeToPush(
       ok: false,
       permission,
       error: saved.error ?? "Could not save push subscription.",
+    };
+  }
+  if (deps.isStale?.()) {
+    if (createdLocally) {
+      await sub.unsubscribe().catch(() => false);
+    }
+    return {
+      ok: false,
+      permission,
+      error: "Session changed; notifications were not enabled.",
     };
   }
 

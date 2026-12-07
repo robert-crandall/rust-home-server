@@ -43,6 +43,7 @@ describe("Home App SPA foundation", () => {
   let uploadsEnabled: boolean;
   let pushVapidEnabled: boolean;
   let pushVapidPublicKey: string | null;
+  let failPushVapid: boolean;
   let pushSubscriptions: Array<{ endpoint: string; createdAt: string }>;
   let pushTestCalls: number;
   let simulateEdgeRedirect: boolean;
@@ -88,6 +89,7 @@ describe("Home App SPA foundation", () => {
     uploadsEnabled = false;
     pushVapidEnabled = false;
     pushVapidPublicKey = null;
+    failPushVapid = false;
     pushSubscriptions = [];
     pushTestCalls = 0;
     simulateEdgeRedirect = false;
@@ -285,6 +287,9 @@ describe("Home App SPA foundation", () => {
       }
 
       if (url.pathname === "/api/push/vapid-public-key" && method === "GET") {
+        if (failPushVapid) {
+          throw new TypeError("Failed to fetch");
+        }
         return jsonResponse({
           enabled: pushVapidEnabled,
           publicKey: pushVapidEnabled ? pushVapidPublicKey : null,
@@ -2214,9 +2219,9 @@ describe("Home App SPA foundation", () => {
           (btn) => btn.textContent?.trim() === "Enable notifications",
         );
         expect(enableBtn).toBeDefined();
+        expect(enableBtn!.disabled).toBe(false);
       });
-      // Allow pre-warmed active registration to settle before the tap.
-      await new Promise((r) => setTimeout(r, 10));
+      // Click immediately with no artificial delay: pre-warmed active registration is already ready.
       enableBtn!.click();
 
       await waitFor(() => {
@@ -2228,6 +2233,15 @@ describe("Home App SPA foundation", () => {
       expect(pushSubscriptions.map((s) => s.endpoint)).toEqual([
         "https://web.push.apple.com/settings-one-tap",
       ]);
+
+      // Transient network error on focus must NOT hide the Notifications card.
+      failPushVapid = true;
+      window.dispatchEvent(new Event("focus"));
+      await new Promise((r) => setTimeout(r, 20));
+      flushSync();
+      expect(host2.querySelector("#notifications-heading")).not.toBeNull();
+      expect(host2.textContent).toContain("Notifications are enabled on this device.");
+      failPushVapid = false;
 
       const testBtn = Array.from(host2.querySelectorAll("button")).find(
         (btn) => btn.textContent?.trim() === "Send test",
@@ -2250,7 +2264,103 @@ describe("Home App SPA foundation", () => {
         ).toBeDefined();
       });
       expect(pushSubscriptions).toEqual([]);
+      unmountApp();
       host2.remove();
+
+      // 3. Delayed SW activation holds Enable disabled as "Preparing..." until ready,
+      //    and a concurrent sign-out invalidates an in-flight push subscription.
+      let resolveReady!: (reg: typeof registration) => void;
+      let swActive = false;
+      let resolveSubscribe!: (sub: NonNullable<typeof currentSub>) => void;
+      const lateUnsub = vi.fn(async () => {
+        currentSub = null;
+        return true;
+      });
+      const delayedReg = {
+        get active() {
+          return swActive ? {} : null;
+        },
+        pushManager: {
+          getSubscription: vi.fn(async () => currentSub),
+          subscribe: vi.fn(
+            () =>
+              new Promise<NonNullable<typeof currentSub>>((resolve) => {
+                resolveSubscribe = resolve;
+              }),
+          ),
+        },
+      };
+      perm = "default";
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: {
+          getRegistration: vi.fn(async () => delayedReg),
+          ready: new Promise((resolve) => {
+            resolveReady = resolve as typeof resolveReady;
+          }),
+        },
+      });
+
+      const host3 = document.createElement("div");
+      document.body.appendChild(host3);
+      app = mount(App, { target: host3 });
+      await waitFor(() => {
+        expect(
+          host3.querySelector('button[aria-label="Account settings for Push User"]'),
+        ).not.toBeNull();
+      });
+      (
+        host3.querySelector(
+          'button[aria-label="Account settings for Push User"]',
+        ) as HTMLButtonElement
+      ).click();
+
+      await waitFor(() => {
+        const prepBtn = Array.from(host3.querySelectorAll("button")).find(
+          (btn) => btn.textContent?.trim() === "Preparing...",
+        );
+        expect(prepBtn).toBeDefined();
+        expect(prepBtn!.disabled).toBe(true);
+      });
+
+      swActive = true;
+      resolveReady(delayedReg as unknown as typeof registration);
+      let readyEnableBtn: HTMLButtonElement | undefined;
+      await waitFor(() => {
+        readyEnableBtn = Array.from(host3.querySelectorAll("button")).find(
+          (btn) => btn.textContent?.trim() === "Enable notifications",
+        );
+        expect(readyEnableBtn).toBeDefined();
+        expect(readyEnableBtn!.disabled).toBe(false);
+      });
+
+      // Start enabling, then click Sign out while pushManager.subscribe() is still pending.
+      readyEnableBtn!.click();
+      flushSync();
+      const signOutBtn = Array.from(host3.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Sign out",
+      )!;
+      signOutBtn.click();
+
+      await waitFor(() => {
+        expect(host3.querySelector("h1")?.textContent).toBe("Sign in");
+      });
+
+      currentSub = {
+        endpoint: "https://web.push.apple.com/late-after-logout",
+        options: { applicationServerKey: null },
+        toJSON: () => ({
+          endpoint: "https://web.push.apple.com/late-after-logout",
+          keys: { p256dh: "BLateKey", auth: "LateAuth" },
+        }),
+        unsubscribe: lateUnsub,
+      };
+      resolveSubscribe(currentSub);
+      await waitFor(() => {
+        expect(lateUnsub).toHaveBeenCalledTimes(1);
+      });
+      expect(pushSubscriptions).toEqual([]);
+      host3.remove();
     } finally {
       if (originalSw) {
         Object.defineProperty(navigator, "serviceWorker", originalSw);
