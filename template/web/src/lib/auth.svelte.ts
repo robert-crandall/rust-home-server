@@ -168,6 +168,7 @@ export function createAuthStore(): ManagedAuthStore {
   let sessionEpoch = 0;
   let verifiedSeq = 0;
   let activeProfileMutationEpoch: number | null = null;
+  let logoutInFlight: Promise<{ error?: string }> | null = null;
   let pushCleanupPending = initialSnapshot !== null;
   let authChannel: BroadcastChannel | null = null;
 
@@ -531,8 +532,8 @@ export function createAuthStore(): ManagedAuthStore {
     return {};
   }
 
-  async function logout(): Promise<{ error?: string }> {
-    setLoggingOut(true);
+  async function performLogout(): Promise<{ error?: string }> {
+    let postLogoutEpoch: number | null = null;
     try {
       const signingOutUserId = currentUser?.id ?? null;
       // Remove this device's push subscription row while the session is still
@@ -579,6 +580,7 @@ export function createAuthStore(): ManagedAuthStore {
       }
       authGeneration += 1;
       advanceSessionEpoch();
+      postLogoutEpoch = sessionEpoch;
       clearAuthSnapshot();
       if (signingOutUserId) {
         await deleteUserOfflineDatabase(signingOutUserId);
@@ -609,23 +611,31 @@ export function createAuthStore(): ManagedAuthStore {
         }
         return {};
       }
-      try {
-        const appRes = await api.GET("/api/app");
-        if (appRes.data) {
-          applyAppFlags(
-            appRes.data.registrationOpen,
-            appRes.data.cloudflareAccessEnabled,
-            Boolean(appRes.data.forwardAuthEnabled),
-            Boolean(appRes.data.uploadsEnabled),
-          );
-        }
-      } catch {
-        // Optional post-logout bootstrap refresh.
-      }
-      return {};
     } finally {
+      logoutInFlight = null;
       setLoggingOut(false);
     }
+    try {
+      const appRes = await api.GET("/api/app");
+      if (appRes.data && sessionEpoch === postLogoutEpoch) {
+        applyAppFlags(
+          appRes.data.registrationOpen,
+          appRes.data.cloudflareAccessEnabled,
+          Boolean(appRes.data.forwardAuthEnabled),
+          Boolean(appRes.data.uploadsEnabled),
+        );
+      }
+    } catch {
+      // Optional post-logout bootstrap refresh.
+    }
+    return {};
+  }
+
+  function logout(): Promise<{ error?: string }> {
+    if (logoutInFlight) return logoutInFlight;
+    setLoggingOut(true);
+    logoutInFlight = performLogout();
+    return logoutInFlight;
   }
 
   return {

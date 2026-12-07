@@ -137,12 +137,7 @@
     const capability = getPushCapability();
     pushCapability = capability;
 
-    const [vapid, reg] = await Promise.all([
-      getVapidPublicKey(),
-      capability.supported
-        ? navigator.serviceWorker.getRegistration().catch(() => undefined)
-        : Promise.resolve(undefined),
-    ]);
+    const vapid = await getVapidPublicKey();
     if (!mounted || seq !== pushLoadSeq || pushBusy || auth.loggingOut()) return;
     // Preserve the previously known state on transient/offline fetch errors so
     // the Notifications card (and its offline hint) stays visible.
@@ -154,24 +149,22 @@
       return;
     }
 
-    if (capability.supported) {
-      if (reg?.active) {
-        activeRegistration = reg as unknown as PushRegistrationLike;
-      } else if (!pushWarmingSw) {
-        activeRegistration = null;
-        warmActiveRegistration();
-      }
-    }
-
     pushServerEnabled = true;
     vapidPublicKey = vapid.publicKey;
+
+    if (capability.supported && !activeRegistration?.active && !pushWarmingSw) {
+      activeRegistration = null;
+      warmActiveRegistration();
+    }
 
     if (!capability.supported || capability.permission !== "granted") {
       pushSubscribed = false;
       return;
     }
 
-    const status = await isDeviceSubscribedOnServer();
+    const status = await isDeviceSubscribedOnServer({
+      vapidPublicKey: vapid.publicKey,
+    });
     if (!mounted || seq !== pushLoadSeq || pushBusy || auth.loggingOut()) return;
     if (!status.error) {
       pushSubscribed = status.subscribed;
@@ -181,6 +174,7 @@
   async function handleEnablePush() {
     if (pushBusy || pushWarmingSw || auth.loggingOut() || !offline.online()) return;
     const initiatingUserId = user.id;
+    ++pushLoadSeq;
     pushBusy = true;
     pushError = null;
     try {
@@ -198,6 +192,11 @@
       }
       pushSubscribed = true;
       toast.showToast("Notifications enabled on this device");
+    } catch {
+      if (mounted) {
+        pushCapability = getPushCapability();
+        pushError = "Could not enable notifications.";
+      }
     } finally {
       if (mounted) {
         pushBusy = false;
@@ -207,6 +206,7 @@
 
   async function handleDisablePush() {
     if (pushBusy || auth.loggingOut() || !offline.online()) return;
+    ++pushLoadSeq;
     pushBusy = true;
     pushError = null;
     try {
@@ -240,6 +240,7 @@
     } finally {
       if (mounted) {
         pushBusy = false;
+        void refreshPushState();
       }
     }
   }
@@ -301,7 +302,7 @@
     headingEl?.focus();
     void loadTokens();
     void refreshPushState();
-    const onFocus = () => {
+    const onRefreshPush = () => {
       void refreshPushState();
     };
     const onVisibility = () => {
@@ -309,13 +310,15 @@
         void refreshPushState();
       }
     };
-    window.addEventListener("focus", onFocus);
+    window.addEventListener("focus", onRefreshPush);
+    window.addEventListener("online", onRefreshPush);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       mounted = false;
       ++tokenLoadSeq;
       ++pushLoadSeq;
-      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("focus", onRefreshPush);
+      window.removeEventListener("online", onRefreshPush);
       document.removeEventListener("visibilitychange", onVisibility);
     };
   });

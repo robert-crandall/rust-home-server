@@ -223,8 +223,19 @@ export async function waitForActiveRegistration(
   const pollIntervalMs = deps.pollIntervalMs ?? SW_POLL_INTERVAL_MS;
   const deadline = Date.now() + timeoutMs;
 
-  const first = await deps.getRegistration().catch(() => undefined);
+  const getBoundedRegistration = async (): Promise<
+    ServiceWorkerRegistration | undefined
+  > => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return undefined;
+    return withTimeout(deps.getRegistration(), remaining).catch(() => undefined);
+  };
+
+  const first = await getBoundedRegistration();
   if (first?.active) return first;
+  if (deadline - Date.now() <= 0) {
+    throw new Error("Service Worker did not become active in time");
+  }
 
   let readyReg: ServiceWorkerRegistration | undefined;
   if (deps.register && (!first || (!first.installing && !first.waiting))) {
@@ -249,7 +260,8 @@ export async function waitForActiveRegistration(
       throw new Error("Service Worker did not become active in time");
     }
     await delay(Math.min(pollIntervalMs, remaining));
-    const reg = await deps.getRegistration().catch(() => undefined);
+    if (readyReg) return readyReg;
+    const reg = await getBoundedRegistration();
     if (reg?.active) return reg;
   }
 }
@@ -408,6 +420,18 @@ export async function isDeviceSubscribedOnServer(
     return { subscribed: false, endpoint: null };
   }
 
+  const expectedKey = deps.vapidPublicKey?.trim() || null;
+  if (expectedKey && local.applicationServerKey) {
+    try {
+      const expectedBytes = urlBase64ToUint8Array(expectedKey);
+      if (!arrayBuffersEqual(local.applicationServerKey, expectedBytes)) {
+        return { subscribed: false, endpoint: local.endpoint };
+      }
+    } catch {
+      return { subscribed: false, endpoint: local.endpoint };
+    }
+  }
+
   const server = await listSubs();
   if (server.error || !server.subscriptions) {
     return { subscribed: false, endpoint: local.endpoint, error: server.error };
@@ -547,7 +571,15 @@ export async function subscribeToPush(
       };
     }
 
-    rawSub = await reg.pushManager.getSubscription();
+    try {
+      rawSub = await reg.pushManager.getSubscription();
+    } catch {
+      return {
+        ok: false,
+        permission,
+        error: "Could not inspect browser push subscription.",
+      };
+    }
 
     if (
       rawSub &&

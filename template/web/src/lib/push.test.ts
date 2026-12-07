@@ -192,6 +192,32 @@ describe("push helpers", () => {
       subscribed: false,
       endpoint: "https://push.example.com/sub/device",
     });
+
+    const rotatedSub = makeFakeSub({
+      endpoint: "https://push.example.com/sub/rotated",
+      applicationServerKey: urlBase64ToUint8Array("AAAA").buffer,
+    });
+    const rotated = await isDeviceSubscribedOnServer({
+      vapidPublicKey: "BBBB",
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => rotatedSub,
+          subscribe: vi.fn(),
+        },
+      }),
+      listSubscriptions: async () => ({
+        subscriptions: [
+          {
+            endpoint: "https://push.example.com/sub/rotated",
+            createdAt: "2026-12-05T00:00:00Z",
+          },
+        ],
+      }),
+    });
+    expect(rotated).toEqual({
+      subscribed: false,
+      endpoint: "https://push.example.com/sub/rotated",
+    });
   });
 
   it("unsubscribes server row before local browser teardown and sends test notifications", async () => {
@@ -378,6 +404,25 @@ describe("push helpers", () => {
     });
     expect(subReject.ok).toBe(false);
     expect(subReject.error).toMatch(/Could not subscribe/);
+
+    const getSubReject = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "granted",
+      getVapidKey: async () => ({ enabled: true, publicKey: "BBBB" }),
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => {
+            throw new Error("push manager error");
+          },
+          subscribe: vi.fn(),
+        },
+      }),
+    });
+    expect(getSubReject).toEqual({
+      ok: false,
+      permission: "granted",
+      error: "Could not inspect browser push subscription.",
+    });
 
     // Preserves subscription already owned by new user; invalidates foreign subscription.
     const ownedUnsub = vi.fn(async () => true);
@@ -575,7 +620,7 @@ describe("push helpers", () => {
     const subscribe = vi.fn(async () => createdSub);
     const postSubscribe = vi.fn(async () => ({ ok: true }));
 
-    const result = await subscribeToPush({
+    const resultPromise = subscribeToPush({
       isSupported: () => true,
       getPermission: () => "default",
       requestPermission,
@@ -591,13 +636,15 @@ describe("push helpers", () => {
       postSubscribe,
       expectedUserId: "user-1",
     });
+    // Must invoke pushManager.subscribe() synchronously before any await so WebKit preserves user activation.
+    expect(subscribe).toHaveBeenCalledTimes(1);
 
+    const result = await resultPromise;
     expect(result).toEqual({
       ok: true,
       endpoint: "https://web.push.apple.com/one-tap",
       permission: "granted",
     });
-    expect(subscribe).toHaveBeenCalledTimes(1);
     expect(requestPermission).not.toHaveBeenCalled();
     expect(getVapidKey).not.toHaveBeenCalled();
     expect(postSubscribe).toHaveBeenCalledWith(
@@ -736,6 +783,33 @@ describe("push helpers", () => {
         register: stalledRegister,
         timeoutMs: 35,
         pollIntervalMs: 10,
+      }),
+    ).rejects.toThrow(/did not become active/);
+
+    const skippedOnStalledFirst = vi.fn(async () => fakeReg(true));
+    await expect(
+      waitForActiveRegistration({
+        getRegistration: () => new Promise<ServiceWorkerRegistration | undefined>(() => {}),
+        ready: neverReady,
+        register: skippedOnStalledFirst,
+        timeoutMs: 35,
+        pollIntervalMs: 10,
+      }),
+    ).rejects.toThrow(/did not become active/);
+    expect(skippedOnStalledFirst).not.toHaveBeenCalled();
+
+    let lookupCalls = 0;
+    await expect(
+      waitForActiveRegistration({
+        getRegistration: () => {
+          lookupCalls += 1;
+          return lookupCalls === 1
+            ? Promise.resolve(undefined)
+            : new Promise<ServiceWorkerRegistration | undefined>(() => {});
+        },
+        ready: neverReady,
+        timeoutMs: 35,
+        pollIntervalMs: 5,
       }),
     ).rejects.toThrow(/did not become active/);
   });
