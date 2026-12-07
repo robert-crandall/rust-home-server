@@ -27,9 +27,12 @@ export {
   type OutboxMethod,
 } from "./storage";
 export {
+  createOfflineStore,
   notifySwUpdateReady,
-  OfflineProvider,
   resetSwUpdateStateForTests,
+  setOfflineContext,
   useOffline,
+  type ManagedOfflineStore,
   type OfflineStore,
-} from "./store";
+  type OfflineStoreCallbacks,
+} from "./store.svelte";

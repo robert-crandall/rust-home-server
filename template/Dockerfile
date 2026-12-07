@@ -1,9 +1,9 @@
-# Homelab production image: one Rust binary with embedded Solid 2.0 SPA,
+# Homelab production image: one Rust binary with embedded Svelte 5 SPA,
 # running on nonroot distroless with no shell or package manager.
 
-# --- 1. Build the Solid 2.0 SPA ---
-# Use Debian slim (glibc) rather than Alpine (musl) because @solidjs/compiler
-# ships native Linux prebuilds for gnu targets only.
+# --- 1. Build the Svelte 5 SPA ---
+# Use Debian slim (glibc) rather than Alpine (musl) for consistent native
+# Vite/LightningCSS/Tailwind prebuilds.
 FROM --platform=$BUILDPLATFORM oven/bun:1.4-slim AS web-build
 WORKDIR /src/web
 

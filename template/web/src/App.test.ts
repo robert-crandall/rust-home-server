@@ -1,10 +1,10 @@
-import { render } from "@solidjs/web";
-import { flush } from "solid-js";
+import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import themeScript from "../public/theme.js?raw";
-import { App } from "./App";
+import App from "./App.svelte";
 import type { ApiToken, User } from "./lib/api/client";
-import { AuthProvider, useAuth } from "./lib/auth";
+import type { AuthStore } from "./lib/auth.svelte";
+import ProviderHarness from "./test/ProviderHarness.svelte";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -17,7 +17,7 @@ async function waitFor(assertion: () => void, timeoutMs = 1500): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown;
   while (Date.now() < deadline) {
-    flush();
+    flushSync();
     try {
       assertion();
       return;
@@ -32,7 +32,7 @@ async function waitFor(assertion: () => void, timeoutMs = 1500): Promise<void> {
 function setInputValue(input: HTMLInputElement, value: string) {
   input.value = value;
   input.dispatchEvent(new Event("input", { bubbles: true }));
-  flush();
+  flushSync();
 }
 
 describe("Home App SPA foundation", () => {
@@ -45,6 +45,7 @@ describe("Home App SPA foundation", () => {
   let logoutUrl: string | null;
   let tokens: ApiToken[];
   let tokenLoads: number;
+  let tokenCreateSeq: number;
   let failAppBootstrap: boolean;
   let failLoginNetwork: boolean;
   let failTokenLoad: boolean;
@@ -66,7 +67,14 @@ describe("Home App SPA foundation", () => {
         expectedUpdatedAt?: string | null;
       }) => Response | Promise<Response>)
     | null;
-  let dispose: (() => void) | undefined;
+  let app: Record<string, unknown> | undefined;
+
+  function unmountApp() {
+    if (app) {
+      unmount(app);
+      app = undefined;
+    }
+  }
 
   beforeEach(() => {
     currentUser = null;
@@ -78,6 +86,7 @@ describe("Home App SPA foundation", () => {
     logoutUrl = null;
     tokens = [];
     tokenLoads = 0;
+    tokenCreateSeq = 0;
     failAppBootstrap = false;
     failLoginNetwork = false;
     failTokenLoad = false;
@@ -235,12 +244,15 @@ describe("Home App SPA foundation", () => {
 
       if (url.pathname === "/api/tokens" && method === "POST") {
         const body = (await req.json()) as { name: string };
+        const suffix = String(99 + tokenCreateSeq).padStart(12, "0");
+        tokenCreateSeq += 1;
+        const id = `00000000-0000-0000-0000-${suffix}`;
         const created = {
-          id: "00000000-0000-0000-0000-000000000099",
+          id,
           name: body.name,
           last4: "a1b2",
           createdAt: "2026-04-20T00:00:00Z",
-          token: "pat_00000000-0000-0000-0000-000000000099_secret_a1b2",
+          token: `pat_${id}_secret_a1b2`,
         };
         tokens = [
           {
@@ -269,15 +281,14 @@ describe("Home App SPA foundation", () => {
   });
 
   afterEach(() => {
-    dispose?.();
-    dispose = undefined;
+    unmountApp();
     vi.restoreAllMocks();
   });
 
   it("registers an account and lands in the app shell", async () => {
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       expect(host.querySelector("h1")?.textContent).toBe("Sign in");
@@ -288,7 +299,7 @@ describe("Home App SPA foundation", () => {
     );
     expect(toggle).toBeDefined();
     toggle!.click();
-    flush();
+    flushSync();
 
     expect(host.querySelector("h1")?.textContent).toBe("Create account");
 
@@ -317,7 +328,7 @@ describe("Home App SPA foundation", () => {
   it("shows inline alert when sign-in credentials are rejected", async () => {
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       expect(host.querySelector("h1")?.textContent).toBe("Sign in");
@@ -338,7 +349,7 @@ describe("Home App SPA foundation", () => {
 
     await waitFor(() => {
       const alert = host.querySelector('[role="alert"]');
-      expect(alert?.textContent).toBe("invalid email or password");
+      expect(alert?.textContent?.trim()).toBe("invalid email or password");
     });
   });
 
@@ -354,7 +365,7 @@ describe("Home App SPA foundation", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       expect(host.querySelector("h1")?.textContent).toBe(
@@ -371,17 +382,17 @@ describe("Home App SPA foundation", () => {
     ) as HTMLSelectElement;
     themeSelect.value = "dark";
     themeSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
     expect(document.documentElement.dataset.theme).toBe("dark");
 
     themeSelect.value = "light";
     themeSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
     expect(document.documentElement.dataset.theme).toBe("light");
 
     themeSelect.value = "system";
     themeSelect.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
     expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
 
     const profileBtn = host.querySelector(
@@ -418,13 +429,13 @@ describe("Home App SPA foundation", () => {
     // Without navigator.clipboard (plain HTTP LAN), no dead Copy button renders.
     expect(
       Array.from(host.querySelectorAll("button")).find(
-        (btn) => btn.textContent === "Copy",
+        (btn) => btn.textContent?.trim() === "Copy",
       ),
     ).toBeUndefined();
 
     // Leaving and re-entering Settings restores focus and clears the shown-once secret.
     const backBtn = Array.from(host.querySelectorAll("button")).find(
-      (btn) => btn.textContent === "Back",
+      (btn) => btn.textContent?.trim() === "Back",
     );
     backBtn!.click();
     await waitFor(() => {
@@ -467,13 +478,13 @@ describe("Home App SPA foundation", () => {
       await waitFor(() => {
         expect(
           Array.from(host.querySelectorAll("button")).find(
-            (btn) => btn.textContent === "Copy",
+            (btn) => btn.textContent?.trim() === "Copy",
           ),
         ).toBeDefined();
       });
 
       const copyBtn = Array.from(host.querySelectorAll("button")).find(
-        (btn) => btn.textContent === "Copy",
+        (btn) => btn.textContent?.trim() === "Copy",
       )!;
       copyBtn.click();
       await waitFor(() => {
@@ -484,7 +495,7 @@ describe("Home App SPA foundation", () => {
 
       copyBtn.click();
       await waitFor(() => {
-        expect(copyBtn.textContent).toBe("Copied");
+        expect(copyBtn.textContent?.trim()).toBe("Copied");
       });
     } finally {
       Object.defineProperty(navigator, "clipboard", {
@@ -494,7 +505,7 @@ describe("Home App SPA foundation", () => {
     }
 
     const revokeBtns = Array.from(host.querySelectorAll("button")).filter(
-      (btn) => btn.textContent === "Revoke",
+      (btn) => btn.textContent?.trim() === "Revoke",
     );
     for (const btn of revokeBtns) {
       btn.click();
@@ -514,7 +525,7 @@ describe("Home App SPA foundation", () => {
     expect(host.querySelector(".toast")).toBeNull();
 
     const signOutBtn = Array.from(host.querySelectorAll("button")).find(
-      (btn) => btn.textContent === "Sign out",
+      (btn) => btn.textContent?.trim() === "Sign out",
     );
     signOutBtn!.click();
 
@@ -531,7 +542,7 @@ describe("Home App SPA foundation", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       expect(host.querySelector("h1")?.textContent).toBe("Sign in");
@@ -585,7 +596,7 @@ describe("Home App SPA foundation", () => {
     failTokenLoad = false;
     const refreshBtn = () =>
       Array.from(host.querySelectorAll("button")).find(
-        (btn) => btn.textContent === "Refresh",
+        (btn) => btn.textContent?.trim() === "Refresh",
       )!;
     refreshBtn().click();
     await waitFor(() => {
@@ -614,7 +625,7 @@ describe("Home App SPA foundation", () => {
     });
 
     const signOutBtn = Array.from(host.querySelectorAll("button")).find(
-      (btn) => btn.textContent === "Sign out",
+      (btn) => btn.textContent?.trim() === "Sign out",
     );
     signOutBtn!.click();
 
@@ -645,7 +656,7 @@ describe("Home App SPA foundation", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       expect(host.querySelector("h1")?.textContent).toBe(
@@ -664,7 +675,7 @@ describe("Home App SPA foundation", () => {
 
     const refreshBtn = () =>
       Array.from(host.querySelectorAll("button")).find(
-        (btn) => btn.textContent === "Refresh",
+        (btn) => btn.textContent?.trim() === "Refresh",
       )!;
 
     // Start a slow refresh, then revoke before that stale GET resolves.
@@ -675,7 +686,7 @@ describe("Home App SPA foundation", () => {
     pendingTokenLoad = null;
 
     const revokeBtn = Array.from(host.querySelectorAll("button")).find(
-      (btn) => btn.textContent === "Revoke",
+      (btn) => btn.textContent?.trim() === "Revoke",
     );
     revokeBtn!.click();
     await waitFor(() => {
@@ -684,7 +695,7 @@ describe("Home App SPA foundation", () => {
 
     resolveStaleGet(jsonResponse([initialToken]));
     await new Promise((resolve) => setTimeout(resolve, 30));
-    flush();
+    flushSync();
     expect(host.querySelector(".token-name")).toBeNull();
 
     // Seed another old token, hold the post-mint GET open, and revoke the old
@@ -728,7 +739,7 @@ describe("Home App SPA foundation", () => {
 
     resolvePostMintGet(jsonResponse(tokens));
     await new Promise((resolve) => setTimeout(resolve, 30));
-    flush();
+    flushSync();
     expect(
       Array.from(host.querySelectorAll(".token-name")).map((el) => el.textContent),
     ).toEqual(["fresh-token"]);
@@ -739,16 +750,16 @@ describe("Home App SPA foundation", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       const link = host.querySelector(
         'a[href="/cdn-cgi/access/login"]',
       ) as HTMLAnchorElement | null;
-      expect(link?.textContent).toBe("Sign in with Cloudflare Access");
+      expect(link?.textContent?.trim()).toBe("Sign in with Cloudflare Access");
     });
 
-    dispose();
+    unmountApp();
     host.remove();
 
     currentUser = {
@@ -770,14 +781,14 @@ describe("Home App SPA foundation", () => {
     try {
       const host2 = document.createElement("div");
       document.body.appendChild(host2);
-      dispose = render(() => <App />, host2);
+      app = mount(App, { target: host2 });
 
       await waitFor(() => {
         expect(host2.textContent).toContain("Signed in as cf");
       });
 
       const signOutBtn = Array.from(host2.querySelectorAll("button")).find(
-        (btn) => btn.textContent === "Sign out",
+        (btn) => btn.textContent?.trim() === "Sign out",
       );
       signOutBtn!.click();
 
@@ -798,15 +809,15 @@ describe("Home App SPA foundation", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       const link = host.querySelector('a[href="/api/auth/reauth"]') as HTMLAnchorElement | null;
-      expect(link?.textContent).toBe("Sign in with Google");
+      expect(link?.textContent?.trim()).toBe("Sign in with Google");
       expect(host.querySelector("form")).toBeNull();
     });
 
-    dispose();
+    unmountApp();
     host.remove();
 
     currentUser = {
@@ -828,14 +839,14 @@ describe("Home App SPA foundation", () => {
     try {
       const host2 = document.createElement("div");
       document.body.appendChild(host2);
-      dispose = render(() => <App />, host2);
+      app = mount(App, { target: host2 });
 
       await waitFor(() => {
         expect(host2.textContent).toContain("Signed in as lan");
       });
 
       const signOutBtn = Array.from(host2.querySelectorAll("button")).find(
-        (btn) => btn.textContent === "Sign out",
+        (btn) => btn.textContent?.trim() === "Sign out",
       );
       signOutBtn!.click();
 
@@ -859,11 +870,11 @@ describe("Home App SPA foundation", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       const link = host.querySelector('a[href="/api/auth/reauth"]') as HTMLAnchorElement | null;
-      expect(link?.textContent).toBe("Sign in again");
+      expect(link?.textContent?.trim()).toBe("Sign in again");
       expect(host.textContent).not.toContain("Cloudflare Access");
       expect(host.querySelector("form")).toBeNull();
     });
@@ -882,7 +893,7 @@ describe("Home App SPA foundation", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       const img = host.querySelector(".user-avatar") as HTMLImageElement | null;
@@ -898,10 +909,10 @@ describe("Home App SPA foundation", () => {
     img.dispatchEvent(new Event("error"));
     await waitFor(() => {
       expect(host.querySelector(".user-avatar")).toBeNull();
-      expect(host.querySelector(".user-avatar-fallback")?.textContent).toBe("AS");
+      expect(host.querySelector(".user-avatar-fallback")?.textContent?.trim()).toBe("AS");
     });
 
-    dispose();
+    unmountApp();
     host.remove();
 
     currentUser = {
@@ -916,11 +927,11 @@ describe("Home App SPA foundation", () => {
 
     const host2 = document.createElement("div");
     document.body.appendChild(host2);
-    dispose = render(() => <App />, host2);
+    app = mount(App, { target: host2 });
 
     await waitFor(() => {
       expect(host2.querySelector(".user-avatar")).toBeNull();
-      expect(host2.querySelector(".user-avatar-fallback")?.textContent).toBe("AR");
+      expect(host2.querySelector(".user-avatar-fallback")?.textContent?.trim()).toBe("AR");
     });
   });
 
@@ -944,7 +955,7 @@ describe("Home App SPA foundation", () => {
     try {
       const host = document.createElement("div");
       document.body.appendChild(host);
-      dispose = render(() => <App />, host);
+      app = mount(App, { target: host });
 
       await waitFor(() => {
         expect(host.querySelector("h1")?.textContent).toBe("Sign in");
@@ -963,8 +974,7 @@ describe("Home App SPA foundation", () => {
       expect(startFine.defaultPrevented).toBe(false);
 
       coarse = true;
-      dispose();
-      dispose = undefined;
+      unmountApp();
       host.remove();
 
       const startAfterUnmount = new Event("gesturestart", { cancelable: true });
@@ -1052,13 +1062,15 @@ describe("Home App SPA foundation", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       expect(host.querySelector('button[aria-label="Account settings for TZ User"]')).not.toBeNull();
     });
 
-    (host.querySelector('button[aria-label="Account settings for TZ User"]') as HTMLButtonElement).click();
+    (
+      host.querySelector('button[aria-label="Account settings for TZ User"]') as HTMLButtonElement
+    ).click();
 
     let select!: HTMLSelectElement;
     await waitFor(() => {
@@ -1070,7 +1082,7 @@ describe("Home App SPA foundation", () => {
     // 1. Change timezone -> PATCH /api/auth/me + localStorage snapshot + Undo toast
     select.value = "America/Los_Angeles";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
 
     await waitFor(() => {
       expect(select.value).toBe("America/Los_Angeles");
@@ -1105,7 +1117,7 @@ describe("Home App SPA foundation", () => {
     patchMeHandler = () => jsonResponse({ error: "unknown IANA timezone" }, 400);
     select.value = "Europe/Paris";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
 
     await waitFor(() => {
       expect(host.textContent).toContain("unknown IANA timezone");
@@ -1116,7 +1128,7 @@ describe("Home App SPA foundation", () => {
     patchMeHandler = null;
     select.value = "Europe/Paris";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
 
     await waitFor(() => {
       expect(select.value).toBe("Europe/Paris");
@@ -1149,7 +1161,7 @@ describe("Home App SPA foundation", () => {
     };
     select.value = "America/Chicago";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
 
     await waitFor(() => {
       expect(select.value).toBe("Asia/Tokyo");
@@ -1169,12 +1181,16 @@ describe("Home App SPA foundation", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
-      expect(host.querySelector('button[aria-label="Account settings for Race User"]')).not.toBeNull();
+      expect(
+        host.querySelector('button[aria-label="Account settings for Race User"]'),
+      ).not.toBeNull();
     });
-    (host.querySelector('button[aria-label="Account settings for Race User"]') as HTMLButtonElement).click();
+    (
+      host.querySelector('button[aria-label="Account settings for Race User"]') as HTMLButtonElement
+    ).click();
 
     let select!: HTMLSelectElement;
     await waitFor(() => {
@@ -1193,7 +1209,7 @@ describe("Home App SPA foundation", () => {
 
     select.value = "Europe/Berlin";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
     await waitFor(() => {
       expect(select.value).toBe("Europe/Berlin");
     });
@@ -1201,7 +1217,7 @@ describe("Home App SPA foundation", () => {
     pendingGetMe!(jsonResponse(staleBootstrapUser));
     pendingGetMe = null;
     await new Promise((r) => setTimeout(r, 25));
-    flush();
+    flushSync();
     expect(select.value).toBe("Europe/Berlin");
     const snapAfterBootstrap = JSON.parse(
       localStorage.getItem("home-app:auth:v1") ?? "{}",
@@ -1218,7 +1234,7 @@ describe("Home App SPA foundation", () => {
 
     select.value = "Asia/Tokyo";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
     expect(select.disabled).toBe(true);
 
     const signOutBtn = Array.from(host.querySelectorAll("button")).find(
@@ -1241,7 +1257,7 @@ describe("Home App SPA foundation", () => {
       }),
     );
     await new Promise((r) => setTimeout(r, 30));
-    flush();
+    flushSync();
     expect(host.querySelector("h1")?.textContent).toBe("Sign in");
     expect(localStorage.getItem("home-app:auth:v1")).toBeNull();
   });
@@ -1274,12 +1290,18 @@ describe("Home App SPA foundation", () => {
 
       const host = document.createElement("div");
       document.body.appendChild(host);
-      dispose = render(() => <App />, host);
+      app = mount(App, { target: host });
 
       await waitFor(() => {
-        expect(host.querySelector('button[aria-label="Account settings for Browser User"]')).not.toBeNull();
+        expect(
+          host.querySelector('button[aria-label="Account settings for Browser User"]'),
+        ).not.toBeNull();
       });
-      (host.querySelector('button[aria-label="Account settings for Browser User"]') as HTMLButtonElement).click();
+      (
+        host.querySelector(
+          'button[aria-label="Account settings for Browser User"]',
+        ) as HTMLButtonElement
+      ).click();
 
       let useBrowserBtn: HTMLButtonElement | undefined;
       await waitFor(() => {
@@ -1333,13 +1355,17 @@ describe("Home App SPA foundation", () => {
     holdNextGetMe = true;
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       expect(pendingGetMe).not.toBeNull();
-      expect(host.querySelector('button[aria-label="Account settings for Sync User"]')).not.toBeNull();
+      expect(
+        host.querySelector('button[aria-label="Account settings for Sync User"]'),
+      ).not.toBeNull();
     });
-    (host.querySelector('button[aria-label="Account settings for Sync User"]') as HTMLButtonElement).click();
+    (
+      host.querySelector('button[aria-label="Account settings for Sync User"]') as HTMLButtonElement
+    ).click();
 
     let select!: HTMLSelectElement;
     await waitFor(() => {
@@ -1356,7 +1382,7 @@ describe("Home App SPA foundation", () => {
         user: { ...baseUser, id: "00000000-0000-0000-0000-000000000099", timezone: "Asia/Tokyo" },
       });
       await new Promise((r) => setTimeout(r, 20));
-      flush();
+      flushSync();
       expect(select.value).toBe("UTC");
 
       // 2. Older microsecond broadcast (same millisecond) is ignored.
@@ -1365,7 +1391,7 @@ describe("Home App SPA foundation", () => {
         user: { ...baseUser, timezone: "Asia/Tokyo", updatedAt: "2026-04-20T00:00:00.000009Z" },
       });
       await new Promise((r) => setTimeout(r, 20));
-      flush();
+      flushSync();
       expect(select.value).toBe("UTC");
 
       // 3. Newer microsecond broadcast applies during pending bootstrap; releasing stale GET
@@ -1383,7 +1409,7 @@ describe("Home App SPA foundation", () => {
       pendingGetMe!(jsonResponse(baseUser));
       pendingGetMe = null;
       await new Promise((r) => setTimeout(r, 20));
-      flush();
+      flushSync();
       expect(select.value).toBe("Europe/Paris");
 
       // 4. Start a PATCH to America/Chicago (receipt T1), then receive a newer tab B broadcast (T2, Asia/Tokyo)
@@ -1396,7 +1422,7 @@ describe("Home App SPA foundation", () => {
 
       select.value = "America/Chicago";
       select.dispatchEvent(new Event("change", { bubbles: true }));
-      flush();
+      flushSync();
 
       const tabBUser: User = {
         ...baseUser,
@@ -1455,12 +1481,14 @@ describe("Home App SPA foundation", () => {
 
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       expect(host.querySelector('button[aria-label="Account settings for Alice"]')).not.toBeNull();
     });
-    (host.querySelector('button[aria-label="Account settings for Alice"]') as HTMLButtonElement).click();
+    (
+      host.querySelector('button[aria-label="Account settings for Alice"]') as HTMLButtonElement
+    ).click();
 
     let select!: HTMLSelectElement;
     await waitFor(() => {
@@ -1478,7 +1506,7 @@ describe("Home App SPA foundation", () => {
 
     select.value = "Europe/Berlin";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
     await waitFor(() => {
       expect(select.value).toBe("Europe/Berlin");
     });
@@ -1486,7 +1514,7 @@ describe("Home App SPA foundation", () => {
     pendingGetMe!(jsonResponse({ error: "authentication required" }, 401));
     pendingGetMe = null;
     await new Promise((r) => setTimeout(r, 25));
-    flush();
+    flushSync();
     expect(host.querySelector("h1")?.textContent).toBe("Settings");
     expect(select.value).toBe("Europe/Berlin");
 
@@ -1499,7 +1527,7 @@ describe("Home App SPA foundation", () => {
 
     select.value = "Asia/Tokyo";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
     await waitFor(() => {
       expect(select.value).toBe("Asia/Tokyo");
     });
@@ -1513,7 +1541,7 @@ describe("Home App SPA foundation", () => {
     } as unknown as Response);
     pendingGetMe = null;
     await new Promise((r) => setTimeout(r, 25));
-    flush();
+    flushSync();
     expect(host.querySelector('a[href="/api/auth/reauth"]')).toBeNull();
     expect(select.value).toBe("Asia/Tokyo");
 
@@ -1527,7 +1555,7 @@ describe("Home App SPA foundation", () => {
 
     select.value = "America/Denver";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
     expect(select.disabled).toBe(true);
 
     const signOutBtn = Array.from(host.querySelectorAll("button")).find(
@@ -1552,7 +1580,9 @@ describe("Home App SPA foundation", () => {
     await waitFor(() => {
       expect(host.querySelector('button[aria-label="Account settings for Alice"]')).not.toBeNull();
     });
-    (host.querySelector('button[aria-label="Account settings for Alice"]') as HTMLButtonElement).click();
+    (
+      host.querySelector('button[aria-label="Account settings for Alice"]') as HTMLButtonElement
+    ).click();
 
     await waitFor(() => {
       select = host.querySelector("#account-timezone") as HTMLSelectElement;
@@ -1568,13 +1598,13 @@ describe("Home App SPA foundation", () => {
       });
     select.value = "Europe/London";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
     expect(select.disabled).toBe(true);
 
     // Settling the old session's PATCH must not unlock the new session's in-flight PATCH.
     resolveOldPatch(jsonResponse({ error: "authentication required" }, 401));
     await new Promise((r) => setTimeout(r, 25));
-    flush();
+    flushSync();
     expect(select.disabled).toBe(true);
     expect(host.querySelector("h1")?.textContent).toBe("Settings");
 
@@ -1619,13 +1649,19 @@ describe("Home App SPA foundation", () => {
     holdNextGetMe = true;
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(() => <App />, host);
+    app = mount(App, { target: host });
 
     await waitFor(() => {
       expect(pendingGetMe).not.toBeNull();
-      expect(host.querySelector('button[aria-label="Account settings for Legacy User"]')).not.toBeNull();
+      expect(
+        host.querySelector('button[aria-label="Account settings for Legacy User"]'),
+      ).not.toBeNull();
     });
-    (host.querySelector('button[aria-label="Account settings for Legacy User"]') as HTMLButtonElement).click();
+    (
+      host.querySelector(
+        'button[aria-label="Account settings for Legacy User"]',
+      ) as HTMLButtonElement
+    ).click();
 
     let select!: HTMLSelectElement;
     await waitFor(() => {
@@ -1637,7 +1673,7 @@ describe("Home App SPA foundation", () => {
     // First save from unversioned snapshot omits expectedUpdatedAt and shows toast without Undo.
     select.value = "America/Chicago";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
 
     await waitFor(() => {
       expect(select.value).toBe("America/Chicago");
@@ -1651,13 +1687,15 @@ describe("Home App SPA foundation", () => {
     // Subsequent save now has server-issued updatedAt, sends expectedUpdatedAt, and offers Undo.
     select.value = "Europe/Paris";
     select.dispatchEvent(new Event("change", { bubbles: true }));
-    flush();
+    flushSync();
 
     await waitFor(() => {
       expect(select.value).toBe("Europe/Paris");
       expect(host.textContent).toContain("Timezone set to Europe/Paris");
       expect(
-        Array.from(host.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === "Undo"),
+        Array.from(host.querySelectorAll("button")).find(
+          (btn) => btn.textContent?.trim() === "Undo",
+        ),
       ).toBeDefined();
     });
     expect(patchMePayloads[1]).toEqual({
@@ -1688,25 +1726,20 @@ describe("Home App SPA foundation", () => {
       }),
     );
 
-    let authRef: ReturnType<typeof useAuth> | null = null;
-    function Probe() {
-      const auth = useAuth();
-      authRef = auth;
-      return <span data-uploads={String(auth.uploadsEnabled())} />;
-    }
-
+    let authRef: AuthStore | null = null;
     uploadsEnabled = true;
     failAppBootstrap = true;
     const host = document.createElement("div");
     document.body.appendChild(host);
-    dispose = render(
-      () => (
-        <AuthProvider>
-          <Probe />
-        </AuthProvider>
-      ),
-      host,
-    );
+    app = mount(ProviderHarness, {
+      target: host,
+      props: {
+        provider: "auth",
+        onAuth: (store: AuthStore) => {
+          authRef = store;
+        },
+      },
+    });
 
     await waitFor(() => {
       expect(host.querySelector('[data-uploads="false"]')).not.toBeNull();
@@ -1722,7 +1755,7 @@ describe("Home App SPA foundation", () => {
       uploadsEnabled?: boolean;
     };
     expect(saved.uploadsEnabled).toBe(true);
-    dispose();
+    unmountApp();
     host.remove();
 
     // Cold offline launch hydrates uploadsEnabled=true from the persisted snapshot, then flips
@@ -1730,14 +1763,15 @@ describe("Home App SPA foundation", () => {
     failAppBootstrap = true;
     const host2 = document.createElement("div");
     document.body.appendChild(host2);
-    dispose = render(
-      () => (
-        <AuthProvider>
-          <Probe />
-        </AuthProvider>
-      ),
-      host2,
-    );
+    app = mount(ProviderHarness, {
+      target: host2,
+      props: {
+        provider: "auth",
+        onAuth: (store: AuthStore) => {
+          authRef = store;
+        },
+      },
+    });
     await waitFor(() => {
       expect(host2.querySelector('[data-uploads="true"]')).not.toBeNull();
     });
@@ -1856,23 +1890,18 @@ describe("Home App SPA foundation", () => {
         updatedAt: "2026-01-01T00:00:00Z",
       };
 
-      let authRef: ReturnType<typeof useAuth> | null = null;
-      function Probe() {
-        const auth = useAuth();
-        authRef = auth;
-        return <span data-user={auth.user()?.id ?? "none"} />;
-      }
-
+      let authRef: AuthStore | null = null;
       const host = document.createElement("div");
       document.body.appendChild(host);
-      dispose = render(
-        () => (
-          <AuthProvider>
-            <Probe />
-          </AuthProvider>
-        ),
-        host,
-      );
+      app = mount(ProviderHarness, {
+        target: host,
+        props: {
+          provider: "auth",
+          onAuth: (store: AuthStore) => {
+            authRef = store;
+          },
+        },
+      });
       await waitFor(() => {
         expect(host.querySelector('[data-user="user-push-1"]')).not.toBeNull();
       });
@@ -1969,7 +1998,7 @@ describe("Home App SPA foundation", () => {
       expect(events[2]).toContain("redirect:/oauth2/sign_out");
 
       // 6. Hydrating from cached localStorage snapshot runs ownership cleanup on first same-user server verification.
-      dispose();
+      unmountApp();
       host.remove();
       events.length = 0;
       currentUser = {
@@ -1992,14 +2021,15 @@ describe("Home App SPA foundation", () => {
       );
       const hostHydrated = document.createElement("div");
       document.body.appendChild(hostHydrated);
-      dispose = render(
-        () => (
-          <AuthProvider>
-            <Probe />
-          </AuthProvider>
-        ),
-        hostHydrated,
-      );
+      app = mount(ProviderHarness, {
+        target: hostHydrated,
+        props: {
+          provider: "auth",
+          onAuth: (store: AuthStore) => {
+            authRef = store;
+          },
+        },
+      });
       await waitFor(() => {
         expect(events).toContain("local.unsubscribe");
       });

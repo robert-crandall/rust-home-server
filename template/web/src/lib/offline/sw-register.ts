@@ -1,4 +1,4 @@
-import { notifySwUpdateReady } from "./store";
+import { notifySwUpdateReady } from "./store.svelte";
 
 export function registerServiceWorker(options?: {
   force?: boolean;

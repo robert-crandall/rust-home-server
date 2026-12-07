@@ -1,11 +1,8 @@
-import { render } from "@solidjs/web";
-import { flush } from "solid-js";
+import { flushSync, mount, unmount } from "svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  ToastProvider,
-  useToast,
-  type ToastStore,
-} from "./UndoToast";
+import type { ToastStore } from "../lib/toast.svelte";
+import ContextReader from "../test/ContextReader.svelte";
+import ProviderHarness from "../test/ProviderHarness.svelte";
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void;
@@ -20,15 +17,17 @@ function createDeferred<T>() {
 async function flushMicrotasks() {
   await Promise.resolve();
   await Promise.resolve();
-  flush();
+  flushSync();
 }
 
 describe("UndoToast", () => {
-  let dispose: (() => void) | undefined;
+  let app: Record<string, unknown> | undefined;
 
   afterEach(() => {
-    dispose?.();
-    dispose = undefined;
+    if (app) {
+      unmount(app);
+      app = undefined;
+    }
     vi.useRealTimers();
   });
 
@@ -37,25 +36,24 @@ describe("UndoToast", () => {
     document.body.appendChild(host);
     let api!: ToastStore;
 
-    function Probe() {
-      api = useToast();
-      return null;
-    }
-
-    dispose = render(
-      () => (
-        <ToastProvider>
-          <Probe />
-        </ToastProvider>
-      ),
-      host,
-    );
-    flush();
+    app = mount(ProviderHarness, {
+      target: host,
+      props: {
+        provider: "toast",
+        onToast: (store: ToastStore) => {
+          api = store;
+        },
+      },
+    });
+    flushSync();
 
     return { host, api };
   }
 
-  function findButton(host: HTMLElement, textOrLabel: string): HTMLButtonElement | undefined {
+  function findButton(
+    host: HTMLElement,
+    textOrLabel: string,
+  ): HTMLButtonElement | undefined {
     return Array.from(host.querySelectorAll("button")).find(
       (btn) =>
         btn.textContent?.trim() === textOrLabel ||
@@ -73,23 +71,23 @@ describe("UndoToast", () => {
     expect(host.querySelector(".toast")).toBeNull();
 
     api.showToast("Saved settings");
-    flush();
+    flushSync();
     expect(liveRegion?.textContent).toBe("Saved settings");
     expect(host.querySelector(".toast")?.textContent).toContain("Saved settings");
     expect(findButton(host, "Undo")).toBeUndefined();
 
     const undo = vi.fn(async () => true);
     api.showToast("Archived item", undo);
-    flush();
+    flushSync();
     expect(liveRegion?.textContent).toBe("Archived item");
     expect(findButton(host, "Undo")).toBeDefined();
 
     vi.advanceTimersByTime(6499);
-    flush();
+    flushSync();
     expect(host.querySelector(".toast")).not.toBeNull();
 
     vi.advanceTimersByTime(1);
-    flush();
+    flushSync();
     expect(host.querySelector(".toast")).toBeNull();
     expect(liveRegion?.textContent).toBe("");
     expect(undo).not.toHaveBeenCalled();
@@ -101,7 +99,7 @@ describe("UndoToast", () => {
     const undo = vi.fn(async () => true);
 
     api.showToast("Archived item", undo);
-    flush();
+    flushSync();
 
     const toastCard = host.querySelector(".alert") as HTMLElement;
     const undoBtn = findButton(host, "Undo")!;
@@ -112,7 +110,7 @@ describe("UndoToast", () => {
     undoBtn.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
     toastCard.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
     vi.advanceTimersByTime(20_000);
-    flush();
+    flushSync();
     expect(findButton(host, "Undo")).toBeDefined();
 
     // Moving focus between buttons inside the toast stays paused.
@@ -120,7 +118,7 @@ describe("UndoToast", () => {
       new FocusEvent("focusout", { bubbles: true, relatedTarget: dismissBtn }),
     );
     vi.advanceTimersByTime(20_000);
-    flush();
+    flushSync();
     expect(findButton(host, "Undo")).toBeDefined();
 
     // Leaving focus while still hovered keeps toast paused.
@@ -128,23 +126,23 @@ describe("UndoToast", () => {
       new FocusEvent("focusout", { bubbles: true, relatedTarget: null }),
     );
     vi.advanceTimersByTime(20_000);
-    flush();
+    flushSync();
     expect(findButton(host, "Undo")).toBeDefined();
 
     // Leaving hover now resumes the 6500ms timer.
     toastCard.dispatchEvent(new MouseEvent("mouseleave", { bubbles: false }));
     vi.advanceTimersByTime(6499);
-    flush();
+    flushSync();
     expect(findButton(host, "Undo")).toBeDefined();
 
     vi.advanceTimersByTime(1);
-    flush();
+    flushSync();
     expect(host.querySelector(".toast")).toBeNull();
     expect(undo).not.toHaveBeenCalled();
 
     // Replacing an undoable toast while Undo is focused unpauses when Undo unmounts.
     api.showToast("Archived item", undo);
-    flush();
+    flushSync();
     const undoBtn2 = findButton(host, "Undo")!;
     undoBtn2.focus();
     undoBtn2.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
@@ -152,7 +150,7 @@ describe("UndoToast", () => {
     await flushMicrotasks();
 
     vi.advanceTimersByTime(6500);
-    flush();
+    flushSync();
     expect(host.querySelector(".toast")).toBeNull();
   });
 
@@ -162,15 +160,15 @@ describe("UndoToast", () => {
     const liveRegion = host.querySelector('[role="status"]');
 
     api.showToast("Deleted item");
-    flush();
+    flushSync();
     expect(liveRegion?.textContent).toBe("Deleted item");
 
     api.showToast("Deleted item");
-    flush();
+    flushSync();
     expect(liveRegion?.textContent).toBe("");
 
     vi.advanceTimersByTime(0);
-    flush();
+    flushSync();
     expect(liveRegion?.textContent).toBe("Deleted item");
   });
 
@@ -180,14 +178,14 @@ describe("UndoToast", () => {
     const undo = vi.fn(async () => true);
 
     api.showToast("Deleted item", undo);
-    flush();
+    flushSync();
 
     findButton(host, "Dismiss notification")!.click();
-    flush();
+    flushSync();
     expect(host.querySelector(".toast")).toBeNull();
 
     vi.advanceTimersByTime(10_000);
-    flush();
+    flushSync();
     expect(undo).not.toHaveBeenCalled();
   });
 
@@ -198,16 +196,16 @@ describe("UndoToast", () => {
     const secondUndo = vi.fn(async () => true);
 
     api.showToast("First action", firstUndo);
-    flush();
+    flushSync();
 
     vi.advanceTimersByTime(5000);
-    flush();
+    flushSync();
 
     api.showToast("Second action", secondUndo);
-    flush();
+    flushSync();
 
     vi.advanceTimersByTime(2000);
-    flush();
+    flushSync();
     expect(host.querySelector(".toast")?.textContent).toContain("Second action");
 
     findButton(host, "Undo")!.click();
@@ -225,12 +223,12 @@ describe("UndoToast", () => {
     const undo = vi.fn(() => deferred.promise);
 
     api.showToast("Completed task", undo);
-    flush();
+    flushSync();
 
     const undoBtn = findButton(host, "Undo")!;
     undoBtn.click();
     undoBtn.click();
-    flush();
+    flushSync();
 
     expect(host.querySelector(".toast")).toBeNull();
     expect(undo).toHaveBeenCalledTimes(1);
@@ -246,14 +244,14 @@ describe("UndoToast", () => {
     const slowUndo = createDeferred<boolean>();
 
     api.showToast("Deleted first item", () => slowUndo.promise);
-    flush();
+    flushSync();
 
     findButton(host, "Undo")!.click();
-    flush();
+    flushSync();
 
     const newerUndo = vi.fn(async () => false);
     api.showToast("Deleted second item", newerUndo);
-    flush();
+    flushSync();
 
     slowUndo.reject(new Error("Modified elsewhere (409)"));
     await flushMicrotasks();
@@ -267,7 +265,7 @@ describe("UndoToast", () => {
     expect(findButton(host, "Undo")).toBeDefined();
 
     findButton(host, "Dismiss undo error")!.click();
-    flush();
+    flushSync();
     expect(host.querySelector('[role="alert"]')).toBeNull();
     expect(findButton(host, "Undo")).toBeDefined();
 
@@ -286,18 +284,18 @@ describe("UndoToast", () => {
     const deferred = createDeferred<boolean>();
 
     api.showToast("Pending action", () => deferred.promise);
-    flush();
+    flushSync();
     expect(vi.getTimerCount()).toBe(1);
 
     findButton(host, "Undo")!.click();
-    flush();
+    flushSync();
 
     api.showToast("Second pending action");
-    flush();
+    flushSync();
     expect(vi.getTimerCount()).toBe(1);
 
-    dispose!();
-    dispose = undefined;
+    unmount(app!);
+    app = undefined;
     expect(vi.getTimerCount()).toBe(0);
 
     deferred.reject(new Error("network failed after logout"));
@@ -310,13 +308,11 @@ describe("UndoToast", () => {
     const host = document.createElement("div");
     document.body.appendChild(host);
 
-    function Orphan() {
-      useToast();
-      return null;
-    }
-
     expect(() => {
-      dispose = render(() => <Orphan />, host);
+      app = mount(ContextReader, {
+        target: host,
+        props: { kind: "toast" },
+      });
     }).toThrow();
   });
 });

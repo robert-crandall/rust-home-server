@@ -1,11 +1,4 @@
-import type { JSX } from "@solidjs/web";
-import {
-  createContext,
-  createSignal,
-  onSettled,
-  useContext,
-  type Accessor,
-} from "solid-js";
+import { getContext, setContext } from "svelte";
 import {
   api,
   isCloudflareAccessRedirect,
@@ -22,9 +15,11 @@ import {
   removeServerPushSubscription,
   restoreServerPushSubscription,
 } from "./push";
+import { createSignal, type Accessor } from "./reactive.svelte";
 
 const AUTH_SNAPSHOT_KEY = "home-app:auth:v1";
 const AUTH_CHANNEL_NAME = "home-app:auth";
+const AUTH_CONTEXT_KEY = Symbol("home-app:auth-context");
 
 interface AuthSnapshot {
   user: User;
@@ -135,9 +130,11 @@ export interface AuthStore {
   logout: () => Promise<{ error?: string }>;
 }
 
-const AuthContext = createContext<AuthStore>();
+export interface ManagedAuthStore extends AuthStore {
+  start: () => () => void;
+}
 
-export function AuthProvider(props: { children: JSX.Element }) {
+export function createAuthStore(): ManagedAuthStore {
   const initialSnapshot = readAuthSnapshot();
   const [ready, setReady] = createSignal(initialSnapshot !== null);
   const [verified, setVerified] = createSignal(false);
@@ -158,7 +155,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   const [cfAccessExpired, setCfAccessExpired] = createSignal(false);
   const [updatingProfile, setUpdatingProfile] = createSignal(false);
 
-  // Plain JS mirrors keep async logic independent of Solid 2.0 batched signal reads.
+  // Plain JS mirrors keep async logic free of reactive tracking in effects.
   let currentUser: User | null = initialSnapshot?.user ?? null;
   let currentRegistrationOpen = initialSnapshot?.registrationOpen ?? false;
   let currentCloudflareAccessEnabled =
@@ -348,7 +345,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
     setReady(true);
   }
 
-  onSettled(() => {
+  function start(): () => void {
     if (typeof BroadcastChannel !== "undefined") {
       try {
         authChannel = new BroadcastChannel(AUTH_CHANNEL_NAME);
@@ -408,7 +405,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
       authChannel?.close();
       authChannel = null;
     };
-  });
+  }
 
   async function updateProfile(
     input: UpdateMeRequest,
@@ -623,7 +620,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
     return {};
   }
 
-  const store: AuthStore = {
+  return {
     ready,
     verified,
     user,
@@ -640,13 +637,16 @@ export function AuthProvider(props: { children: JSX.Element }) {
     login,
     register,
     logout,
+    start,
   };
+}
 
-  return <AuthContext value={store}>{props.children}</AuthContext>;
+export function setAuthContext(store: AuthStore): void {
+  setContext(AUTH_CONTEXT_KEY, store);
 }
 
 export function useAuth(): AuthStore {
-  const store = useContext(AuthContext);
+  const store = getContext<AuthStore | undefined>(AUTH_CONTEXT_KEY);
   if (!store) {
     throw new Error("useAuth must be used inside <AuthProvider>");
   }

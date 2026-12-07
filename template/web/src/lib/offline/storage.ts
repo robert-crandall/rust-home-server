@@ -58,7 +58,7 @@ const STORE_OUTBOX = "outbox";
 const IDB_OPEN_TIMEOUT_MS = 2500;
 
 /**
- * Strips reactive proxies (e.g. Solid stores) and preserves verbatim strings
+ * Strips reactive proxies (e.g. Svelte `$state` proxies) and preserves verbatim strings
  * like PostgreSQL microsecond timestamps before persisting to IndexedDB.
  */
 export function cloneSerializable<T>(value: T): T {

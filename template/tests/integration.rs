@@ -965,7 +965,7 @@ async fn binaries_spa_healthcheck_and_mcp_stdio_end_to_end() {
         "home-app binary did not become healthy on {base_url}"
     );
 
-    // 1. Embedded Solid 2.0 SPA assets + client-side route fallback + API 404 boundary
+    // 1. Embedded Svelte 5 SPA assets + client-side route fallback + API 404 boundary
     let root_html = http.get(&base_url).send().await.unwrap();
     assert_eq!(root_html.status(), StatusCode::OK);
     let body = root_html.text().await.unwrap();

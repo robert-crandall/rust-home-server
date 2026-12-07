@@ -215,21 +215,21 @@ describe("service worker core handlers", () => {
 
       // Simulate user clicking Reload via store applySwUpdate hook -> posts SKIP_WAITING.
       // Read the registered callback by invoking the exported store helper via a minimal mount.
-      const { OfflineProvider, useOffline } = await import("./store");
-      const { render } = await import("@solidjs/web");
+      const { mount, unmount } = await import("svelte");
+      const { default: ProviderHarness } = await import("../../test/ProviderHarness.svelte");
       const host = document.createElement("div");
       document.body.appendChild(host);
-      const dispose = render(() => {
-        return OfflineProvider({
+      const app = mount(ProviderHarness, {
+        target: host,
+        props: {
+          provider: "offline",
           userId: "sw-user",
           verified: true,
-          get children() {
-            const offline = useOffline();
+          onOffline: (offline) => {
             capturedApply = offline.applySwUpdate;
-            return null;
           },
-        });
-      }, host);
+        },
+      });
       await new Promise((r) => setTimeout(r, 10));
       capturedApply?.();
       expect(postMessage).toHaveBeenCalledWith({ type: "SKIP_WAITING" });
@@ -237,7 +237,7 @@ describe("service worker core handlers", () => {
       for (const cb of listeners.get("controllerchange") ?? []) cb();
       for (const cb of listeners.get("controllerchange") ?? []) cb();
       expect(reload).toHaveBeenCalledTimes(1);
-      dispose();
+      unmount(app);
     } finally {
       if (originalSw) {
         Object.defineProperty(navigator, "serviceWorker", originalSw);
@@ -270,7 +270,7 @@ describe("service worker core handlers", () => {
       });
 
       const { MemoryOfflineStorage } = await import("./storage");
-      const { triggerSwUpdate } = await import("./store");
+      const { triggerSwUpdate } = await import("./store.svelte");
 
       const mem = new MemoryOfflineStorage("degraded-user", true);
       await mem.appendOutbox({
@@ -335,7 +335,7 @@ describe("service worker core handlers", () => {
         value: swContainer,
       });
 
-      const { isSwUpdateReady } = await import("./store");
+      const { isSwUpdateReady } = await import("./store.svelte");
       registerServiceWorker({ force: true, onReload: vi.fn() });
       await new Promise((r) => setTimeout(r, 10));
       expect(isSwUpdateReady()).toBe(false);

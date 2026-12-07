@@ -35,7 +35,7 @@ migration: ## Create a new UTC timestamped core SQL migration in crates/rust-hom
 setup: ## First run after cloning: template frontend deps, .env, and an initial frontend build
 	$(MAKE) -C template setup
 
-build: ## Build the template Solid 2.0 SPA, then compile the release binary into bin/
+build: ## Build the template Svelte 5 SPA, then compile the release binary into bin/
 	cd template/web && bun run build
 	mkdir -p bin
 	cargo build --locked --release -p home-app --bin home-app
@@ -59,7 +59,7 @@ run: ## Run the release binary built by `make build`
 dev: ## Run template Vite on :5173 with the Rust API server on :8080
 	@template/scripts/dev.sh
 
-WEB_SOURCES := template/web/index.html template/web/vite.config.ts template/web/package.json $(wildcard template/web/public/*) $(shell find template/web/src -type f)
+WEB_SOURCES := template/web/index.html template/web/vite.config.ts template/web/svelte.config.js template/web/package.json $(wildcard template/web/public/*) $(shell find template/web/src -type f)
 
 template/web/build/index.html: $(WEB_SOURCES)
 	cd template/web && bun run build
@@ -68,7 +68,7 @@ test: template/web/build/index.html ## Run workspace Rust tests and template fro
 	cargo test --workspace --locked
 	cd template/web && bun run test
 
-check: template/web/build/index.html ## Run rustfmt check, workspace clippy (-D warnings), and frontend tsc
+check: template/web/build/index.html ## Run rustfmt check, workspace clippy (-D warnings), and frontend svelte-check
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 	cd template/web && bun run check
