@@ -2071,3 +2071,534 @@ async fn completer_trait_supports_arc_dyn_decorator_stub_and_tokio_spawn() {
     assert_eq!(recorded[1].schema_name, None);
     assert!(!recorded[1].ok);
 }
+
+#[tokio::test]
+async fn array_content_parts_extract_visible_text_for_blocking_and_streaming() {
+    let base_url = spawn_mock(
+        Router::new().nest(
+            "/v1",
+            Router::new()
+                .route(
+                    "/blocking/chat/completions",
+                    post(|| async {
+                        Json(json!({
+                            "model": "google/gemini-test",
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "reasoning": { "unexpected": "object shape" },
+                                    "reasoning_details": { "also": "not an array" },
+                                    "content": [
+                                        { "type": "thinking", "text": "private scratchpad" },
+                                        { "type": 123, "text": "ignored non-string type" },
+                                        { "type": "text", "text": "Hello " },
+                                        { "type": "output_text", "text": "world" },
+                                        { "text": "!" }
+                                    ]
+                                }
+                            }],
+                            "usage": {
+                                "prompt_tokens": 5,
+                                "completion_tokens": 2,
+                                "total_tokens": 7,
+                                "reasoning_tokens": "non-numeric-provider-quirk"
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/streaming/chat/completions",
+                    post(|| async {
+                        let sse = concat!(
+                            "data: {\"model\":\"google/gemini-test\",\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"thinking\",\"text\":\"hidden\"},{\"type\":\"text\",\"text\":\"Hello \"}]}}]}\n\n",
+                            "data: {\"model\":\"google/gemini-test\",\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"output_text\",\"text\":\"stream\"}]},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/streaming-refusal-part/chat/completions",
+                    post(|| async {
+                        let sse = concat!(
+                            "data: {\"model\":\"openai/gpt-test\",\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"refusal\",\"refusal\":\"Cannot \"}]}}]}\n\n",
+                            "data: {\"model\":\"openai/gpt-test\",\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"refusal\",\"refusal\":\"comply for sk-or-test\"}]},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/refusal-part/chat/completions",
+                    post(|| async {
+                        Json(json!({
+                            "model": "openai/gpt-test",
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [
+                                        { "type": "refusal", "refusal": "Cannot comply for sk-or-test" }
+                                    ]
+                                }
+                            }]
+                        }))
+                    }),
+                ),
+        ),
+    )
+    .await;
+
+    let make_client = |prefix: &str| {
+        LlmClient::new(
+            LlmConfig::default().with_provider(
+                ProviderId::OpenRouter,
+                ProviderConfig::openrouter(ApiKey::new("sk-or-test").unwrap())
+                    .with_base_url(format!("{base_url}/{prefix}")),
+            ),
+        )
+        .unwrap()
+    };
+
+    let blocking = make_client("blocking")
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap();
+    assert_eq!(blocking.text, "Hello world!");
+    assert_eq!(blocking.usage.and_then(|u| u.reasoning_tokens), None);
+
+    let streamed = make_client("streaming")
+        .stream(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(streamed.text, "Hello stream");
+
+    let stream_refusal = make_client("streaming-refusal-part")
+        .stream(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    match stream_refusal {
+        LlmError::Refusal { refusal, .. } => {
+            assert_eq!(refusal, "Cannot comply for [REDACTED]");
+        }
+        other => panic!("expected Refusal, got {other:?}"),
+    }
+
+    let refusal = make_client("refusal-part")
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap_err();
+    match refusal {
+        LlmError::Refusal { refusal, .. } => {
+            assert_eq!(refusal, "Cannot comply for [REDACTED]");
+        }
+        other => panic!("expected Refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn empty_response_carries_structured_diagnostics_without_leaking_reasoning() {
+    let private_reasoning = "private journal reasoning should stay out of errors";
+    let base_url = spawn_mock(
+        Router::new().nest(
+            "/v1",
+            Router::new()
+                .route(
+                    "/no-choices/chat/completions",
+                    post(|| async {
+                        Json(json!({
+                            "model": "google/gemini-test",
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": 40,
+                                "completion_tokens": 12,
+                                "total_tokens": 52,
+                                "reasoning_tokens": 12
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/empty-with-reasoning/chat/completions",
+                    post(move || async move {
+                        Json(json!({
+                            "model": "google/gemini-test",
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "reasoning": private_reasoning,
+                                    "reasoning_details": [{ "text": private_reasoning }]
+                                }
+                            }],
+                            "usage": {
+                                "prompt_tokens": 100,
+                                "completion_tokens": 80,
+                                "total_tokens": 180,
+                                "completion_tokens_details": { "reasoning_tokens": 80 }
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/thinking-only-array/chat/completions",
+                    post(move || async move {
+                        Json(json!({
+                            "model": "google/gemini-test",
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [
+                                        { "type": "thinking", "text": private_reasoning }
+                                    ]
+                                }
+                            }]
+                        }))
+                    }),
+                )
+                .route(
+                    "/whitespace-stop/chat/completions",
+                    post(|| async {
+                        Json(json!({
+                            "model": "google/gemini-test",
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": { "role": "assistant", "content": "   \n" }
+                            }]
+                        }))
+                    }),
+                )
+                .route(
+                    "/whitespace-length/chat/completions",
+                    post(|| async {
+                        Json(json!({
+                            "model": "openai/o3",
+                            "choices": [{
+                                "finish_reason": "length",
+                                "message": { "role": "assistant", "content": "  \n" }
+                            }],
+                            "usage": {
+                                "prompt_tokens": 10,
+                                "completion_tokens": 2000,
+                                "total_tokens": 2010,
+                                "reasoning_tokens": 1995
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/stream-no-text/chat/completions",
+                    post(|| async {
+                        let sse = concat!(
+                            "data: {\"model\":\"google/gemini-test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"reasoning_tokens\":5}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/stream-no-choices/chat/completions",
+                    post(|| async {
+                        let sse = "data: {\"model\":\"google/gemini-test\",\"choices\":[]}\n\ndata: [DONE]\n\n";
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/stream-whitespace-stop/chat/completions",
+                    post(|| async {
+                        let sse = concat!(
+                            "data: {\"model\":\"google/gemini-test\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"  \\n\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/stream-whitespace-length/chat/completions",
+                    post(|| async {
+                        let sse = concat!(
+                            "data: {\"model\":\"openai/o3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"  \"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2000,\"total_tokens\":2010,\"reasoning_tokens\":1995}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/scrub-diagnostics/chat/completions",
+                    post(|| async {
+                        Json(json!({
+                            "model": "google/gemini-test",
+                            "choices": [{
+                                "finish_reason": "custom_sk-or-test_reason",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [
+                                        { "type": "sk-or-test", "text": "hidden" }
+                                    ]
+                                }
+                            }]
+                        }))
+                    }),
+                )
+                .route(
+                    "/stream-scrub-reason/chat/completions",
+                    post(|| async {
+                        let sse = concat!(
+                            "data: {\"model\":\"google/gemini-test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"custom_sk-or-test_reason\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }),
+                ),
+        ),
+    )
+    .await;
+
+    let make_client = |prefix: &str| {
+        LlmClient::new(
+            LlmConfig::default().with_provider(
+                ProviderId::OpenRouter,
+                ProviderConfig::openrouter(ApiKey::new("sk-or-test").unwrap())
+                    .with_base_url(format!("{base_url}/{prefix}")),
+            ),
+        )
+        .unwrap()
+    };
+
+    // Empty choices includes usage (including top-level reasoning_tokens fallback) and detail.
+    let no_choices = make_client("no-choices")
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap_err();
+    match &no_choices {
+        LlmError::EmptyResponse {
+            finish_reason,
+            usage,
+            detail,
+            ..
+        } => {
+            assert_eq!(*finish_reason, None);
+            assert_eq!(usage.and_then(|u| u.reasoning_tokens), Some(12));
+            assert_eq!(detail.as_deref(), Some("response contained no choices"));
+        }
+        other => panic!("expected EmptyResponse, got {other:?}"),
+    }
+    let msg = no_choices.to_string();
+    assert!(msg.contains("response contained no choices"), "msg={msg}");
+    assert!(msg.contains("reasoning_tokens=12"), "msg={msg}");
+
+    // Null content with mirrored reasoning reports reasoning_bytes once and never leaks prose.
+    let empty_reasoning = make_client("empty-with-reasoning")
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap_err();
+    match &empty_reasoning {
+        LlmError::EmptyResponse {
+            finish_reason,
+            usage,
+            detail,
+            ..
+        } => {
+            assert_eq!(*finish_reason, Some(FinishReason::Stop));
+            assert_eq!(usage.and_then(|u| u.reasoning_tokens), Some(80));
+            let detail_str = detail.as_deref().unwrap_or("");
+            assert!(
+                detail_str.contains("content_type=null"),
+                "detail={detail_str}"
+            );
+            assert!(
+                detail_str.contains(&format!("reasoning_bytes={}", private_reasoning.len())),
+                "detail={detail_str}"
+            );
+            assert!(!detail_str.contains(private_reasoning));
+        }
+        other => panic!("expected EmptyResponse, got {other:?}"),
+    }
+    let msg = empty_reasoning.to_string();
+    assert!(msg.contains("finish_reason=stop"), "msg={msg}");
+    assert!(msg.contains("reasoning_tokens=80"), "msg={msg}");
+    assert!(!msg.contains(private_reasoning), "leaked reasoning: {msg}");
+
+    // Thinking-only content arrays report safe part types without leaking text.
+    let thinking_only = make_client("thinking-only-array")
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap_err();
+    let thinking_msg = thinking_only.to_string();
+    assert!(
+        matches!(thinking_only, LlmError::EmptyResponse { .. })
+            && thinking_msg.contains("content_type=array(parts=[thinking])")
+            && !thinking_msg.contains(private_reasoning),
+        "got {thinking_msg}"
+    );
+
+    // Whitespace-only content fails as EmptyResponse on stop and OutputBudgetExhausted on length.
+    let ws_stop = make_client("whitespace-stop")
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(ws_stop, LlmError::EmptyResponse { .. })
+            && ws_stop
+                .to_string()
+                .contains("whitespace-only content (4 bytes)"),
+        "got {ws_stop}"
+    );
+
+    let ws_len = make_client("whitespace-length")
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]).max_output_tokens(2000))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            ws_len,
+            LlmError::OutputBudgetExhausted {
+                max_output_tokens: 2000,
+                reasoning_tokens: Some(1995),
+                ..
+            }
+        ),
+        "got {ws_len:?}"
+    );
+
+    // Streaming empty responses distinguish no text deltas from no choices.
+    let stream_no_text = make_client("stream-no-text")
+        .stream(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            stream_no_text,
+            LlmError::EmptyResponse {
+                finish_reason: Some(FinishReason::Stop),
+                ..
+            }
+        ) && stream_no_text
+            .to_string()
+            .contains("stream ended without text deltas")
+            && stream_no_text.to_string().contains("reasoning_tokens=5"),
+        "got {stream_no_text}"
+    );
+
+    let stream_no_choices = make_client("stream-no-choices")
+        .stream(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            stream_no_choices,
+            LlmError::EmptyResponse {
+                finish_reason: None,
+                ..
+            }
+        ) && stream_no_choices
+            .to_string()
+            .contains("stream ended without choices"),
+        "got {stream_no_choices}"
+    );
+
+    // Streaming whitespace-only deltas match blocking EmptyResponse / OutputBudgetExhausted rules.
+    let stream_ws_stop = make_client("stream-whitespace-stop")
+        .stream(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stream_ws_stop, LlmError::EmptyResponse { .. })
+            && stream_ws_stop
+                .to_string()
+                .contains("stream ended with whitespace-only deltas (3 bytes)"),
+        "got {stream_ws_stop}"
+    );
+
+    let stream_ws_len = make_client("stream-whitespace-length")
+        .stream(&CompletionRequest::new(vec![Message::user("hi")]).max_output_tokens(2000))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            stream_ws_len,
+            LlmError::OutputBudgetExhausted {
+                max_output_tokens: 2000,
+                reasoning_tokens: Some(1995),
+                ..
+            }
+        ),
+        "got {stream_ws_len:?}"
+    );
+
+    // Reflected API keys in unknown finish_reason or part types are scrubbed from diagnostics.
+    let scrubbed_blocking = make_client("scrub-diagnostics")
+        .complete(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !scrubbed_blocking.contains("sk-or-test")
+            && scrubbed_blocking.contains("custom_[REDACTED]_reason")
+            && scrubbed_blocking.contains("content_type=array(parts=[other])"),
+        "got {scrubbed_blocking}"
+    );
+
+    let scrubbed_stream = make_client("stream-scrub-reason")
+        .stream(&CompletionRequest::new(vec![Message::user("hi")]))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !scrubbed_stream.contains("sk-or-test")
+            && scrubbed_stream.contains("custom_[REDACTED]_reason"),
+        "got {scrubbed_stream}"
+    );
+}

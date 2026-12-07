@@ -3,9 +3,13 @@ use std::fmt;
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::config::ProviderId;
-use super::wire::{WireError, WireUsage, map_reqwest_error, scrub_text};
+use super::wire::{
+    WireError, WireUsage, extract_content_refusal, extract_content_text, map_reqwest_error,
+    scrub_text,
+};
 use super::{Completion, FinishReason, LlmError, Usage};
 
 const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
@@ -128,7 +132,9 @@ pub struct CompletionStream {
     finish_reason: Option<FinishReason>,
     usage: Option<Usage>,
     refusal_buf: String,
-    emitted_text: bool,
+    seen_choice: bool,
+    emitted_text_bytes: usize,
+    emitted_non_whitespace: bool,
     pending_error: Option<LlmError>,
     done: bool,
 }
@@ -163,7 +169,9 @@ impl CompletionStream {
             finish_reason: None,
             usage: None,
             refusal_buf: String::new(),
-            emitted_text: false,
+            seen_choice: false,
+            emitted_text_bytes: 0,
+            emitted_non_whitespace: false,
             pending_error: None,
             done: false,
         }
@@ -264,8 +272,8 @@ impl CompletionStream {
                         refusal: scrub_text(self.refusal_buf.trim(), &self.api_key),
                     }));
                 }
-                let finish_reason = self.finish_reason.clone().unwrap_or(FinishReason::Stop);
-                if finish_reason == FinishReason::Length && !self.emitted_text {
+                if self.finish_reason == Some(FinishReason::Length) && !self.emitted_non_whitespace
+                {
                     return FrameOutcome::Finish(Err(LlmError::OutputBudgetExhausted {
                         provider: self.provider,
                         model: self.model.clone(),
@@ -273,12 +281,26 @@ impl CompletionStream {
                         reasoning_tokens: self.usage.and_then(|u| u.reasoning_tokens),
                     }));
                 }
-                if !self.emitted_text {
+                if !self.emitted_non_whitespace {
+                    let detail = if self.emitted_text_bytes > 0 {
+                        format!(
+                            "stream ended with whitespace-only deltas ({} bytes)",
+                            self.emitted_text_bytes
+                        )
+                    } else if self.seen_choice {
+                        "stream ended without text deltas".to_string()
+                    } else {
+                        "stream ended without choices".to_string()
+                    };
                     return FrameOutcome::Finish(Err(LlmError::EmptyResponse {
                         provider: self.provider,
                         model: self.model.clone(),
+                        finish_reason: self.finish_reason.clone(),
+                        usage: self.usage,
+                        detail: Some(detail),
                     }));
                 }
+                let finish_reason = self.finish_reason.clone().unwrap_or(FinishReason::Stop);
                 FrameOutcome::Finish(Ok(StreamEvent::Completed {
                     provider: self.provider,
                     model: self.model.clone(),
@@ -324,6 +346,7 @@ impl CompletionStream {
         let Some(choice) = chunk.choices.into_iter().find(|c| c.index == 0) else {
             return FrameOutcome::Continue;
         };
+        self.seen_choice = true;
 
         if let Some(error) = choice.error {
             return FrameOutcome::Finish(Err(LlmError::Provider {
@@ -333,13 +356,12 @@ impl CompletionStream {
             }));
         }
 
-        if let Some(refusal) = choice
-            .delta
-            .as_ref()
-            .and_then(|d| d.refusal.as_deref())
-            .filter(|s| !s.is_empty())
-        {
-            self.refusal_buf.push_str(refusal);
+        if let Some(delta) = choice.delta.as_ref() {
+            if let Some(refusal) = delta.refusal.as_deref().filter(|s| !s.is_empty()) {
+                self.refusal_buf.push_str(refusal);
+            } else if let Some(refusal) = extract_content_refusal(delta.content.as_ref()) {
+                self.refusal_buf.push_str(&refusal);
+            }
         }
 
         if let Some(finish_raw) = choice.finish_reason.as_deref().filter(|s| !s.is_empty()) {
@@ -363,16 +385,21 @@ impl CompletionStream {
                     model: self.model.clone(),
                 }));
             }
-            self.finish_reason = Some(FinishReason::from_wire(finish_raw));
+            self.finish_reason = Some(FinishReason::from_wire(&scrub_text(
+                finish_raw,
+                &self.api_key,
+            )));
         }
 
-        if let Some(content) = choice
-            .delta
-            .and_then(|d| d.content)
-            .filter(|s| !s.is_empty())
-        {
-            self.emitted_text = true;
-            return FrameOutcome::Yield(StreamEvent::Delta(content));
+        if let Some(delta) = choice.delta {
+            let content = extract_content_text(delta.content.as_ref());
+            if !content.is_empty() {
+                self.emitted_text_bytes = self.emitted_text_bytes.saturating_add(content.len());
+                if !content.trim().is_empty() {
+                    self.emitted_non_whitespace = true;
+                }
+                return FrameOutcome::Yield(StreamEvent::Delta(content));
+            }
         }
 
         FrameOutcome::Continue
@@ -405,6 +432,6 @@ struct WireStreamChoice {
 
 #[derive(Debug, Deserialize)]
 struct WireStreamDelta {
-    content: Option<String>,
+    content: Option<Value>,
     refusal: Option<String>,
 }
