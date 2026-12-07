@@ -41,6 +41,11 @@ describe("Home App SPA foundation", () => {
   let cloudflareAccessEnabled: boolean;
   let forwardAuthEnabled: boolean;
   let uploadsEnabled: boolean;
+  let pushVapidEnabled: boolean;
+  let pushVapidPublicKey: string | null;
+  let failPushVapid: boolean;
+  let pushSubscriptions: Array<{ endpoint: string; createdAt: string }>;
+  let pushTestCalls: number;
   let simulateEdgeRedirect: boolean;
   let logoutUrl: string | null;
   let tokens: ApiToken[];
@@ -82,6 +87,11 @@ describe("Home App SPA foundation", () => {
     cloudflareAccessEnabled = false;
     forwardAuthEnabled = false;
     uploadsEnabled = false;
+    pushVapidEnabled = false;
+    pushVapidPublicKey = null;
+    failPushVapid = false;
+    pushSubscriptions = [];
+    pushTestCalls = 0;
     simulateEdgeRedirect = false;
     logoutUrl = null;
     tokens = [];
@@ -274,6 +284,42 @@ describe("Home App SPA foundation", () => {
         const id = url.pathname.slice("/api/tokens/".length);
         tokens = tokens.filter((item) => item.id !== id);
         return new Response(null, { status: 204 });
+      }
+
+      if (url.pathname === "/api/push/vapid-public-key" && method === "GET") {
+        if (failPushVapid) {
+          throw new TypeError("Failed to fetch");
+        }
+        return jsonResponse({
+          enabled: pushVapidEnabled,
+          publicKey: pushVapidEnabled ? pushVapidPublicKey : null,
+        });
+      }
+
+      if (url.pathname === "/api/push/subscriptions" && method === "GET") {
+        return jsonResponse(pushSubscriptions);
+      }
+
+      if (url.pathname === "/api/push/subscribe" && method === "POST") {
+        const body = (await req.json()) as { endpoint: string };
+        pushSubscriptions = [
+          { endpoint: body.endpoint, createdAt: "2026-12-06T00:00:00Z" },
+          ...pushSubscriptions.filter((item) => item.endpoint !== body.endpoint),
+        ];
+        return new Response(null, { status: 204 });
+      }
+
+      if (url.pathname === "/api/push/unsubscribe" && method === "POST") {
+        const body = (await req.json()) as { endpoint: string };
+        pushSubscriptions = pushSubscriptions.filter(
+          (item) => item.endpoint !== body.endpoint,
+        );
+        return new Response(null, { status: 204 });
+      }
+
+      if (url.pathname === "/api/push/test" && method === "POST") {
+        pushTestCalls += 1;
+        return jsonResponse({ sent: 1, failed: 0, removed: 0 });
       }
 
       return jsonResponse({ error: `unhandled ${method} ${url.pathname}` }, 404);
@@ -2047,6 +2093,510 @@ describe("Home App SPA foundation", () => {
         Object.defineProperty(window, "PushManager", originalPushManager);
       } else {
         delete (window as unknown as Record<string, unknown>).PushManager;
+      }
+    }
+  });
+
+  it("hides Notifications in Settings when VAPID is disabled and supports single-button enable, test, and disable when enabled", async () => {
+    currentUser = {
+      id: "00000000-0000-0000-0000-000000000030",
+      email: "push@example.com",
+      name: "Push User",
+      timezone: "UTC",
+      createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
+    };
+
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+    const originalPm = Object.getOwnPropertyDescriptor(window, "PushManager");
+    const originalNotif = Object.getOwnPropertyDescriptor(window, "Notification");
+
+    let currentSub: {
+      endpoint: string;
+      options: { applicationServerKey: ArrayBuffer | null };
+      toJSON: () => { endpoint: string; keys: { p256dh: string; auth: string } };
+      unsubscribe: ReturnType<typeof vi.fn>;
+    } | null = null;
+    let perm: NotificationPermission = "default";
+    const requestPermission = vi.fn(async () => {
+      perm = "granted";
+      return perm;
+    });
+    const subscribe = vi.fn(async () => {
+      perm = "granted";
+      currentSub = {
+        endpoint: "https://web.push.apple.com/settings-one-tap",
+        options: { applicationServerKey: null },
+        toJSON: () => ({
+          endpoint: "https://web.push.apple.com/settings-one-tap",
+          keys: { p256dh: "BSettingsKey", auth: "SettingsAuth" },
+        }),
+        unsubscribe: vi.fn(async () => {
+          currentSub = null;
+          return true;
+        }),
+      };
+      return currentSub;
+    });
+    const registration = {
+      active: {},
+      pushManager: {
+        getSubscription: vi.fn(async () => currentSub),
+        subscribe,
+      },
+    };
+
+    try {
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: {
+          getRegistration: vi.fn(async () => registration),
+          ready: Promise.resolve(registration),
+        },
+      });
+      Object.defineProperty(window, "PushManager", {
+        configurable: true,
+        value: function PushManager() {},
+      });
+      Object.defineProperty(window, "Notification", {
+        configurable: true,
+        value: {
+          get permission() {
+            return perm;
+          },
+          requestPermission,
+        },
+      });
+
+      // 1. Hidden when VAPID is disabled on the server.
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      app = mount(App, { target: host });
+
+      await waitFor(() => {
+        expect(
+          host.querySelector('button[aria-label="Account settings for Push User"]'),
+        ).not.toBeNull();
+      });
+      (
+        host.querySelector(
+          'button[aria-label="Account settings for Push User"]',
+        ) as HTMLButtonElement
+      ).click();
+
+      await waitFor(() => {
+        expect(host.querySelector("#account-timezone")).not.toBeNull();
+      });
+      expect(host.querySelector("#notifications-heading")).toBeNull();
+
+      unmountApp();
+      host.remove();
+
+      // 2. Single-button enable when VAPID is enabled.
+      pushVapidEnabled = true;
+      pushVapidPublicKey = "BAECAwQ";
+      const host2 = document.createElement("div");
+      document.body.appendChild(host2);
+      app = mount(App, { target: host2 });
+
+      await waitFor(() => {
+        expect(
+          host2.querySelector('button[aria-label="Account settings for Push User"]'),
+        ).not.toBeNull();
+      });
+      (
+        host2.querySelector(
+          'button[aria-label="Account settings for Push User"]',
+        ) as HTMLButtonElement
+      ).click();
+
+      let enableBtn: HTMLButtonElement | undefined;
+      await waitFor(() => {
+        expect(host2.querySelector("#notifications-heading")?.textContent?.trim()).toBe(
+          "Notifications",
+        );
+        enableBtn = Array.from(host2.querySelectorAll("button")).find(
+          (btn) => btn.textContent?.trim() === "Enable notifications",
+        );
+        expect(enableBtn).toBeDefined();
+        expect(enableBtn!.disabled).toBe(false);
+      });
+      // Click immediately with no artificial delay: pre-warmed active registration is already ready.
+      enableBtn!.click();
+      // One-tap fast path must invoke pushManager.subscribe() synchronously before any await.
+      expect(subscribe).toHaveBeenCalledTimes(1);
+
+      await waitFor(() => {
+        expect(host2.textContent).toContain("Notifications are enabled on this device.");
+      });
+      expect(requestPermission).not.toHaveBeenCalled();
+      expect(pushSubscriptions.map((s) => s.endpoint)).toEqual([
+        "https://web.push.apple.com/settings-one-tap",
+      ]);
+
+      // Transient network error on focus must NOT hide the Notifications card.
+      failPushVapid = true;
+      window.dispatchEvent(new Event("focus"));
+      await new Promise((r) => setTimeout(r, 20));
+      flushSync();
+      expect(host2.querySelector("#notifications-heading")).not.toBeNull();
+      expect(host2.textContent).toContain("Notifications are enabled on this device.");
+      failPushVapid = false;
+
+      const testBtn = Array.from(host2.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Send test",
+      )!;
+      testBtn.click();
+      await waitFor(() => {
+        expect(pushTestCalls).toBe(1);
+        expect(host2.textContent).toContain("Test notification sent");
+      });
+
+      const disableBtn = Array.from(host2.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Disable",
+      )!;
+      disableBtn.click();
+      await waitFor(() => {
+        expect(
+          Array.from(host2.querySelectorAll("button")).find(
+            (btn) => btn.textContent?.trim() === "Enable notifications",
+          ),
+        ).toBeDefined();
+      });
+      expect(pushSubscriptions).toEqual([]);
+      unmountApp();
+      host2.remove();
+
+      // 3. Delayed SW activation holds Enable disabled as "Preparing..." until ready,
+      //    and a concurrent sign-out invalidates an in-flight push subscription.
+      let resolveReady!: (reg: typeof registration) => void;
+      let swActive = false;
+      let resolveSubscribe!: (sub: NonNullable<typeof currentSub>) => void;
+      const lateUnsub = vi.fn(async () => {
+        currentSub = null;
+        return true;
+      });
+      const delayedReg = {
+        get active() {
+          return swActive ? {} : null;
+        },
+        pushManager: {
+          getSubscription: vi.fn(async () => currentSub),
+          subscribe: vi.fn(
+            () =>
+              new Promise<NonNullable<typeof currentSub>>((resolve) => {
+                resolveSubscribe = resolve;
+              }),
+          ),
+        },
+      };
+      perm = "default";
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: {
+          getRegistration: vi.fn(async () => delayedReg),
+          ready: new Promise((resolve) => {
+            resolveReady = resolve as typeof resolveReady;
+          }),
+        },
+      });
+
+      const host3 = document.createElement("div");
+      document.body.appendChild(host3);
+      app = mount(App, { target: host3 });
+      await waitFor(() => {
+        expect(
+          host3.querySelector('button[aria-label="Account settings for Push User"]'),
+        ).not.toBeNull();
+      });
+      (
+        host3.querySelector(
+          'button[aria-label="Account settings for Push User"]',
+        ) as HTMLButtonElement
+      ).click();
+
+      await waitFor(() => {
+        const prepBtn = Array.from(host3.querySelectorAll("button")).find(
+          (btn) => btn.textContent?.trim() === "Preparing...",
+        );
+        expect(prepBtn).toBeDefined();
+        expect(prepBtn!.disabled).toBe(true);
+      });
+
+      swActive = true;
+      resolveReady(delayedReg as unknown as typeof registration);
+      let readyEnableBtn: HTMLButtonElement | undefined;
+      await waitFor(() => {
+        readyEnableBtn = Array.from(host3.querySelectorAll("button")).find(
+          (btn) => btn.textContent?.trim() === "Enable notifications",
+        );
+        expect(readyEnableBtn).toBeDefined();
+        expect(readyEnableBtn!.disabled).toBe(false);
+      });
+
+      // Start enabling, then click Sign out while pushManager.subscribe() is still pending.
+      readyEnableBtn!.click();
+      flushSync();
+      const signOutBtn = Array.from(host3.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Sign out",
+      )!;
+      signOutBtn.click();
+
+      await waitFor(() => {
+        expect(host3.querySelector("h1")?.textContent).toBe("Sign in");
+      });
+
+      currentSub = {
+        endpoint: "https://web.push.apple.com/late-after-logout",
+        options: { applicationServerKey: null },
+        toJSON: () => ({
+          endpoint: "https://web.push.apple.com/late-after-logout",
+          keys: { p256dh: "BLateKey", auth: "LateAuth" },
+        }),
+        unsubscribe: lateUnsub,
+      };
+      resolveSubscribe(currentSub);
+      await waitFor(() => {
+        expect(lateUnsub).toHaveBeenCalledTimes(1);
+      });
+      expect(pushSubscriptions).toEqual([]);
+      host3.remove();
+    } finally {
+      if (originalSw) {
+        Object.defineProperty(navigator, "serviceWorker", originalSw);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      }
+      if (originalPm) {
+        Object.defineProperty(window, "PushManager", originalPm);
+      } else {
+        delete (window as unknown as Record<string, unknown>).PushManager;
+      }
+      if (originalNotif) {
+        Object.defineProperty(window, "Notification", originalNotif);
+      } else {
+        delete (window as unknown as Record<string, unknown>).Notification;
+      }
+    }
+  });
+
+  it("refreshes Notifications on online, ignores stale pre-disable refreshes, shows enrollment errors, and coalesces concurrent logout", async () => {
+    currentUser = {
+      id: "00000000-0000-0000-0000-000000000031",
+      email: "push-edge@example.com",
+      name: "Edge User",
+      timezone: "UTC",
+      createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
+    };
+    pushVapidEnabled = true;
+    pushVapidPublicKey = "BAECAwQ";
+    failPushVapid = true;
+
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+    const originalPm = Object.getOwnPropertyDescriptor(window, "PushManager");
+    const originalNotif = Object.getOwnPropertyDescriptor(window, "Notification");
+
+    let currentSub: {
+      endpoint: string;
+      options: { applicationServerKey: ArrayBuffer | null };
+      toJSON: () => { endpoint: string; keys: { p256dh: string; auth: string } };
+      unsubscribe: ReturnType<typeof vi.fn>;
+    } | null = {
+      endpoint: "https://web.push.apple.com/edge-sub",
+      options: { applicationServerKey: null },
+      toJSON: () => ({
+        endpoint: "https://web.push.apple.com/edge-sub",
+        keys: { p256dh: "BEdgeKey", auth: "EdgeAuth" },
+      }),
+      unsubscribe: vi.fn(async () => {
+        currentSub = null;
+        return true;
+      }),
+    };
+    pushSubscriptions = [
+      { endpoint: currentSub.endpoint, createdAt: "2026-12-06T00:00:00Z" },
+    ];
+    let rejectGetSub = false;
+    const registration = {
+      active: {},
+      pushManager: {
+        getSubscription: vi.fn(async () => {
+          if (rejectGetSub) {
+            throw new Error("push manager failure");
+          }
+          return currentSub;
+        }),
+        subscribe: vi.fn(),
+      },
+    };
+
+    let holdNextSubsGet = false;
+    let resolveHeldSubsGet: ((res: Response) => void) | null = null;
+    let logoutPostCount = 0;
+    let resolveLogoutPost: ((res: Response) => void) | null = null;
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const url = new URL(req.url, window.location.origin);
+        if (url.pathname === "/api/push/subscriptions" && req.method === "GET" && holdNextSubsGet) {
+          holdNextSubsGet = false;
+          return new Promise<Response>((resolve) => {
+            resolveHeldSubsGet = resolve;
+          });
+        }
+        if (url.pathname === "/api/auth/logout" && req.method === "POST") {
+          logoutPostCount += 1;
+          return new Promise<Response>((resolve) => {
+            resolveLogoutPost = resolve;
+          });
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    try {
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: {
+          getRegistration: vi.fn(async () => registration),
+          ready: Promise.resolve(registration),
+        },
+      });
+      Object.defineProperty(window, "PushManager", {
+        configurable: true,
+        value: function PushManager() {},
+      });
+      Object.defineProperty(window, "Notification", {
+        configurable: true,
+        value: {
+          permission: "granted" as NotificationPermission,
+          requestPermission: vi.fn(async () => "granted" as NotificationPermission),
+        },
+      });
+
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      app = mount(App, { target: host });
+
+      await waitFor(() => {
+        expect(
+          host.querySelector('button[aria-label="Account settings for Edge User"]'),
+        ).not.toBeNull();
+      });
+      (
+        host.querySelector(
+          'button[aria-label="Account settings for Edge User"]',
+        ) as HTMLButtonElement
+      ).click();
+
+      // 1. Opened while VAPID fetch fails -> Notifications hidden, then online refreshes and shows it.
+      await waitFor(() => {
+        expect(host.querySelector("#account-timezone")).not.toBeNull();
+      });
+      expect(host.querySelector("#notifications-heading")).toBeNull();
+
+      failPushVapid = false;
+      window.dispatchEvent(new Event("online"));
+      await waitFor(() => {
+        expect(host.textContent).toContain("Notifications are enabled on this device.");
+      });
+
+      // 2. Delayed refresh started before Disable must not restore the enabled UI after Disable finishes.
+      const staleSnapshot = [...pushSubscriptions];
+      holdNextSubsGet = true;
+      window.dispatchEvent(new Event("focus"));
+      await waitFor(() => {
+        expect(resolveHeldSubsGet).not.toBeNull();
+      });
+
+      const disableBtn = Array.from(host.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Disable",
+      )!;
+      disableBtn.click();
+      await waitFor(() => {
+        expect(
+          Array.from(host.querySelectorAll("button")).find(
+            (btn) => btn.textContent?.trim() === "Enable notifications",
+          ),
+        ).toBeDefined();
+      });
+
+      resolveHeldSubsGet!(jsonResponse(staleSnapshot));
+      resolveHeldSubsGet = null;
+      await new Promise((r) => setTimeout(r, 25));
+      flushSync();
+      expect(
+        Array.from(host.querySelectorAll("button")).find(
+          (btn) => btn.textContent?.trim() === "Enable notifications",
+        ),
+      ).toBeDefined();
+
+      // 3. Rejecting getSubscription() during Enable surfaces pushError without unhandled rejection.
+      rejectGetSub = true;
+      const enableBtn = Array.from(host.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Enable notifications",
+      )!;
+      enableBtn.click();
+      await waitFor(() => {
+        expect(host.textContent).toContain("Could not inspect browser push subscription.");
+      });
+      rejectGetSub = false;
+
+      unmountApp();
+      host.remove();
+
+      // 4. Concurrent auth.logout() calls coalesce to one POST and keep loggingOut true until settled.
+      let authRef: AuthStore | null = null;
+      const host2 = document.createElement("div");
+      document.body.appendChild(host2);
+      app = mount(ProviderHarness, {
+        target: host2,
+        props: {
+          provider: "auth",
+          onAuth: (store: AuthStore) => {
+            authRef = store;
+          },
+        },
+      });
+      await waitFor(() => {
+        expect(host2.querySelector('[data-user="00000000-0000-0000-0000-000000000031"]')).not.toBeNull();
+      });
+
+      const p1 = authRef!.logout();
+      const p2 = authRef!.logout();
+      expect(p1).toBe(p2);
+      expect(authRef!.loggingOut()).toBe(true);
+
+      await waitFor(() => {
+        expect(resolveLogoutPost).not.toBeNull();
+      });
+      expect(logoutPostCount).toBe(1);
+
+      currentUser = null;
+      resolveLogoutPost!(jsonResponse({ logoutUrl: null }));
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1).toEqual({});
+      expect(r2).toEqual({});
+      expect(authRef!.loggingOut()).toBe(false);
+      host2.remove();
+    } finally {
+      if (originalSw) {
+        Object.defineProperty(navigator, "serviceWorker", originalSw);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      }
+      if (originalPm) {
+        Object.defineProperty(window, "PushManager", originalPm);
+      } else {
+        delete (window as unknown as Record<string, unknown>).PushManager;
+      }
+      if (originalNotif) {
+        Object.defineProperty(window, "Notification", originalNotif);
+      } else {
+        delete (window as unknown as Record<string, unknown>).Notification;
       }
     }
   });

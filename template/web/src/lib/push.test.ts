@@ -13,6 +13,7 @@ import {
   subscribeToPush,
   unsubscribeFromPush,
   urlBase64ToUint8Array,
+  waitForActiveRegistration,
   type BrowserPushSubscriptionLike,
 } from "./push";
 
@@ -190,6 +191,32 @@ describe("push helpers", () => {
     expect(missing).toEqual({
       subscribed: false,
       endpoint: "https://push.example.com/sub/device",
+    });
+
+    const rotatedSub = makeFakeSub({
+      endpoint: "https://push.example.com/sub/rotated",
+      applicationServerKey: urlBase64ToUint8Array("AAAA").buffer,
+    });
+    const rotated = await isDeviceSubscribedOnServer({
+      vapidPublicKey: "BBBB",
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => rotatedSub,
+          subscribe: vi.fn(),
+        },
+      }),
+      listSubscriptions: async () => ({
+        subscriptions: [
+          {
+            endpoint: "https://push.example.com/sub/rotated",
+            createdAt: "2026-12-05T00:00:00Z",
+          },
+        ],
+      }),
+    });
+    expect(rotated).toEqual({
+      subscribed: false,
+      endpoint: "https://push.example.com/sub/rotated",
     });
   });
 
@@ -378,6 +405,25 @@ describe("push helpers", () => {
     expect(subReject.ok).toBe(false);
     expect(subReject.error).toMatch(/Could not subscribe/);
 
+    const getSubReject = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "granted",
+      getVapidKey: async () => ({ enabled: true, publicKey: "BBBB" }),
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => {
+            throw new Error("push manager error");
+          },
+          subscribe: vi.fn(),
+        },
+      }),
+    });
+    expect(getSubReject).toEqual({
+      ok: false,
+      permission: "granted",
+      error: "Could not inspect browser push subscription.",
+    });
+
     // Preserves subscription already owned by new user; invalidates foreign subscription.
     const ownedUnsub = vi.fn(async () => true);
     const ownedSub = makeFakeSub({
@@ -565,5 +611,294 @@ describe("push helpers", () => {
         }
       }
     }
+  });
+
+  it("subscribes directly in one tap when VAPID key and active registration are pre-warmed", async () => {
+    const requestPermission = vi.fn(async () => "granted" as NotificationPermission);
+    const getVapidKey = vi.fn(async () => ({ enabled: true, publicKey: "BAECAwQ" }));
+    const createdSub = makeFakeSub({ endpoint: "https://web.push.apple.com/one-tap" });
+    const subscribe = vi.fn(async () => createdSub);
+    const postSubscribe = vi.fn(async () => ({ ok: true }));
+
+    const resultPromise = subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "default",
+      requestPermission,
+      getVapidKey,
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => null),
+          subscribe,
+        },
+      },
+      postSubscribe,
+      expectedUserId: "user-1",
+    });
+    // Must invoke pushManager.subscribe() synchronously before any await so WebKit preserves user activation.
+    expect(subscribe).toHaveBeenCalledTimes(1);
+
+    const result = await resultPromise;
+    expect(result).toEqual({
+      ok: true,
+      endpoint: "https://web.push.apple.com/one-tap",
+      permission: "granted",
+    });
+    expect(requestPermission).not.toHaveBeenCalled();
+    expect(getVapidKey).not.toHaveBeenCalled();
+    expect(postSubscribe).toHaveBeenCalledWith(
+      {
+        endpoint: "https://web.push.apple.com/one-tap",
+        keys: { p256dh: "BTestKey", auth: "TestAuth" },
+      },
+      "user-1",
+    );
+
+    // Reports blocked permission if user declines the native prompt inside subscribe().
+    let perm: NotificationPermission = "default";
+    const deniedRes = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => perm,
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => null),
+          subscribe: vi.fn(async () => {
+            perm = "denied";
+            throw new DOMException("User denied push permission", "NotAllowedError");
+          }),
+        },
+      },
+    });
+    expect(deniedRes).toEqual({
+      ok: false,
+      permission: "denied",
+      error: "Notification permission is blocked in browser settings.",
+    });
+
+    // Stale session before postSubscribe skips server write and tears down local sub.
+    const staleUnsub = vi.fn(async () => true);
+    const stalePost = vi.fn(async () => ({ ok: true }));
+    const staleBeforeSave = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "default",
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => null),
+          subscribe: vi.fn(async () => makeFakeSub({ unsubscribe: staleUnsub })),
+        },
+      },
+      isStale: () => true,
+      postSubscribe: stalePost,
+    });
+    expect(staleBeforeSave.ok).toBe(false);
+    expect(stalePost).not.toHaveBeenCalled();
+    expect(staleUnsub).toHaveBeenCalledTimes(1);
+
+    // Stale session after postSubscribe tears down the newly created local sub.
+    let becameStale = false;
+    const lateStaleUnsub = vi.fn(async () => true);
+    const staleAfterSave = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "default",
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => null),
+          subscribe: vi.fn(async () => makeFakeSub({ unsubscribe: lateStaleUnsub })),
+        },
+      },
+      isStale: () => becameStale,
+      postSubscribe: async () => {
+        becameStale = true;
+        return { ok: true };
+      },
+    });
+    expect(staleAfterSave.ok).toBe(false);
+    expect(lateStaleUnsub).toHaveBeenCalledTimes(1);
+
+    // Account switch where the newly active user already claimed the same endpoint
+    // preserves that browser subscription instead of tearing it down.
+    const claimedUnsub = vi.fn(async () => true);
+    const claimedSwitch = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "default",
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => null),
+          subscribe: vi.fn(async () =>
+            makeFakeSub({
+              endpoint: "https://web.push.apple.com/claimed-by-b",
+              unsubscribe: claimedUnsub,
+            }),
+          ),
+        },
+      },
+      isStale: () => true,
+      isActiveSession: () => true,
+      listSubscriptions: async () => ({
+        subscriptions: [
+          {
+            endpoint: "https://web.push.apple.com/claimed-by-b",
+            createdAt: "2026-12-06T00:00:00Z",
+          },
+        ],
+      }),
+    });
+    expect(claimedSwitch.ok).toBe(false);
+    expect(claimedUnsub).not.toHaveBeenCalled();
+
+    // Account switch where the newly active user does NOT own the endpoint still unsubscribes it.
+    let switchedAfterSave = false;
+    const unclaimedUnsub = vi.fn(async () => true);
+    const unclaimedSwitch = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "default",
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => null),
+          subscribe: vi.fn(async () =>
+            makeFakeSub({
+              endpoint: "https://web.push.apple.com/unclaimed",
+              unsubscribe: unclaimedUnsub,
+            }),
+          ),
+        },
+      },
+      isStale: () => switchedAfterSave,
+      isActiveSession: () => true,
+      postSubscribe: async () => {
+        switchedAfterSave = true;
+        return { ok: true };
+      },
+      listSubscriptions: async () => ({ subscriptions: [] }),
+    });
+    expect(unclaimedSwitch.ok).toBe(false);
+    expect(unclaimedUnsub).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers Service Worker registration in waitForActiveRegistration and bounds rejecting/stalled hooks", async () => {
+    const fakeReg = (active: boolean) =>
+      ({ active: active ? ({} as ServiceWorker) : null }) as ServiceWorkerRegistration;
+    const neverReady = () => new Promise<ServiceWorkerRegistration>(() => {});
+
+    let activated = false;
+    const register = vi.fn(async () => {
+      activated = true;
+      return fakeReg(false);
+    });
+    const reg = await waitForActiveRegistration({
+      getRegistration: async () => (activated ? fakeReg(true) : undefined),
+      ready: neverReady,
+      register,
+      timeoutMs: 1000,
+      pollIntervalMs: 5,
+    });
+    expect(reg.active).toBeTruthy();
+    expect(register).toHaveBeenCalledTimes(1);
+
+    const skippedRegister = vi.fn(async () => fakeReg(true));
+    let polls = 0;
+    const reg2 = await waitForActiveRegistration({
+      getRegistration: async () => {
+        polls += 1;
+        return polls >= 2
+          ? fakeReg(true)
+          : ({ active: null, installing: {} } as unknown as ServiceWorkerRegistration);
+      },
+      ready: neverReady,
+      register: skippedRegister,
+      timeoutMs: 1000,
+      pollIntervalMs: 5,
+    });
+    expect(reg2.active).toBeTruthy();
+    expect(skippedRegister).not.toHaveBeenCalled();
+
+    const rejectingRegister = vi.fn(async () => {
+      throw new Error("register failed");
+    });
+    await expect(
+      waitForActiveRegistration({
+        getRegistration: async () => undefined,
+        ready: neverReady,
+        register: rejectingRegister,
+        timeoutMs: 35,
+        pollIntervalMs: 10,
+      }),
+    ).rejects.toThrow(/did not become active/);
+
+    const stalledRegister = vi.fn(
+      () => new Promise<ServiceWorkerRegistration | undefined>(() => {}),
+    );
+    await expect(
+      waitForActiveRegistration({
+        getRegistration: async () => undefined,
+        ready: neverReady,
+        register: stalledRegister,
+        timeoutMs: 35,
+        pollIntervalMs: 10,
+      }),
+    ).rejects.toThrow(/did not become active/);
+
+    const skippedOnStalledFirst = vi.fn(async () => fakeReg(true));
+    await expect(
+      waitForActiveRegistration({
+        getRegistration: () => new Promise<ServiceWorkerRegistration | undefined>(() => {}),
+        ready: neverReady,
+        register: skippedOnStalledFirst,
+        timeoutMs: 35,
+        pollIntervalMs: 10,
+      }),
+    ).rejects.toThrow(/did not become active/);
+    expect(skippedOnStalledFirst).not.toHaveBeenCalled();
+
+    let lookupCalls = 0;
+    await expect(
+      waitForActiveRegistration({
+        getRegistration: () => {
+          lookupCalls += 1;
+          return lookupCalls === 1
+            ? Promise.resolve(undefined)
+            : new Promise<ServiceWorkerRegistration | undefined>(() => {});
+        },
+        ready: neverReady,
+        timeoutMs: 35,
+        pollIntervalMs: 5,
+      }),
+    ).rejects.toThrow(/did not become active/);
+
+    // Installing worker that fails after initial lookup triggers once-only recovery during polling.
+    let phase = 0;
+    const recoverAfterInstallFail = vi.fn(async () => {
+      phase = 2;
+      return fakeReg(false);
+    });
+    const recoveredReg = await waitForActiveRegistration({
+      getRegistration: async () => {
+        if (phase === 0) {
+          phase = 1;
+          return { active: null, installing: {} } as unknown as ServiceWorkerRegistration;
+        }
+        if (phase === 1) {
+          return undefined;
+        }
+        return fakeReg(true);
+      },
+      ready: neverReady,
+      register: recoverAfterInstallFail,
+      timeoutMs: 1000,
+      pollIntervalMs: 5,
+    });
+    expect(recoveredReg.active).toBeTruthy();
+    expect(recoverAfterInstallFail).toHaveBeenCalledTimes(1);
   });
 });

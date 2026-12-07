@@ -146,8 +146,13 @@ async fn serve_spa(uri: Uri) -> Response {
         && let Some(asset) = WebAssets::get(path)
     {
         let mime = mime_guess::from_path(path).first_or_octet_stream();
+        // Keep `no-transform` on HTML so edge proxies (e.g. Cloudflare) do not
+        // inject scripts that break the service worker's precache integrity hash,
+        // while leaving JS/CSS bundles eligible for edge Brotli/gzip compression.
         let cache = if path.starts_with("assets/") {
             "public, max-age=31536000, immutable"
+        } else if path == "index.html" {
+            "no-cache, no-transform"
         } else {
             "no-cache"
         };
@@ -184,7 +189,10 @@ async fn serve_spa(uri: Uri) -> Response {
                     CONTENT_TYPE,
                     HeaderValue::from_static("text/html; charset=utf-8"),
                 ),
-                (CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                (
+                    CACHE_CONTROL,
+                    HeaderValue::from_static("no-cache, no-transform"),
+                ),
             ],
             index.data.into_owned(),
         )
@@ -322,6 +330,25 @@ mod tests {
         assert_eq!(icon.status(), StatusCode::OK);
         assert_eq!(icon.headers()[CONTENT_TYPE], "image/png");
         assert_eq!(icon.headers()[CACHE_CONTROL], "no-cache");
+
+        let index = serve_spa(Uri::from_static("/index.html")).await;
+        assert_eq!(index.status(), StatusCode::OK);
+        assert_eq!(index.headers()[CACHE_CONTROL], "no-cache, no-transform");
+
+        let spa_root = serve_spa(Uri::from_static("/")).await;
+        assert_eq!(spa_root.status(), StatusCode::OK);
+        assert_eq!(spa_root.headers()[CACHE_CONTROL], "no-cache, no-transform");
+
+        let asset_path = WebAssets::iter()
+            .find(|p| p.starts_with("assets/"))
+            .expect("embedded assets/* bundle file");
+        let asset_uri: Uri = format!("/{asset_path}").parse().unwrap();
+        let asset = serve_spa(asset_uri).await;
+        assert_eq!(asset.status(), StatusCode::OK);
+        assert_eq!(
+            asset.headers()[CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
 
         let missing = serve_spa(Uri::from_static("/missing-icon.png")).await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);

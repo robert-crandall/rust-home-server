@@ -3,6 +3,17 @@
   import { api, type ApiToken, type CreatedApiToken, type User } from "../lib/api/client";
   import { useAuth } from "../lib/auth.svelte";
   import { useOffline } from "../lib/offline/store.svelte";
+  import {
+    getPushCapability,
+    getVapidPublicKey,
+    isDeviceSubscribedOnServer,
+    sendTestNotification,
+    subscribeToPush,
+    unsubscribeFromPush,
+    waitForAppServiceWorker,
+    type PushCapability,
+    type PushRegistrationLike,
+  } from "../lib/push";
   import { useToast } from "../lib/toast.svelte";
 
   function detectBrowserTimezone(): string | null {
@@ -68,6 +79,13 @@
   } | null>(null);
   let tokenError = $state<string | null>(null);
   let creating = $state(false);
+  let pushServerEnabled = $state(false);
+  let vapidPublicKey = $state<string | null>(null);
+  let pushCapability = $state<PushCapability>(getPushCapability());
+  let pushSubscribed = $state(false);
+  let pushBusy = $state(false);
+  let pushWarmingSw = $state(false);
+  let pushError = $state<string | null>(null);
 
   const canCopy = $derived(
     typeof navigator !== "undefined" && Boolean(navigator.clipboard?.writeText),
@@ -78,11 +96,160 @@
     listSupportedTimezones(currentTimezone, browserTimezone),
   );
   const timezoneDisabled = $derived(auth.updatingProfile() || !offline.online());
+  const pushControlsDisabled = $derived(
+    pushBusy || auth.loggingOut() || !offline.online(),
+  );
 
   let headingEl = $state<HTMLHeadingElement | undefined>(undefined);
   let timezoneSelectEl = $state<HTMLSelectElement | undefined>(undefined);
   let tokenLoadSeq = 0;
+  let pushLoadSeq = 0;
+  let activeRegistration: PushRegistrationLike | null = null;
   let mounted = true;
+
+  function warmActiveRegistration() {
+    if (
+      pushWarmingSw ||
+      activeRegistration?.active ||
+      typeof navigator === "undefined" ||
+      !("serviceWorker" in navigator)
+    ) {
+      return;
+    }
+    pushWarmingSw = true;
+    void waitForAppServiceWorker()
+      .then((reg) => {
+        if (mounted && reg.active) {
+          activeRegistration = reg as unknown as PushRegistrationLike;
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (mounted) {
+          pushWarmingSw = false;
+        }
+      });
+  }
+
+  async function refreshPushState() {
+    if (pushBusy || auth.loggingOut()) return;
+    const seq = ++pushLoadSeq;
+    const capability = getPushCapability();
+    pushCapability = capability;
+
+    const vapid = await getVapidPublicKey();
+    if (!mounted || seq !== pushLoadSeq || pushBusy || auth.loggingOut()) return;
+    // Preserve the previously known state on transient/offline fetch errors so
+    // the Notifications card (and its offline hint) stays visible.
+    if (vapid.error) return;
+    if (!vapid.enabled || !vapid.publicKey) {
+      pushServerEnabled = false;
+      vapidPublicKey = null;
+      pushSubscribed = false;
+      return;
+    }
+
+    pushServerEnabled = true;
+    vapidPublicKey = vapid.publicKey;
+
+    if (capability.supported && !activeRegistration?.active && !pushWarmingSw) {
+      activeRegistration = null;
+      warmActiveRegistration();
+    }
+
+    if (!capability.supported || capability.permission !== "granted") {
+      pushSubscribed = false;
+      return;
+    }
+
+    const status = await isDeviceSubscribedOnServer({
+      vapidPublicKey: vapid.publicKey,
+    });
+    if (!mounted || seq !== pushLoadSeq || pushBusy || auth.loggingOut()) return;
+    if (!status.error) {
+      pushSubscribed = status.subscribed;
+    }
+  }
+
+  async function handleEnablePush() {
+    if (pushBusy || pushWarmingSw || auth.loggingOut() || !offline.online()) return;
+    const initiatingUserId = user.id;
+    const initiatingSessionEpoch = auth.sessionEpoch();
+    ++pushLoadSeq;
+    pushBusy = true;
+    pushError = null;
+    try {
+      const result = await subscribeToPush({
+        vapidPublicKey,
+        activeRegistration,
+        expectedUserId: initiatingUserId,
+        isStale: () =>
+          !mounted ||
+          auth.loggingOut() ||
+          auth.sessionEpoch() !== initiatingSessionEpoch ||
+          auth.user()?.id !== initiatingUserId,
+        isActiveSession: () => !auth.loggingOut() && Boolean(auth.user()),
+      });
+      if (!mounted) return;
+      pushCapability = getPushCapability();
+      if (!result.ok) {
+        pushError = result.error ?? "Could not enable notifications.";
+        return;
+      }
+      pushSubscribed = true;
+      toast.showToast("Notifications enabled on this device");
+    } catch {
+      if (mounted) {
+        pushCapability = getPushCapability();
+        pushError = "Could not enable notifications.";
+      }
+    } finally {
+      if (mounted) {
+        pushBusy = false;
+      }
+    }
+  }
+
+  async function handleDisablePush() {
+    if (pushBusy || auth.loggingOut() || !offline.online()) return;
+    ++pushLoadSeq;
+    pushBusy = true;
+    pushError = null;
+    try {
+      const result = await unsubscribeFromPush();
+      if (!mounted) return;
+      if (!result.ok) {
+        pushError = result.error ?? "Could not disable notifications.";
+        return;
+      }
+      pushSubscribed = false;
+      toast.showToast("Notifications disabled on this device");
+    } finally {
+      if (mounted) {
+        pushBusy = false;
+      }
+    }
+  }
+
+  async function handleTestPush() {
+    if (pushBusy || auth.loggingOut() || !offline.online()) return;
+    pushBusy = true;
+    pushError = null;
+    try {
+      const result = await sendTestNotification();
+      if (!mounted) return;
+      if (!result.ok) {
+        pushError = result.error ?? "Could not send test notification.";
+        return;
+      }
+      toast.showToast("Test notification sent");
+    } finally {
+      if (mounted) {
+        pushBusy = false;
+        void refreshPushState();
+      }
+    }
+  }
 
   async function saveTimezone(nextTimezone: string) {
     const prevTimezone = currentTimezone;
@@ -140,9 +307,25 @@
   onMount(() => {
     headingEl?.focus();
     void loadTokens();
+    void refreshPushState();
+    const onRefreshPush = () => {
+      void refreshPushState();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void refreshPushState();
+      }
+    };
+    window.addEventListener("focus", onRefreshPush);
+    window.addEventListener("online", onRefreshPush);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       mounted = false;
       ++tokenLoadSeq;
+      ++pushLoadSeq;
+      window.removeEventListener("focus", onRefreshPush);
+      window.removeEventListener("online", onRefreshPush);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   });
 
@@ -326,6 +509,85 @@
       </div>
     </div>
   </section>
+
+  {#if pushServerEnabled}
+    <section
+      class="card card-border bg-base-100 shadow-sm"
+      aria-labelledby="notifications-heading"
+    >
+      <div class="card-body gap-4">
+        <h2 id="notifications-heading" class="text-base font-semibold">
+          Notifications
+        </h2>
+
+        {#if pushError}
+          <div class="alert alert-error alert-soft text-sm" role="alert">
+            {pushError}
+          </div>
+        {/if}
+
+        {#if pushCapability.requiresHomeScreenInstall}
+          <p class="text-sm text-muted">
+            Add Home App to your Home Screen in Safari to enable notifications
+            on this device.
+          </p>
+        {:else if !pushCapability.supported}
+          <p class="text-sm text-muted">
+            Notifications are not supported in this browser.
+          </p>
+        {:else if pushCapability.permission === "denied"}
+          <p class="text-sm text-muted">
+            Notifications are blocked in your browser settings.
+          </p>
+        {:else if pushSubscribed}
+          <p class="text-sm text-muted">
+            Notifications are enabled on this device.
+          </p>
+          <div class="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              class="btn btn-outline btn-sm"
+              disabled={pushControlsDisabled}
+              onclick={() => void handleTestPush()}
+            >
+              Send test
+            </button>
+            <button
+              type="button"
+              class="btn btn-outline btn-sm"
+              disabled={pushControlsDisabled}
+              onclick={() => void handleDisablePush()}
+            >
+              Disable
+            </button>
+          </div>
+        {:else}
+          <div>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              disabled={pushControlsDisabled || pushWarmingSw}
+              onclick={() => void handleEnablePush()}
+            >
+              {#if pushBusy}
+                Enabling...
+              {:else if pushWarmingSw}
+                Preparing...
+              {:else}
+                Enable notifications
+              {/if}
+            </button>
+          </div>
+        {/if}
+
+        {#if !offline.online()}
+          <p class="text-xs text-muted">
+            Connect to the server to manage notifications.
+          </p>
+        {/if}
+      </div>
+    </section>
+  {/if}
 
   <section
     class="card card-border bg-base-100 shadow-sm"

@@ -1,15 +1,41 @@
 import { notifySwUpdateReady } from "./store.svelte";
 
+let attachRegistration: ((registration: ServiceWorkerRegistration) => void) | null = null;
+const trackedRegistrations = new WeakSet<ServiceWorkerRegistration>();
+
+function canRegisterServiceWorker(force?: boolean): boolean {
+  return (
+    (import.meta.env.PROD || Boolean(force)) &&
+    typeof window !== "undefined" &&
+    typeof navigator !== "undefined" &&
+    "serviceWorker" in navigator &&
+    typeof navigator.serviceWorker.register === "function"
+  );
+}
+
+/**
+ * Register `/sw.js` and attach update tracking once per registration. Safe to
+ * invoke from both boot-time `registerServiceWorker()` and push-setup recovery
+ * after a failed initial install.
+ */
+export async function registerAppServiceWorker(options?: {
+  force?: boolean;
+}): Promise<ServiceWorkerRegistration | undefined> {
+  if (!canRegisterServiceWorker(options?.force)) {
+    return undefined;
+  }
+  const registration = await navigator.serviceWorker.register("/sw.js", {
+    updateViaCache: "none",
+  });
+  attachRegistration?.(registration);
+  return registration;
+}
+
 export function registerServiceWorker(options?: {
   force?: boolean;
   onReload?: () => void;
 }): void {
-  if (
-    (!import.meta.env.PROD && !options?.force) ||
-    typeof window === "undefined" ||
-    typeof navigator === "undefined" ||
-    !("serviceWorker" in navigator)
-  ) {
+  if (!canRegisterServiceWorker(options?.force)) {
     return;
   }
 
@@ -39,47 +65,49 @@ export function registerServiceWorker(options?: {
     }
   });
 
-  const doRegister = () => {
-    navigator.serviceWorker
-      .register("/sw.js", { updateViaCache: "none" })
-      .then((registration) => {
-        let observedInstalling: ServiceWorker | null = null;
-        const watchInstalling = (installing: ServiceWorker | null | undefined) => {
-          if (!installing || installing === observedInstalling) return;
-          observedInstalling = installing;
-          if (installing.state === "installed") {
-            announceWaiting(registration.waiting ?? installing);
-            return;
-          }
-          installing.addEventListener("statechange", () => {
-            if (installing.state === "installed") {
-              announceWaiting(registration.waiting ?? installing);
-            }
-          });
-        };
+  attachRegistration = (registration) => {
+    if (trackedRegistrations.has(registration)) return;
+    trackedRegistrations.add(registration);
 
-        if (registration.waiting) {
-          announceWaiting(registration.waiting);
+    let observedInstalling: ServiceWorker | null = null;
+    const watchInstalling = (installing: ServiceWorker | null | undefined) => {
+      if (!installing || installing === observedInstalling) return;
+      observedInstalling = installing;
+      if (installing.state === "installed") {
+        announceWaiting(registration.waiting ?? installing);
+        return;
+      }
+      installing.addEventListener("statechange", () => {
+        if (installing.state === "installed") {
+          announceWaiting(registration.waiting ?? installing);
         }
-        watchInstalling(registration.installing);
-
-        registration.addEventListener("updatefound", () => {
-          watchInstalling(registration.installing);
-        });
-
-        const checkUpdate = () => {
-          void registration.update().catch(() => {});
-        };
-        window.addEventListener("online", checkUpdate);
-        document.addEventListener("visibilitychange", () => {
-          if (document.visibilityState === "visible") {
-            checkUpdate();
-          }
-        });
-      })
-      .catch(() => {
-        // Service worker registration is best-effort (e.g. plain-HTTP LAN or private mode).
       });
+    };
+
+    if (registration.waiting) {
+      announceWaiting(registration.waiting);
+    }
+    watchInstalling(registration.installing);
+
+    registration.addEventListener("updatefound", () => {
+      watchInstalling(registration.installing);
+    });
+
+    const checkUpdate = () => {
+      void registration.update().catch(() => {});
+    };
+    window.addEventListener("online", checkUpdate);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        checkUpdate();
+      }
+    });
+  };
+
+  const doRegister = () => {
+    void registerAppServiceWorker({ force: options?.force }).catch(() => {
+      // Service worker registration is best-effort (e.g. plain-HTTP LAN or private mode).
+    });
   };
 
   if (document.readyState === "complete") {
