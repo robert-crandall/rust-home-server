@@ -267,6 +267,9 @@ pub enum LlmError {
     EmptyResponse {
         provider: ProviderId,
         model: String,
+        finish_reason: Option<FinishReason>,
+        usage: Option<Usage>,
+        detail: Option<String>,
     },
     IncompleteStructuredOutput {
         provider: ProviderId,
@@ -376,11 +379,37 @@ impl fmt::Display for LlmError {
                     "LLM output token budget exhausted on {provider} ({model}): finish_reason=length with empty text (max_output_tokens={max_output_tokens}); raise max_output_tokens"
                 ),
             },
-            Self::EmptyResponse { provider, model } => {
+            Self::EmptyResponse {
+                provider,
+                model,
+                finish_reason,
+                usage,
+                detail,
+            } => {
                 write!(
                     f,
                     "LLM returned an empty response from {provider} ({model})"
-                )
+                )?;
+                let mut meta = Vec::new();
+                if let Some(reason) = finish_reason {
+                    meta.push(format!("finish_reason={reason}"));
+                }
+                if let Some(usage) = usage {
+                    meta.push(format!(
+                        "prompt_tokens={}, completion_tokens={}",
+                        usage.prompt_tokens, usage.completion_tokens
+                    ));
+                    if let Some(reasoning) = usage.reasoning_tokens {
+                        meta.push(format!("reasoning_tokens={reasoning}"));
+                    }
+                }
+                if let Some(detail) = detail.as_deref().filter(|s| !s.is_empty()) {
+                    meta.push(detail.to_string());
+                }
+                if !meta.is_empty() {
+                    write!(f, " ({})", meta.join(", "))?;
+                }
+                Ok(())
             }
             Self::IncompleteStructuredOutput {
                 provider,

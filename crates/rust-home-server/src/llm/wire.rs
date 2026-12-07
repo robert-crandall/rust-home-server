@@ -211,11 +211,15 @@ pub(crate) async fn complete(
         .model
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| params.model.clone());
+    let usage = parsed.usage.map(WireUsage::into_usage);
 
     let Some(choice) = parsed.choices.into_iter().next() else {
         return Err(LlmError::EmptyResponse {
             provider: params.provider,
             model,
+            finish_reason: None,
+            usage,
+            detail: Some("response contained no choices".to_string()),
         });
     };
 
@@ -236,17 +240,23 @@ pub(crate) async fn complete(
         });
     }
 
-    if let Some(refusal) = choice
-        .message
-        .as_ref()
-        .and_then(|msg| msg.refusal.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let refusal = choice.message.as_ref().and_then(|msg| {
+        msg.refusal
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                extract_content_refusal(msg.content.as_ref())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+    });
+    if let Some(refusal) = refusal {
         return Err(LlmError::Refusal {
             provider: params.provider,
             model,
-            refusal: scrub_text(refusal, provider_cfg.api_key.expose()),
+            refusal: scrub_text(&refusal, provider_cfg.api_key.expose()),
         });
     }
 
@@ -257,9 +267,8 @@ pub(crate) async fn complete(
         });
     }
 
-    let usage = parsed.usage.map(WireUsage::into_usage);
-
-    let raw_finish_reason = (!finish_raw.is_empty()).then(|| FinishReason::from_wire(finish_raw));
+    let raw_finish_reason = (!finish_raw.is_empty())
+        .then(|| FinishReason::from_wire(&scrub_text(finish_raw, provider_cfg.api_key.expose())));
     if structured && raw_finish_reason != Some(FinishReason::Stop) {
         return Err(LlmError::IncompleteStructuredOutput {
             provider: params.provider,
@@ -269,14 +278,12 @@ pub(crate) async fn complete(
             reasoning_tokens: usage.and_then(|u| u.reasoning_tokens),
         });
     }
-    let finish_reason = raw_finish_reason.unwrap_or(FinishReason::Stop);
+    let finish_reason = raw_finish_reason.clone().unwrap_or(FinishReason::Stop);
 
-    let text = choice
-        .message
-        .and_then(|msg| msg.content)
-        .unwrap_or_default();
+    let content_val = choice.message.as_ref().and_then(|msg| msg.content.as_ref());
+    let text = extract_content_text(content_val);
 
-    if finish_reason == FinishReason::Length && text.is_empty() {
+    if finish_reason == FinishReason::Length && text.trim().is_empty() {
         return Err(LlmError::OutputBudgetExhausted {
             provider: params.provider,
             model,
@@ -285,10 +292,28 @@ pub(crate) async fn complete(
         });
     }
 
-    if text.is_empty() {
+    if text.trim().is_empty() {
+        let content_shape = describe_content_shape(content_val, provider_cfg.api_key.expose());
+        let reasoning_bytes = choice
+            .message
+            .as_ref()
+            .map(WireMessage::reasoning_bytes)
+            .unwrap_or(0);
+        let mut detail_parts = Vec::new();
+        if text.is_empty() {
+            detail_parts.push(content_shape);
+        } else {
+            detail_parts.push(format!("whitespace-only content ({} bytes)", text.len()));
+        }
+        if reasoning_bytes > 0 {
+            detail_parts.push(format!("reasoning_bytes={reasoning_bytes}"));
+        }
         return Err(LlmError::EmptyResponse {
             provider: params.provider,
             model,
+            finish_reason: raw_finish_reason,
+            usage,
+            detail: Some(detail_parts.join(", ")),
         });
     }
 
@@ -412,10 +437,108 @@ struct WireChoice {
     error: Option<WireError>,
 }
 
+pub(crate) fn extract_content_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter(|part| match part.get("type") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(t)) => matches!(t.as_str(), "text" | "output_text"),
+                Some(_) => false,
+            })
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn extract_content_refusal(content: Option<&Value>) -> Option<String> {
+    let parts = content?.as_array()?;
+    let refusal = parts
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("refusal"))
+        .filter_map(|part| {
+            part.get("refusal")
+                .and_then(Value::as_str)
+                .or_else(|| part.get("text").and_then(Value::as_str))
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    (!refusal.is_empty()).then_some(refusal)
+}
+
+fn describe_content_shape(val: Option<&Value>, api_key: &str) -> String {
+    match val {
+        None => "content_type=missing".to_string(),
+        Some(Value::Null) => "content_type=null".to_string(),
+        Some(Value::Bool(_)) => "content_type=bool".to_string(),
+        Some(Value::Number(_)) => "content_type=number".to_string(),
+        Some(Value::String(_)) => "content_type=string".to_string(),
+        Some(Value::Object(_)) => "content_type=object".to_string(),
+        Some(Value::Array(parts)) => {
+            if parts.is_empty() {
+                return "content_type=array(empty)".to_string();
+            }
+            let mut types = Vec::new();
+            for part in parts.iter().take(8) {
+                let label = match part.get("type").and_then(Value::as_str).map(str::trim) {
+                    Some(t)
+                        if !t.is_empty()
+                            && t.len() <= 32
+                            && (api_key.is_empty() || !t.contains(api_key))
+                            && t.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+                            }) =>
+                    {
+                        t
+                    }
+                    Some(t) if !t.is_empty() => "other",
+                    _ => "untyped",
+                };
+                if !types.contains(&label) {
+                    types.push(label);
+                }
+            }
+            format!("content_type=array(parts=[{}])", types.join(","))
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct WireMessage {
-    content: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    content: Option<Value>,
     refusal: Option<String>,
+    // Diagnostic-only fields stay untyped `Value` so provider-specific schema
+    // variations never fail decoding of an otherwise valid completion.
+    reasoning: Option<Value>,
+    reasoning_content: Option<Value>,
+    reasoning_details: Option<Value>,
+}
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+impl WireMessage {
+    fn reasoning_bytes(&self) -> usize {
+        let str_len = |val: Option<&Value>| val.and_then(Value::as_str).map(str::len).unwrap_or(0);
+        let plain = str_len(self.reasoning.as_ref()).max(str_len(self.reasoning_content.as_ref()));
+        let details = match self.reasoning_details.as_ref() {
+            Some(Value::String(s)) => s.len(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| str_len(item.get("text")) + str_len(item.get("summary")))
+                .sum(),
+            _ => 0,
+        };
+        plain.max(details)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -426,18 +549,25 @@ pub(crate) struct WireUsage {
     pub(crate) completion_tokens: u32,
     #[serde(default)]
     pub(crate) total_tokens: u32,
+    pub(crate) reasoning_tokens: Option<Value>,
     pub(crate) completion_tokens_details: Option<WireCompletionTokensDetails>,
 }
 
 impl WireUsage {
     pub(crate) fn into_usage(self) -> Usage {
+        let top_level_reasoning = self
+            .reasoning_tokens
+            .as_ref()
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
         Usage {
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
             total_tokens: self.total_tokens,
             reasoning_tokens: self
                 .completion_tokens_details
-                .and_then(|d| d.reasoning_tokens),
+                .and_then(|d| d.reasoning_tokens)
+                .or(top_level_reasoning),
         }
     }
 }
