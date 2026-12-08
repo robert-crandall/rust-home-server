@@ -529,8 +529,18 @@ pub(crate) fn normalize_cleanup_endpoint(raw: &str) -> Result<(String, String), 
     Ok((trimmed.to_string(), canonical))
 }
 
+/// Endpoints discovered from a specific session row, paired with that session's
+/// token hash so revocation only deletes rows still owned by that session.
+pub(crate) type SessionPushEndpoints<'a> = (&'a [u8], &'a [(String, String)]);
+
 /// Atomically deletes any matching push subscriptions owned by `user_id` and
 /// records bounded per-user revocation tombstones for valid endpoints.
+///
+/// Endpoints in `explicit_endpoints` are always deleted and tombstoned for
+/// `user_id`. Endpoints in `session_endpoints` (discovered by session lookup
+/// before acquiring locks) are only deleted and tombstoned if their row still
+/// matches `session_token_hash` under the lock, preventing a logout from
+/// revoking an endpoint that another session of the same user just refreshed.
 ///
 /// Acquires per-endpoint advisory locks in strictly ascending canonical order
 /// followed by `users FOR NO KEY UPDATE`, preserving the global lock order
@@ -539,18 +549,32 @@ pub(crate) fn normalize_cleanup_endpoint(raw: &str) -> Result<(String, String), 
 pub(crate) async fn revoke_user_push_endpoints_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,
-    endpoints: &[(String, String)],
+    explicit_endpoints: &[(String, String)],
+    session_endpoints: Option<SessionPushEndpoints<'_>>,
 ) -> Result<bool, sqlx::Error> {
-    if endpoints.is_empty() {
-        return Ok(false);
+    let mut by_canonical: BTreeMap<String, (Vec<String>, bool)> = BTreeMap::new();
+    for (raw, canonical) in explicit_endpoints {
+        let entry = by_canonical
+            .entry(canonical.clone())
+            .or_insert_with(|| (Vec::new(), true));
+        entry.1 = true;
+        if !entry.0.iter().any(|existing| existing == raw) {
+            entry.0.push(raw.clone());
+        }
+    }
+    if let Some((_, sess_eps)) = session_endpoints {
+        for (raw, canonical) in sess_eps {
+            let entry = by_canonical
+                .entry(canonical.clone())
+                .or_insert_with(|| (Vec::new(), false));
+            if !entry.0.iter().any(|existing| existing == raw) {
+                entry.0.push(raw.clone());
+            }
+        }
     }
 
-    let mut by_canonical: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (raw, canonical) in endpoints {
-        let variants = by_canonical.entry(canonical.clone()).or_default();
-        if !variants.iter().any(|existing| existing == raw) {
-            variants.push(raw.clone());
-        }
+    if by_canonical.is_empty() {
+        return Ok(false);
     }
 
     for canonical in by_canonical.keys() {
@@ -569,9 +593,39 @@ pub(crate) async fn revoke_user_push_endpoints_tx(
         return Ok(false);
     }
 
+    let session_hash = session_endpoints.map(|(h, _)| h);
     let mut wrote_tombstone = false;
-    for (canonical, raw_variants) in &by_canonical {
-        if validate_endpoint(canonical).is_ok() {
+    for (canonical, (raw_variants, is_explicit)) in &by_canonical {
+        let should_tombstone = if *is_explicit {
+            sqlx::query(
+                "DELETE FROM push_subscriptions
+                 WHERE user_id = $1 AND (endpoint = $2 OR endpoint = ANY($3))",
+            )
+            .bind(user_id)
+            .bind(canonical)
+            .bind(raw_variants)
+            .execute(&mut **tx)
+            .await?;
+            true
+        } else if let Some(hash) = session_hash {
+            let res = sqlx::query(
+                "DELETE FROM push_subscriptions
+                 WHERE user_id = $1
+                   AND session_token_hash = $2
+                   AND (endpoint = $3 OR endpoint = ANY($4))",
+            )
+            .bind(user_id)
+            .bind(hash)
+            .bind(canonical)
+            .bind(raw_variants)
+            .execute(&mut **tx)
+            .await?;
+            res.rows_affected() > 0
+        } else {
+            false
+        };
+
+        if should_tombstone && validate_endpoint(canonical).is_ok() {
             sqlx::query(
                 "INSERT INTO push_endpoint_revocations (user_id, endpoint, revoked_at)
                  VALUES ($1, $2, now())
@@ -584,16 +638,6 @@ pub(crate) async fn revoke_user_push_endpoints_tx(
             .await?;
             wrote_tombstone = true;
         }
-
-        sqlx::query(
-            "DELETE FROM push_subscriptions
-             WHERE user_id = $1 AND (endpoint = $2 OR endpoint = ANY($3))",
-        )
-        .bind(user_id)
-        .bind(canonical)
-        .bind(raw_variants)
-        .execute(&mut **tx)
-        .await?;
     }
 
     if wrote_tombstone {
@@ -627,6 +671,7 @@ pub(crate) async fn revoke_user_push_endpoint_tx(
         tx,
         user_id,
         &[(raw_endpoint.to_string(), canonical_endpoint.to_string())],
+        None,
     )
     .await
 }

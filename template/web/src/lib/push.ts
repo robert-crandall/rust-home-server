@@ -384,13 +384,37 @@ let pushMutationGen = 0;
 const namedLockChains = new Map<string, Promise<void>>();
 
 /**
+ * Runs an async request with both an `AbortSignal` and a hard `Promise.race`
+ * deadline so real fetches abort promptly and promises that ignore abort still
+ * stop waiting at `timeoutMs`.
+ */
+export async function runWithAbortTimeout<T>(
+  fn: (signal: AbortSignal | undefined) => Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  const controller =
+    typeof AbortController !== "undefined" ? new AbortController() : null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller?.abort();
+      reject(new Error("Request timed out"));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([fn(controller?.signal), timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
  * Serializes cross-tab lifecycle mutations under a named Web Lock when
  * available, falling back to an in-tab FIFO promise chain.
  */
 export async function withNamedLock<T>(
   name: string,
   fn: () => Promise<T>,
-  options?: { timeoutMs?: number },
 ): Promise<T> {
   const webLocks =
     typeof navigator !== "undefined"
@@ -399,35 +423,13 @@ export async function withNamedLock<T>(
             locks?: {
               request: <R>(
                 lockName: string,
-                optionsOrCallback:
-                  | { signal?: AbortSignal }
-                  | (() => Promise<R>),
-                callback?: () => Promise<R>,
+                callback: () => Promise<R>,
               ) => Promise<R>;
             };
           }
         ).locks
       : undefined;
   if (webLocks?.request) {
-    if (options?.timeoutMs !== undefined && typeof AbortController !== "undefined") {
-      const controller = new AbortController();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let acquired = false;
-      timer = setTimeout(() => {
-        if (!acquired) {
-          controller.abort();
-        }
-      }, options.timeoutMs);
-      try {
-        return await webLocks.request(name, { signal: controller.signal }, async () => {
-          acquired = true;
-          if (timer !== undefined) clearTimeout(timer);
-          return fn();
-        });
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-      }
-    }
     return webLocks.request(name, fn);
   }
   const prev = namedLockChains.get(name) ?? Promise.resolve();
@@ -436,16 +438,7 @@ export async function withNamedLock<T>(
     release = resolve;
   });
   namedLockChains.set(name, next);
-  try {
-    if (options?.timeoutMs !== undefined) {
-      await withTimeout(prev, options.timeoutMs);
-    } else {
-      await prev;
-    }
-  } catch (err) {
-    release();
-    throw err;
-  }
+  await prev;
   try {
     return await fn();
   } finally {
@@ -456,15 +449,8 @@ export async function withNamedLock<T>(
   }
 }
 
-async function withPushLock<T>(
-  fn: () => Promise<T>,
-  timeoutMs?: number,
-): Promise<T> {
-  return withNamedLock(
-    PUSH_LOCK_NAME,
-    fn,
-    timeoutMs !== undefined ? { timeoutMs } : undefined,
-  );
+async function withPushLock<T>(fn: () => Promise<T>): Promise<T> {
+  return withNamedLock(PUSH_LOCK_NAME, fn);
 }
 
 async function defaultPostSubscribe(
@@ -700,35 +686,19 @@ export async function subscribeToPush(
     body: SubscribePushRequest,
     expectedUserId?: string,
   ): Promise<PostSubscribeResult> => {
-    if (deps.postSubscribe) {
-      try {
-        return await withTimeout(
-          deps.postSubscribe(body, expectedUserId),
-          subscribeTimeoutMs,
-        );
-      } catch {
-        return {
-          ok: false,
-          error: "Could not save push subscription. Please try again.",
-        };
-      }
-    }
-    const controller =
-      typeof AbortController !== "undefined" ? new AbortController() : null;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const req = defaultPostSubscribe(body, expectedUserId, controller?.signal);
-      if (controller) {
-        timer = setTimeout(() => controller.abort(), subscribeTimeoutMs);
-      }
-      return await withTimeout(req, subscribeTimeoutMs);
+      return await runWithAbortTimeout(
+        (signal) =>
+          deps.postSubscribe
+            ? deps.postSubscribe(body, expectedUserId)
+            : defaultPostSubscribe(body, expectedUserId, signal),
+        subscribeTimeoutMs,
+      );
     } catch {
       return {
         ok: false,
         error: "Could not save push subscription. Please try again.",
       };
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
     }
   };
 
@@ -885,54 +855,79 @@ export async function subscribeToPush(
       };
     }
 
-    let sub = toDeviceSubscription(rawSub);
-    if (deps.isStale?.()) {
-      if (createdLocally) {
-        await rollbackStaleLocalSubscription(sub, deps);
+    // Save the subscription, rotating once locally if the server rejects a
+    // reused endpoint as owned by another user (409) or previously revoked (410).
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const sub = toDeviceSubscription(rawSub);
+      if (deps.isStale?.()) {
+        if (createdLocally) {
+          await rollbackStaleLocalSubscription(sub, deps, subscribeTimeoutMs);
+        }
+        return {
+          ok: false,
+          permission,
+          error: "Session changed; notifications were not enabled.",
+        };
       }
-      return {
-        ok: false,
-        permission,
-        error: "Session changed; notifications were not enabled.",
-      };
-    }
-    if (!sub.endpoint || !sub.keys) {
-      if (createdLocally) {
-        await withTimeout(
-          sub.unsubscribe().catch(() => false),
-          subscribeTimeoutMs,
-        ).catch(() => false);
+      if (!sub.endpoint || !sub.keys) {
+        if (createdLocally) {
+          await unsubscribeBounded(sub, subscribeTimeoutMs);
+        }
+        return {
+          ok: false,
+          permission,
+          error: "Browser returned an incomplete push subscription.",
+        };
       }
-      return {
-        ok: false,
-        permission,
-        error: "Browser returned an incomplete push subscription.",
-      };
-    }
 
-    let saved = await postWithTimeout(
-      {
-        endpoint: sub.endpoint,
-        keys: sub.keys,
-      },
-      deps.expectedUserId,
-    );
+      const saved = await postWithTimeout(
+        {
+          endpoint: sub.endpoint,
+          keys: sub.keys,
+        },
+        deps.expectedUserId,
+      );
 
-    // If the server rejected a reused endpoint because another user owns it
-    // (409 foreign) or this user previously revoked it (410 revoked), rotate
-    // once locally to mint a fresh endpoint and retry the save.
-    if (
-      !saved.ok &&
-      (saved.endpointForeign || saved.endpointRevoked) &&
-      !saved.userMismatch &&
-      !deps.isStale?.() &&
-      activeReg &&
-      applicationServerKey
-    ) {
-      const removed = await withTimeout(
-        rawSub.unsubscribe().catch(() => false),
-        subscribeTimeoutMs,
-      ).catch(() => false);
+      if (saved.ok) {
+        if (deps.isStale?.()) {
+          if (createdLocally) {
+            await rollbackStaleLocalSubscription(sub, deps, subscribeTimeoutMs);
+          }
+          return {
+            ok: false,
+            permission,
+            error: "Session changed; notifications were not enabled.",
+          };
+        }
+        return { ok: true, endpoint: sub.endpoint, permission };
+      }
+
+      const canRotate =
+        attempt === 0 &&
+        (saved.endpointForeign || saved.endpointRevoked) &&
+        !saved.userMismatch &&
+        !deps.isStale?.() &&
+        Boolean(activeReg) &&
+        Boolean(applicationServerKey);
+
+      if (!canRotate) {
+        if (createdLocally) {
+          if (deps.isStale?.() || saved.userMismatch) {
+            await rollbackStaleLocalSubscription(sub, deps, subscribeTimeoutMs);
+          } else {
+            await unsubscribeBounded(sub, subscribeTimeoutMs);
+          }
+        }
+        return {
+          ok: false,
+          permission,
+          error: saved.error ?? "Could not save push subscription.",
+        };
+      }
+
+      const removed =
+        (await unsubscribeBounded(rawSub, subscribeTimeoutMs)) ===
+        "invalidated";
       if (!removed) {
         return {
           ok: false,
@@ -949,9 +944,9 @@ export async function subscribeToPush(
       }
       try {
         rawSub = await withTimeout(
-          activeReg.pushManager.subscribe({
+          activeReg!.pushManager.subscribe({
             userVisibleOnly: true,
-            applicationServerKey,
+            applicationServerKey: applicationServerKey!,
           }),
           subscribeTimeoutMs,
         );
@@ -963,71 +958,24 @@ export async function subscribeToPush(
         };
       }
       createdLocally = true;
-      sub = toDeviceSubscription(rawSub);
-      if (deps.isStale?.()) {
-        await rollbackStaleLocalSubscription(sub, deps);
-        return {
-          ok: false,
-          permission,
-          error: "Session changed; notifications were not enabled.",
-        };
-      }
-      if (!sub.endpoint || !sub.keys) {
-        await withTimeout(
-          sub.unsubscribe().catch(() => false),
-          subscribeTimeoutMs,
-        ).catch(() => false);
-        return {
-          ok: false,
-          permission,
-          error: "Browser returned an incomplete push subscription.",
-        };
-      }
-      saved = await postWithTimeout(
-        {
-          endpoint: sub.endpoint,
-          keys: sub.keys,
-        },
-        deps.expectedUserId,
-      );
     }
 
-    if (!saved.ok) {
-      if (createdLocally) {
-        if (deps.isStale?.() || saved.userMismatch) {
-          await rollbackStaleLocalSubscription(sub, deps);
-        } else {
-          await sub.unsubscribe().catch(() => false);
-        }
-      }
-      return {
-        ok: false,
-        permission,
-        error: saved.error ?? "Could not save push subscription.",
-      };
-    }
-    if (deps.isStale?.()) {
-      if (createdLocally) {
-        await rollbackStaleLocalSubscription(sub, deps);
-      }
-      return {
-        ok: false,
-        permission,
-        error: "Session changed; notifications were not enabled.",
-      };
-    }
-
-    return { ok: true, endpoint: sub.endpoint, permission };
+    return {
+      ok: false,
+      permission,
+      error: "Could not save push subscription.",
+    };
   });
 }
 
 async function rollbackStaleLocalSubscription(
   sub: DevicePushSubscription,
   deps: PushLifecycleDeps,
+  fallbackTimeoutMs = PUSH_CLEANUP_TIMEOUT_MS,
 ): Promise<void> {
+  const timeoutMs = deps.timeoutMs ?? fallbackTimeoutMs;
   if (deps.isActiveSession?.()) {
     const listSubs = deps.listSubscriptions ?? listServerSubscriptions;
-    const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
     try {
       const server = await withTimeout(listSubs(), timeoutMs);
       if (server.error || !server.subscriptions) {
@@ -1045,7 +993,7 @@ async function rollbackStaleLocalSubscription(
       return;
     }
   }
-  await sub.unsubscribe().catch(() => false);
+  await unsubscribeBounded(sub, timeoutMs);
 }
 
 async function unsubscribeBounded(
@@ -1082,8 +1030,10 @@ export async function unsubscribeFromPush(
 
     let rawSub: BrowserPushSubscriptionLike | null;
     try {
-      const reg = await getReg();
-      rawSub = reg ? await reg.pushManager.getSubscription() : null;
+      const reg = await withTimeout(getReg(), timeoutMs);
+      rawSub = reg
+        ? await withTimeout(reg.pushManager.getSubscription(), timeoutMs)
+        : null;
     } catch {
       return { ok: false, error: "Could not inspect browser push subscription." };
     }
@@ -1168,46 +1118,35 @@ export async function removeServerPushSubscription(
 ): Promise<RemoveServerPushResult> {
   if (!endpoint) return "failed";
   const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
-  const controller =
-    !deps.postUnsubscribe && typeof AbortController !== "undefined"
-      ? new AbortController()
-      : null;
-  let abortTimer: ReturnType<typeof setTimeout> | undefined;
-  const run = async (): Promise<RemoveServerPushResult> => {
-    if (deps.postUnsubscribe) {
+  try {
+    return await runWithAbortTimeout(async (signal) => {
+      if (deps.postUnsubscribe) {
+        try {
+          const res = await deps.postUnsubscribe(endpoint, deps.expectedUserId);
+          if (typeof res === "string") return res;
+          return res ? "removed" : "failed";
+        } catch {
+          return "failed";
+        }
+      }
       try {
-        const res = await deps.postUnsubscribe(endpoint, deps.expectedUserId);
-        if (typeof res === "string") return res;
-        return res ? "removed" : "failed";
+        const { response } = await api.POST("/api/push/unsubscribe", {
+          body: { endpoint },
+          ...(signal ? { signal } : {}),
+          ...(deps.expectedUserId
+            ? { headers: { "X-Expected-User-Id": deps.expectedUserId } }
+            : {}),
+        });
+        if (response.headers.get("x-user-mismatch") === "1") {
+          return "user_mismatch";
+        }
+        return response.ok ? "removed" : "failed";
       } catch {
         return "failed";
       }
-    }
-    try {
-      const { response } = await api.POST("/api/push/unsubscribe", {
-        body: { endpoint },
-        ...(controller ? { signal: controller.signal } : {}),
-        ...(deps.expectedUserId
-          ? { headers: { "X-Expected-User-Id": deps.expectedUserId } }
-          : {}),
-      });
-      if (response.headers.get("x-user-mismatch") === "1") {
-        return "user_mismatch";
-      }
-      return response.ok ? "removed" : "failed";
-    } catch {
-      return "failed";
-    }
-  };
-  try {
-    if (controller) {
-      abortTimer = setTimeout(() => controller.abort(), timeoutMs);
-    }
-    return await withTimeout(run(), timeoutMs);
+    }, timeoutMs);
   } catch {
     return "failed";
-  } finally {
-    if (abortTimer !== undefined) clearTimeout(abortTimer);
   }
 }
 
@@ -1272,12 +1211,19 @@ export async function invalidateDevicePushSubscription(
   deps: PushLifecycleDeps = {},
   captured?: DevicePushSubscription,
 ): Promise<InvalidateResult> {
+  if (deps.isStale?.()) {
+    return "absent";
+  }
   const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
   const getReg = deps.getRegistration ?? defaultGetRegistration;
 
   let capturedResult: InvalidateResult | null = null;
   if (captured) {
     capturedResult = await unsubscribeBounded(captured, timeoutMs);
+  }
+
+  if (deps.isStale?.()) {
+    return capturedResult ?? "absent";
   }
 
   let liveSub: BrowserPushSubscriptionLike | null = null;
@@ -1290,6 +1236,9 @@ export async function invalidateDevicePushSubscription(
     return capturedResult ?? "failed";
   }
 
+  if (deps.isStale?.()) {
+    return capturedResult ?? "absent";
+  }
   if (!liveSub) {
     return capturedResult ?? "absent";
   }

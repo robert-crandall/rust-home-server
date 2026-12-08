@@ -12,6 +12,7 @@ import {
   captureDeviceSubscription,
   cleanupForeignDevicePushSubscription,
   invalidateDevicePushSubscription,
+  runWithAbortTimeout,
   withNamedLock,
 } from "./push";
 import { createSignal, type Accessor } from "./reactive.svelte";
@@ -24,25 +25,6 @@ const AUTH_CONTEXT_KEY = Symbol("home-app:auth-context");
 
 function withAuthLock<T>(fn: () => Promise<T>): Promise<T> {
   return withNamedLock(AUTH_LOCK_NAME, fn);
-}
-
-async function runWithAbortTimeout<T>(
-  fn: (signal: AbortSignal) => Promise<T>,
-  timeoutMs: number,
-): Promise<T> {
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      reject(new Error("Request timed out"));
-    }, timeoutMs);
-  });
-  try {
-    return await Promise.race([fn(controller.signal), timeoutPromise]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
 }
 
 interface AuthSnapshot {
@@ -643,21 +625,31 @@ export function createAuthStore(
         if (authSessionId !== startedAuthSessionId) {
           return { aborted: true };
         }
-        authGeneration += 1;
-        advanceSessionEpoch();
-        postLogoutEpoch = sessionEpoch;
-        clearAuthSnapshot();
         if (signingOutUserId) {
           await deleteUserOfflineDatabase(signingOutUserId);
+        }
+        if (authSessionId !== startedAuthSessionId) {
+          return { aborted: true };
         }
         // Bounded, non-throwing local teardown runs before SSO redirect navigation
         // and re-checks the live browser subscription even when a pre-logout
         // snapshot was captured so concurrent E1->E2 rotations are also torn down.
+        const isStale = () => authSessionId !== startedAuthSessionId;
         if (capturedPush.status === "found") {
-          await invalidateDevicePushSubscription({}, capturedPush.subscription);
+          await invalidateDevicePushSubscription(
+            { isStale },
+            capturedPush.subscription,
+          );
         } else {
-          await invalidateDevicePushSubscription();
+          await invalidateDevicePushSubscription({ isStale });
         }
+        if (authSessionId !== startedAuthSessionId) {
+          return { aborted: true };
+        }
+        authGeneration += 1;
+        advanceSessionEpoch();
+        postLogoutEpoch = sessionEpoch;
+        clearAuthSnapshot();
         currentUser = null;
         lastAuthenticatedUserId = null;
         setUserSignal(null);

@@ -652,8 +652,10 @@ pub(crate) async fn resolve_edge_logout_identity(
     if let Some(cf) = &state.cf_access
         && let Some(token) = extract_cf_access_jwt(headers)
     {
-        let Ok(email) = verify_cf_access_email(cf, &token).await else {
-            return Ok(EdgeLogoutIdentity::Unresolved);
+        let email = match verify_cf_access_email(cf, &token).await {
+            Ok(email) => email,
+            Err(err) if err.status.is_server_error() => return Err(err),
+            Err(_) => return Ok(EdgeLogoutIdentity::Unresolved),
         };
         return match find_existing_user_id_by_email(&state.pool, &email).await? {
             Some(id) => Ok(EdgeLogoutIdentity::Resolved(id)),

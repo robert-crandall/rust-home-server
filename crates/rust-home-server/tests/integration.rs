@@ -3895,7 +3895,9 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
             .status(),
         StatusCode::NO_CONTENT
     );
-    // Invalid CF JWT must return 200 + /cdn-cgi/access/logout without falling back to user B's local cookie.
+    // Invalid CF JWT with mismatched X-Expected-User-Id against an active local session for user B
+    // must return 409 + x-user-mismatch: 1 without clearing user B's cookie or session (so user A's
+    // stale tab does not tear down user B's browser push subscription or broadcast logout).
     let cf_b_cookie = rust_home_server::auth::create_session(&tdb.pool, user_b_uuid)
         .await
         .unwrap();
@@ -3918,8 +3920,14 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
         .send()
         .await
         .unwrap();
-    assert_eq!(cf_bad_jwt.status(), StatusCode::OK);
-    // Mismatched X-Expected-User-Id on Unresolved edge logout must preserve user B's local session and cookie.
+    assert_eq!(cf_bad_jwt.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        cf_bad_jwt
+            .headers()
+            .get(rust_home_server::idempotency::USER_MISMATCH_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
     assert!(
         cf_bad_jwt
             .headers()
@@ -3927,8 +3935,6 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
             .is_none(),
         "must not clear user B's session cookie when X-Expected-User-Id belongs to user A"
     );
-    let cf_bad_body: Value = cf_bad_jwt.json().await.unwrap();
-    assert_eq!(cf_bad_body["logoutUrl"], "/cdn-cgi/access/logout");
     let b_session_preserved: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
             .bind(&cf_b_hash)
@@ -3946,7 +3952,8 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
     .unwrap();
     assert_eq!(b_still_present_cf, 1);
 
-    // Matching X-Expected-User-Id on Unresolved edge logout deletes that user's local session row and clears cookie.
+    // Matching X-Expected-User-Id on Unresolved edge logout deletes that user's local session row,
+    // clears the cookie, and returns /cdn-cgi/access/logout.
     let cf_bad_jwt_own = bare
         .post(format!("{cf_url}/api/auth/logout"))
         .header("Cf-Access-Jwt-Assertion", "not-a-valid-jwt")
@@ -3971,6 +3978,8 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
             .get(reqwest::header::SET_COOKIE)
             .is_some()
     );
+    let cf_bad_own_body: Value = cf_bad_jwt_own.json().await.unwrap();
+    assert_eq!(cf_bad_own_body["logoutUrl"], "/cdn-cgi/access/logout");
     let b_session_deleted: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
             .bind(&cf_b_hash)
@@ -4452,6 +4461,112 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
     assert_eq!(
         other_device_rows, 1,
         "other device session S2 subscription must stay intact"
+    );
+
+    // 7b. Barrier E: if another session S2 of the same user refreshes an endpoint between
+    //     S1's logout session-endpoint SELECT and endpoint advisory lock acquisition,
+    //     S1's session-scoped logout must NOT delete or tombstone S2's refreshed row.
+    let s1_refresh_token = rust_home_server::auth::create_session(&tdb.pool, user_a_uuid)
+        .await
+        .unwrap();
+    let s1_refresh_cookie = format!(
+        "{}={s1_refresh_token}",
+        rust_home_server::AppMeta::DEFAULT.session_cookie
+    );
+    let s2_hash = rust_home_server::auth::sha256_bytes(&s2_token);
+    let ep_refreshed = "https://push.example.com/atomic/refreshed-by-s2";
+    assert_eq!(
+        bare.post(format!("{local_url}/api/push/subscribe"))
+            .header(reqwest::header::COOKIE, &s1_refresh_cookie)
+            .json(&json!({
+                "endpoint": ep_refreshed,
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    // Hold the endpoint advisory lock so S1's logout blocks right after listing session_endpoints,
+    // then update session_token_hash to S2 (simulating S2 refreshing the endpoint) and release.
+    let mut refresh_barrier_tx = tdb.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(ep_refreshed)
+        .execute(&mut *refresh_barrier_tx)
+        .await
+        .unwrap();
+    let logout_refreshed_fut = bare
+        .post(format!("{local_url}/api/auth/logout"))
+        .header(reqwest::header::COOKIE, &s1_refresh_cookie)
+        .send();
+    let logout_refreshed_task = tokio::spawn(logout_refreshed_fut);
+    // Wait until S1's logout has deleted S1 and is waiting on the endpoint advisory lock.
+    let s1_refresh_hash = rust_home_server::auth::sha256_bytes(&s1_refresh_token);
+    let mut waiting_on_lock = false;
+    for _ in 0..100 {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks
+             WHERE locktype = 'advisory' AND NOT granted",
+        )
+        .fetch_one(&tdb.pool)
+        .await
+        .unwrap();
+        if count > 0 {
+            waiting_on_lock = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        waiting_on_lock,
+        "S1 logout should block on endpoint advisory lock after session_endpoints SELECT"
+    );
+    // Simulate S2 refreshing ownership of the row before S1 enters revoke_user_push_endpoints_tx.
+    sqlx::query(
+        "UPDATE push_subscriptions SET session_token_hash = $1 WHERE user_id = $2 AND endpoint = $3",
+    )
+    .bind(&s2_hash)
+    .bind(user_a_uuid)
+    .bind(ep_refreshed)
+    .execute(&mut *refresh_barrier_tx)
+    .await
+    .unwrap();
+    refresh_barrier_tx.commit().await.unwrap();
+    assert_eq!(
+        logout_refreshed_task.await.unwrap().unwrap().status(),
+        StatusCode::OK
+    );
+    let s1_gone: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+        .bind(&s1_refresh_hash)
+        .fetch_one(&tdb.pool)
+        .await
+        .unwrap();
+    assert_eq!(s1_gone, 0);
+    let refreshed_kept: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2 AND session_token_hash = $3",
+    )
+    .bind(user_a_uuid)
+    .bind(ep_refreshed)
+    .bind(&s2_hash)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        refreshed_kept, 1,
+        "S2's refreshed push subscription must not be deleted by S1's logout"
+    );
+    let refreshed_tombstone: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM push_endpoint_revocations WHERE user_id = $1 AND endpoint = $2",
+    )
+    .bind(user_a_uuid)
+    .bind(ep_refreshed)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        refreshed_tombstone, 0,
+        "must not write revocation tombstone for endpoint refreshed by another session"
     );
 
     // 8. Junk non-URL unsubscribe does not create revocation tombstones, and valid

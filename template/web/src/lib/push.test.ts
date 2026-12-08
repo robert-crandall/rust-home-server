@@ -564,6 +564,39 @@ describe("push helpers", () => {
     expect(e1Unsub).toHaveBeenCalledTimes(1);
     expect(e2Unsub).toHaveBeenCalledTimes(1);
 
+    // invalidateDevicePushSubscription skips live browser teardown when session became stale.
+    const staleLiveUnsub = vi.fn(async () => true);
+    const invStale = await invalidateDevicePushSubscription({
+      isStale: () => true,
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () =>
+            makeFakeSub({
+              endpoint: "https://push.example.com/sub/replacement-live",
+              unsubscribe: staleLiveUnsub,
+            }),
+          subscribe: vi.fn(),
+        },
+      }),
+    });
+    expect(invStale).toBe("absent");
+    expect(staleLiveUnsub).not.toHaveBeenCalled();
+
+    // Stalled getRegistration() in unsubscribeFromPush times out cleanly and releases withPushLock.
+    const stalledLookupRes = await unsubscribeFromPush({
+      timeoutMs: 20,
+      getRegistration: () => new Promise(() => {}),
+    });
+    expect(stalledLookupRes).toEqual({
+      ok: false,
+      error: "Could not inspect browser push subscription.",
+    });
+    expect(
+      await cleanupForeignDevicePushSubscription({
+        getRegistration: async () => null,
+      }),
+    ).toBe("absent");
+
     const foreignUnsub = vi.fn(async () => true);
     const foreignSub = makeFakeSub({
       endpoint: "https://push.example.com/sub/foreign",
@@ -770,8 +803,11 @@ describe("push helpers", () => {
       undefined,
     );
 
-    // Stalled postSubscribe times out and releases withPushLock so subsequent push ops proceed.
-    const stalledSub = makeFakeSub({ endpoint: "https://web.push.apple.com/stalled-save" });
+    // Stalled postSubscribe + stalled rollback sub.unsubscribe() both time out and release withPushLock.
+    const stalledSub = makeFakeSub({
+      endpoint: "https://web.push.apple.com/stalled-save",
+      unsubscribe: () => new Promise<boolean>(() => {}),
+    });
     const stalledSaveRes = await subscribeToPush({
       isSupported: () => true,
       getPermission: () => "granted",

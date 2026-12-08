@@ -2715,7 +2715,6 @@ describe("Home App SPA foundation", () => {
     let holdLogin = false;
     let resolveLogin: ((res: Response) => void) | null = null;
     let stallLogin = false;
-    let logoutBehavior: "plain" | "sso_with_mid_401" | "switch_after_ok" = "plain";
     let logoutUrlToReturn: string | null = null;
     const baseFetch = globalThis.fetch;
 
@@ -2832,7 +2831,6 @@ describe("Home App SPA foundation", () => {
       expect(store.user()?.id).toBe(userA.id);
 
       let resolveSsoLogout: ((res: Response) => void) | null = null;
-      logoutBehavior = "sso_with_mid_401";
       vi.stubGlobal(
         "fetch",
         vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -2844,9 +2842,7 @@ describe("Home App SPA foundation", () => {
             });
           }
           if (url.endsWith("/api/auth/me")) {
-            return jsonResponse(
-              logoutBehavior === "switch_after_ok" ? userB : userA,
-            );
+            return jsonResponse(userA);
           }
           return baseFetch(input, init);
         }),
@@ -2869,7 +2865,6 @@ describe("Home App SPA foundation", () => {
       // 4. Different-user switch arriving while logout is in flight MUST abort post-success teardown and SSO redirect.
       assignMock.mockClear();
       currentUser = userA;
-      logoutBehavior = "sso_with_mid_401";
       await store.revalidate();
       expect(store.user()?.id).toBe(userA.id);
 
