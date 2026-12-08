@@ -4507,7 +4507,9 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
     for _ in 0..100 {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pg_locks
-             WHERE locktype = 'advisory' AND NOT granted",
+             WHERE locktype = 'advisory'
+               AND NOT granted
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
         )
         .fetch_one(&tdb.pool)
         .await
@@ -4567,6 +4569,69 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
     assert_eq!(
         refreshed_tombstone, 0,
         "must not write revocation tombstone for endpoint refreshed by another session"
+    );
+
+    // 7c. Expired local session logout: revokes rows bound to that expired session's
+    //     token_hash (preventing orphaned push rows when the expired session is deleted),
+    //     while ignoring arbitrary explicit pushEndpoint hints that belong to another session.
+    let exp_token = rust_home_server::auth::create_session(&tdb.pool, user_a_uuid)
+        .await
+        .unwrap();
+    let exp_hash = rust_home_server::auth::sha256_bytes(&exp_token);
+    let exp_cookie = format!(
+        "{}={exp_token}",
+        rust_home_server::AppMeta::DEFAULT.session_cookie
+    );
+    let ep_expired_bound = "https://push.example.com/atomic/expired-session-bound";
+    assert_eq!(
+        bare.post(format!("{local_url}/api/push/subscribe"))
+            .header(reqwest::header::COOKIE, &exp_cookie)
+            .json(&json!({
+                "endpoint": ep_expired_bound,
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 hour' WHERE token_hash = $1")
+        .bind(&exp_hash)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    let exp_logout = bare
+        .post(format!("{local_url}/api/auth/logout"))
+        .header(reqwest::header::COOKIE, &exp_cookie)
+        .header(
+            rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+            &user_a_id,
+        )
+        .json(&json!({ "pushEndpoint": ep_other_device }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp_logout.status(), StatusCode::OK);
+    let exp_bound_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint = $1")
+            .bind(ep_expired_bound)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        exp_bound_rows, 0,
+        "expired local session logout must revoke its own session-bound push subscription"
+    );
+    let other_device_after_exp: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint = $1")
+            .bind(ep_other_device)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        other_device_after_exp, 1,
+        "expired local session logout must not revoke another active session's explicit pushEndpoint"
     );
 
     // 8. Junk non-URL unsubscribe does not create revocation tombstones, and valid

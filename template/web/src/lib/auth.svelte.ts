@@ -286,6 +286,7 @@ export function createAuthStore(
   function handleUnauthorized(fromBroadcast = false) {
     authGeneration += 1;
     advanceSessionEpoch();
+    const startedSessionId = authSessionId;
     const prevId = currentUser?.id ?? null;
     const snapshotUserId = readAuthSnapshot()?.user.id ?? null;
     if (prevId !== null && snapshotUserId === prevId) {
@@ -297,7 +298,9 @@ export function createAuthStore(
       void clearUserReadCache(prevId);
     }
     if (!fromBroadcast) {
-      void invalidateDevicePushSubscription();
+      void invalidateDevicePushSubscription({
+        isStale: () => authSessionId !== startedSessionId,
+      });
     }
     currentUser = null;
     setUserSignal(null);
@@ -574,7 +577,7 @@ export function createAuthStore(
 
   async function performLogout(): Promise<{ error?: string }> {
     let postLogoutEpoch: number | null = null;
-    const signingOutUserId = currentUser?.id ?? null;
+    const signingOutUserId = currentUser?.id ?? lastAuthenticatedUserId;
     const startedAuthSessionId = authSessionId;
     try {
       const result = await withAuthLock(async (): Promise<{
@@ -594,37 +597,56 @@ export function createAuthStore(
             ? capturedPush.subscription.endpoint
             : undefined;
         let logoutUrl: string | null | undefined;
-        try {
-          const { data, error, response } = await runWithAbortTimeout(
-            (signal) =>
-              api.POST("/api/auth/logout", {
-                signal,
-                ...(pushEndpoint ? { body: { pushEndpoint } } : {}),
-                ...(signingOutUserId
-                  ? { headers: { "X-Expected-User-Id": signingOutUserId } }
-                  : {}),
-              }),
-            mutationTimeoutMs,
-          );
-          if (response?.headers.get("x-user-mismatch") === "1") {
+        let logoutConfirmed = false;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (authSessionId !== startedAuthSessionId) {
+            return { aborted: true };
+          }
+          try {
+            const { data, error, response } = await runWithAbortTimeout(
+              (signal) =>
+                api.POST("/api/auth/logout", {
+                  signal,
+                  ...(pushEndpoint ? { body: { pushEndpoint } } : {}),
+                  ...(signingOutUserId
+                    ? { headers: { "X-Expected-User-Id": signingOutUserId } }
+                    : {}),
+                }),
+              mutationTimeoutMs,
+            );
+            if (response?.headers.get("x-user-mismatch") === "1") {
+              void refreshBootstrap();
+              return {
+                error: error?.error ?? "Session changed. Reloading account.",
+              };
+            }
+            if (error || !response.ok) {
+              return { error: error?.error ?? "Unable to sign out." };
+            }
+            logoutUrl = data?.logoutUrl;
+            logoutConfirmed = true;
+            break;
+          } catch {
+            // POST /api/auth/logout is idempotent; retry once on transport
+            // drop so a committed server logout still completes local offline
+            // DB deletion and SSO redirect rather than falling into 401.
+            if (attempt === 0) {
+              continue;
+            }
             void refreshBootstrap();
-            return {
-              error: error?.error ?? "Session changed. Reloading account.",
-            };
+            return { error: "Could not reach the server to sign out." };
           }
-          if (error || !response.ok) {
-            return { error: error?.error ?? "Unable to sign out." };
-          }
-          logoutUrl = data?.logoutUrl;
-        } catch {
-          // The server may have committed logout before the transport dropped;
-          // reconcile asynchronously without leaving stale local auth state.
-          void refreshBootstrap();
-          return { error: "Could not reach the server to sign out." };
         }
-        if (authSessionId !== startedAuthSessionId) {
+        if (!logoutConfirmed || authSessionId !== startedAuthSessionId) {
           return { aborted: true };
         }
+        // Invalidate in-flight bootstrap/profile responses and clear the cached
+        // auth snapshot immediately on confirmed logout so closing the tab
+        // during async teardown cannot leave stale auth state behind.
+        authGeneration += 1;
+        advanceSessionEpoch();
+        postLogoutEpoch = sessionEpoch;
+        clearAuthSnapshot();
         if (signingOutUserId) {
           await deleteUserOfflineDatabase(signingOutUserId);
         }
@@ -646,10 +668,6 @@ export function createAuthStore(
         if (authSessionId !== startedAuthSessionId) {
           return { aborted: true };
         }
-        authGeneration += 1;
-        advanceSessionEpoch();
-        postLogoutEpoch = sessionEpoch;
-        clearAuthSnapshot();
         currentUser = null;
         lastAuthenticatedUserId = null;
         setUserSignal(null);

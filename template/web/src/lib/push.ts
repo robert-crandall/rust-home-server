@@ -703,9 +703,11 @@ export async function subscribeToPush(
   };
 
   return withPushLock(async () => {
-    if (rawSub && createdLocally && deps.isStale?.()) {
-      const staleSub = toDeviceSubscription(rawSub);
-      await rollbackStaleLocalSubscription(staleSub, deps);
+    if (deps.isStale?.()) {
+      if (rawSub && createdLocally) {
+        const staleSub = toDeviceSubscription(rawSub);
+        await rollbackStaleLocalSubscription(staleSub, deps);
+      }
       return {
         ok: false,
         permission,
@@ -1042,7 +1044,12 @@ export async function unsubscribeFromPush(
       return { ok: true };
     }
 
-    const serverRes = await removeServerPushSubscription(rawSub.endpoint, deps);
+    const serverRes = await removeServerPushSubscription(rawSub.endpoint, {
+      ...deps,
+      timeoutMs:
+        deps.timeoutMs ??
+        (deps.expectedUserId ? PUSH_SUBSCRIBE_TIMEOUT_MS : PUSH_CLEANUP_TIMEOUT_MS),
+    });
     if (serverRes === "user_mismatch" || deps.isStale?.()) {
       return {
         ok: false,
@@ -1233,7 +1240,7 @@ export async function invalidateDevicePushSubscription(
       liveSub = await withTimeout(reg.pushManager.getSubscription(), timeoutMs);
     }
   } catch {
-    return capturedResult ?? "failed";
+    return "failed";
   }
 
   if (deps.isStale?.()) {

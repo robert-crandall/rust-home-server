@@ -751,7 +751,8 @@ async fn logout(
             ApiError::internal("failed to sign out")
         })?;
 
-        let explicit_endpoints: Vec<(String, String)> = normalized_endpoint.into_iter().collect();
+        let mut explicit_endpoints: Vec<(String, String)> =
+            normalized_endpoint.into_iter().collect();
         let mut session_endpoints: Vec<(String, String)> = Vec::new();
 
         let revoke_user_id = match edge_identity {
@@ -786,8 +787,17 @@ async fn logout(
                     {
                         LogoutSessionOutcome::Mismatch => return Ok(user_mismatch_response()),
                         LogoutSessionOutcome::Deleted(row)
-                            if row.active && state.local_auth_enabled() =>
+                            if state.local_auth_enabled()
+                                && (row.active
+                                    || expected_user_id.is_none_or(|exp| exp == row.user_id)) =>
                         {
+                            // For expired local sessions, only revoke rows still bound to that
+                            // expired session's token_hash (never arbitrary explicit endpoints),
+                            // preventing orphaned push rows without letting an expired cookie
+                            // revoke another active session's endpoint.
+                            if !row.active {
+                                explicit_endpoints.clear();
+                            }
                             // Also revoke any push subscriptions still bound to this local
                             // session (closing uncaptured and cross-tab E1->E2 replacement races).
                             let eps: Vec<String> = sqlx::query_scalar(

@@ -2897,6 +2897,54 @@ describe("Home App SPA foundation", () => {
       expect(store.user()?.id).toBe(userB.id);
       expect(assignMock).not.toHaveBeenCalled();
 
+      // 5. Idempotent logout retries once on transport drop so explicit sign-out still completes local teardown.
+      let retryLogoutAttempts = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+          if (url.endsWith("/api/auth/logout") && method === "POST") {
+            retryLogoutAttempts += 1;
+            if (retryLogoutAttempts === 1) {
+              throw new TypeError("network drop after server commit");
+            }
+            return jsonResponse({ logoutUrl: null });
+          }
+          if (url.endsWith("/api/app")) {
+            return jsonResponse({
+              registrationOpen: false,
+              cloudflareAccessEnabled: false,
+              forwardAuthEnabled: false,
+              uploadsEnabled: false,
+            });
+          }
+          return baseFetch(input, init);
+        }),
+      );
+      const retryRes = await store.logout();
+      expect(retryRes.error).toBeUndefined();
+      expect(retryLogoutAttempts).toBe(2);
+      expect(store.user()).toBeNull();
+
+      // 6. deleteUserOfflineDatabase resolves within timeout when IndexedDB deleteDatabase never fires events.
+      const { deleteUserOfflineDatabase } = await import("./lib/offline/storage");
+      const origIdb = globalThis.indexedDB;
+      Object.defineProperty(globalThis, "indexedDB", {
+        configurable: true,
+        value: {
+          deleteDatabase: () => ({}),
+        },
+      });
+      try {
+        await deleteUserOfflineDatabase("stalled-user", 20);
+      } finally {
+        Object.defineProperty(globalThis, "indexedDB", {
+          configurable: true,
+          value: origIdb,
+        });
+      }
+
       stop();
     } finally {
       if (originalLocks) {

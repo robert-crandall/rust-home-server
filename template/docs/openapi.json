@@ -915,7 +915,7 @@
             "description": "Push subscription removed and endpoint revoked for this user"
           },
           "400": {
-            "description": "Endpoint is required or invalid X-Expected-User-Id header",
+            "description": "Missing or invalid endpoint, or invalid X-Expected-User-Id header",
             "content": {
               "application/json": {
                 "schema": {

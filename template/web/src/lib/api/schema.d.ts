@@ -1173,7 +1173,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Endpoint is required or invalid X-Expected-User-Id header */
+            /** @description Missing or invalid endpoint, or invalid X-Expected-User-Id header */
             400: {
                 headers: {
                     [name: string]: unknown;

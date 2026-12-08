@@ -1050,7 +1050,7 @@ pub async fn subscribe_push(
     request_body = UnsubscribePushRequest,
     responses(
         (status = 204, description = "Push subscription removed and endpoint revoked for this user"),
-        (status = 400, description = "Endpoint is required or invalid X-Expected-User-Id header", body = ErrorBody),
+        (status = 400, description = "Missing or invalid endpoint, or invalid X-Expected-User-Id header", body = ErrorBody),
         (status = 401, description = "Not signed in", body = ErrorBody),
         (status = 403, description = "Browser session required or cross-origin request rejected", body = ErrorBody),
         (status = 409, description = "Active session user mismatch", body = ErrorBody),

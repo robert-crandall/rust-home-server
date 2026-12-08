@@ -582,6 +582,24 @@ describe("push helpers", () => {
     expect(invStale).toBe("absent");
     expect(staleLiveUnsub).not.toHaveBeenCalled();
 
+    // invalidateDevicePushSubscription returns "failed" if live inspection throws even when captured succeeded.
+    const capturedOkUnsub = vi.fn(async () => true);
+    const invLiveErr = await invalidateDevicePushSubscription(
+      {
+        getRegistration: async () => {
+          throw new Error("sw lookup failed");
+        },
+      },
+      {
+        endpoint: "https://push.example.com/sub/captured-ok",
+        keys: { p256dh: "", auth: "" },
+        applicationServerKey: null,
+        unsubscribe: capturedOkUnsub,
+      },
+    );
+    expect(capturedOkUnsub).toHaveBeenCalledTimes(1);
+    expect(invLiveErr).toBe("failed");
+
     // Stalled getRegistration() in unsubscribeFromPush times out cleanly and releases withPushLock.
     const stalledLookupRes = await unsubscribeFromPush({
       timeoutMs: 20,
@@ -804,10 +822,12 @@ describe("push helpers", () => {
     );
 
     // Stalled postSubscribe + stalled rollback sub.unsubscribe() both time out and release withPushLock.
+    const stalledUnsub = vi.fn(() => new Promise<boolean>(() => {}));
     const stalledSub = makeFakeSub({
       endpoint: "https://web.push.apple.com/stalled-save",
-      unsubscribe: () => new Promise<boolean>(() => {}),
+      unsubscribe: stalledUnsub,
     });
+    let stalledActive: BrowserPushSubscriptionLike | null = null;
     const stalledSaveRes = await subscribeToPush({
       isSupported: () => true,
       getPermission: () => "granted",
@@ -816,20 +836,42 @@ describe("push helpers", () => {
       activeRegistration: {
         active: {} as ServiceWorker,
         pushManager: {
-          getSubscription: vi.fn(async () => stalledSub),
-          subscribe: vi.fn(async () => stalledSub),
+          getSubscription: vi.fn(async () => stalledActive),
+          subscribe: vi.fn(async () => {
+            stalledActive = stalledSub;
+            return stalledSub;
+          }),
         },
       },
       postSubscribe: () => new Promise(() => {}),
     });
     expect(stalledSaveRes.ok).toBe(false);
     expect(stalledSaveRes.error).toContain("Could not save push subscription");
+    expect(stalledUnsub).toHaveBeenCalledTimes(1);
     // Lock must now be free for immediate cleanup.
     expect(
       await cleanupForeignDevicePushSubscription({
         getRegistration: async () => null,
       }),
     ).toBe("absent");
+
+    // Non-fast-path stale session checked on lock entry skips pushManager inspection entirely.
+    const staleEntryGetSub = vi.fn(async () => null);
+    const staleEntryRes = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "granted",
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: staleEntryGetSub,
+          subscribe: vi.fn(),
+        },
+      },
+      isStale: () => true,
+    });
+    expect(staleEntryRes.ok).toBe(false);
+    expect(staleEntryGetSub).not.toHaveBeenCalled();
 
     // Reports blocked permission if user declines the native prompt inside subscribe().
     let perm: NotificationPermission = "default";
