@@ -809,15 +809,11 @@ async fn logout(
                     match lock_and_delete_logout_session_tx(&mut tx, hash, expected_user_id).await?
                     {
                         LogoutSessionOutcome::Mismatch => return Ok(user_mismatch_response()),
-                        LogoutSessionOutcome::Deleted(row)
-                            if state.local_auth_enabled()
-                                && (row.active
-                                    || expected_user_id.is_none_or(|exp| exp == row.user_id)) =>
-                        {
+                        LogoutSessionOutcome::Deleted(row) if state.local_auth_enabled() => {
                             // For expired local sessions, only revoke rows still bound to that
                             // expired session's token_hash (never arbitrary explicit endpoints),
-                            // preventing orphaned push rows without letting an expired cookie
-                            // revoke another active session's endpoint.
+                            // preventing orphaned push rows even when X-Expected-User-Id differs
+                            // without letting an expired cookie revoke another session's endpoint.
                             if !row.active {
                                 explicit_endpoints.clear();
                             }

@@ -2945,6 +2945,98 @@ describe("Home App SPA foundation", () => {
         });
       }
 
+      // 7. Same-user bootstrap refresh during awaited confirmed-logout teardown
+      //    (e.g. edge-auth /api/auth/me before SSO redirect) must NOT restore
+      //    the signing-out snapshot or skip logoutUrl; a different user MUST
+      //    still abort teardown and skip logoutUrl.
+      assignMock.mockClear();
+      let meUserDuringTeardown: User = userA;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+          if (url.endsWith("/api/auth/logout") && method === "POST") {
+            return jsonResponse({ logoutUrl: "/oauth2/sign_out" });
+          }
+          if (url.endsWith("/api/auth/me")) {
+            return jsonResponse(meUserDuringTeardown);
+          }
+          return baseFetch(input, init);
+        }),
+      );
+      await store.revalidate();
+      expect(store.user()?.id).toBe(userA.id);
+
+      let finishIdbDelete: (() => void) | null = null;
+      Object.defineProperty(globalThis, "indexedDB", {
+        configurable: true,
+        value: {
+          deleteDatabase: () => {
+            const req: { onsuccess?: () => void } = {};
+            finishIdbDelete = () => req.onsuccess?.();
+            return req;
+          },
+        },
+      });
+      try {
+        // 7a: Same-user refresh during teardown does not restore userA or skip redirect.
+        const sameUserTeardownP = store.logout();
+        await waitFor(() => expect(finishIdbDelete).not.toBeNull());
+        expect(localStorage.getItem("home-app:auth:v1")).toBeNull();
+        await store.revalidate();
+        expect(store.user()).toBeNull();
+        expect(localStorage.getItem("home-app:auth:v1")).toBeNull();
+        finishIdbDelete!();
+        finishIdbDelete = null;
+        await sameUserTeardownP;
+        expect(assignMock).toHaveBeenCalledTimes(1);
+        expect(assignMock.mock.calls[0]?.[0]).toContain("/oauth2/sign_out");
+
+        // 7b: Replacement userB arriving during teardown DOES abort teardown & redirect.
+        assignMock.mockClear();
+        meUserDuringTeardown = userA;
+        await store.revalidate();
+        expect(store.user()?.id).toBe(userA.id);
+        const diffUserTeardownP = store.logout();
+        await waitFor(() => expect(finishIdbDelete).not.toBeNull());
+        meUserDuringTeardown = userB;
+        await store.revalidate();
+        expect(store.user()?.id).toBe(userB.id);
+        finishIdbDelete!();
+        finishIdbDelete = null;
+        await diffUserTeardownP;
+        expect(store.user()?.id).toBe(userB.id);
+        expect(assignMock).not.toHaveBeenCalled();
+
+        // 7c: Cross-tab snapshot switch to userB during teardown aborts redirect even without in-tab revalidate.
+        assignMock.mockClear();
+        meUserDuringTeardown = userA;
+        await store.revalidate();
+        expect(store.user()?.id).toBe(userA.id);
+        const crossTabTeardownP = store.logout();
+        await waitFor(() => expect(finishIdbDelete).not.toBeNull());
+        localStorage.setItem(
+          "home-app:auth:v1",
+          JSON.stringify({
+            user: userB,
+            registrationOpen: false,
+            cloudflareAccessEnabled: false,
+            forwardAuthEnabled: true,
+            uploadsEnabled: false,
+          }),
+        );
+        finishIdbDelete!();
+        finishIdbDelete = null;
+        await crossTabTeardownP;
+        expect(assignMock).not.toHaveBeenCalled();
+      } finally {
+        Object.defineProperty(globalThis, "indexedDB", {
+          configurable: true,
+          value: origIdb,
+        });
+      }
+
       stop();
     } finally {
       if (originalLocks) {

@@ -4688,6 +4688,69 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
         "expired local session logout must not revoke another active session's explicit pushEndpoint"
     );
 
+    // Same guarantee when X-Expected-User-Id differs from the expired cookie's owner:
+    // the expired session is deleted, its own bound push row is revoked, and explicit hints
+    // belonging to another session stay untouched.
+    let exp_mismatch_token = rust_home_server::auth::create_session(&tdb.pool, user_a_uuid)
+        .await
+        .unwrap();
+    let exp_mismatch_hash = rust_home_server::auth::sha256_bytes(&exp_mismatch_token);
+    let exp_mismatch_cookie = format!(
+        "{}={exp_mismatch_token}",
+        rust_home_server::AppMeta::DEFAULT.session_cookie
+    );
+    let ep_expired_mismatch = "https://push.example.com/atomic/expired-session-mismatch";
+    assert_eq!(
+        bare.post(format!("{local_url}/api/push/subscribe"))
+            .header(reqwest::header::COOKIE, &exp_mismatch_cookie)
+            .json(&json!({
+                "endpoint": ep_expired_mismatch,
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 hour' WHERE token_hash = $1")
+        .bind(&exp_mismatch_hash)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    let exp_mismatch_logout = bare
+        .post(format!("{local_url}/api/auth/logout"))
+        .header(reqwest::header::COOKIE, &exp_mismatch_cookie)
+        .header(
+            rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+            &user_b_id,
+        )
+        .json(&json!({ "pushEndpoint": ep_other_device }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp_mismatch_logout.status(), StatusCode::OK);
+    let exp_mismatch_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint = $1")
+            .bind(ep_expired_mismatch)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        exp_mismatch_rows, 0,
+        "expired local session logout must revoke its own bound push row even when X-Expected-User-Id differs"
+    );
+    let other_device_after_exp_mismatch: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint = $1")
+            .bind(ep_other_device)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        other_device_after_exp_mismatch, 1,
+        "expired local session logout with mismatched X-Expected-User-Id must not revoke another session's explicit pushEndpoint"
+    );
+
     // 8. Junk non-URL unsubscribe does not create revocation tombstones, and valid
     //    tombstones are bounded per user to MAX_REVOCATIONS_PER_USER.
     assert_eq!(

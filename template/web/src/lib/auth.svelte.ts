@@ -186,6 +186,7 @@ export function createAuthStore(
   let verifiedSeq = 0;
   let activeProfileMutationEpoch: number | null = null;
   let logoutInFlight: Promise<{ error?: string }> | null = null;
+  let confirmedLogoutUserId: string | null = null;
   let pushCleanupPending = initialSnapshot !== null;
   let authChannel: BroadcastChannel | null = null;
 
@@ -361,15 +362,24 @@ export function createAuthStore(
           setCfAccessExpired(true);
         }
       } else if (data) {
-        const effective =
-          currentUser &&
-          currentUser.id === data.id &&
-          !isNewerOrEqualProfile(data, currentUser)
-            ? currentUser
-            : data;
-        applyUser(effective, true);
+        if (confirmedLogoutUserId !== null && data.id === confirmedLogoutUserId) {
+          // Confirmed logout teardown is still running (for example before an
+          // edge-auth SSO logoutUrl redirect); do not re-apply the signing-out
+          // user or increment authSessionId and abort teardown.
+        } else {
+          const effective =
+            currentUser &&
+            currentUser.id === data.id &&
+            !isNewerOrEqualProfile(data, currentUser)
+              ? currentUser
+              : data;
+          applyUser(effective, true);
+        }
       } else if (response?.status === 401) {
-        if (verifiedSeq === startedVerifiedSeq) {
+        if (
+          verifiedSeq === startedVerifiedSeq &&
+          (confirmedLogoutUserId === null || currentUser !== null)
+        ) {
           handleUnauthorized(false);
         }
       }
@@ -641,7 +651,12 @@ export function createAuthStore(
             return { error: "Could not reach the server to sign out." };
           }
         }
-        if (!logoutConfirmed || authSessionId !== startedAuthSessionId) {
+        const isLogoutStale = () => {
+          if (authSessionId !== startedAuthSessionId) return true;
+          const snapshotId = readAuthSnapshot()?.user.id ?? null;
+          return snapshotId !== null && snapshotId !== signingOutUserId;
+        };
+        if (!logoutConfirmed || isLogoutStale()) {
           return { aborted: true };
         }
         // Invalidate in-flight bootstrap/profile responses and clear the local
@@ -651,6 +666,7 @@ export function createAuthStore(
         authGeneration += 1;
         advanceSessionEpoch();
         postLogoutEpoch = sessionEpoch;
+        confirmedLogoutUserId = signingOutUserId;
         clearAuthSnapshot();
         currentUser = null;
         lastAuthenticatedUserId = null;
@@ -660,22 +676,21 @@ export function createAuthStore(
         if (signingOutUserId) {
           await deleteUserOfflineDatabase(signingOutUserId);
         }
-        if (authSessionId !== startedAuthSessionId) {
+        if (isLogoutStale()) {
           return { aborted: true };
         }
         // Bounded, non-throwing local teardown runs before SSO redirect navigation
         // and re-checks the live browser subscription even when a pre-logout
         // snapshot was captured so concurrent E1->E2 rotations are also torn down.
-        const isStale = () => authSessionId !== startedAuthSessionId;
         if (capturedPush.status === "found") {
           await invalidateDevicePushSubscription(
-            { isStale },
+            { isStale: isLogoutStale },
             capturedPush.subscription,
           );
         } else {
-          await invalidateDevicePushSubscription({ isStale });
+          await invalidateDevicePushSubscription({ isStale: isLogoutStale });
         }
-        if (authSessionId !== startedAuthSessionId) {
+        if (isLogoutStale()) {
           return { aborted: true };
         }
         broadcastAuthEvent("logout", signingOutUserId);
@@ -701,6 +716,13 @@ export function createAuthStore(
         return {};
       }
     } finally {
+      if (confirmedLogoutUserId !== null && currentUser === null) {
+        // Discard any bootstrap refresh started during confirmed-logout
+        // teardown so a late same-user response cannot apply after this marker
+        // clears.
+        authGeneration += 1;
+      }
+      confirmedLogoutUserId = null;
       logoutInFlight = null;
       setLoggingOut(false);
     }
