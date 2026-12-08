@@ -2680,4 +2680,239 @@ describe("Home App SPA foundation", () => {
       }
     }
   });
+
+  it("serializes auth mutations under Web Locks/fallback, bounds stalled login, and distinguishes same-user revalidation from replacement login during logout", async () => {
+    const userA = {
+      id: "00000000-0000-0000-0000-000000000041",
+      email: "lock-a@example.com",
+      name: "Lock A",
+      timezone: "UTC",
+      createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
+    };
+    const userB = {
+      id: "00000000-0000-0000-0000-000000000042",
+      email: "lock-b@example.com",
+      name: "Lock B",
+      timezone: "UTC",
+      createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
+    };
+
+    const originalLocks = Object.getOwnPropertyDescriptor(navigator, "locks");
+    const originalLocation = window.location;
+    const assignMock = vi.fn();
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: {
+        ...originalLocation,
+        origin: originalLocation.origin,
+        assign: assignMock,
+      },
+    });
+
+    const events: string[] = [];
+    let holdLogin = false;
+    let resolveLogin: ((res: Response) => void) | null = null;
+    let stallLogin = false;
+    let logoutBehavior: "plain" | "sso_with_mid_401" | "switch_after_ok" = "plain";
+    let logoutUrlToReturn: string | null = null;
+    const baseFetch = globalThis.fetch;
+
+    const { createAuthStore } = await import("./lib/auth.svelte");
+
+    try {
+      // 1. Web Locks serialization: overlapping login and logout execute sequentially and release on failure.
+      let lockActive = false;
+      let lockOverlap = false;
+      let webLockCalls = 0;
+      let lockQueue = Promise.resolve();
+      Object.defineProperty(navigator, "locks", {
+        configurable: true,
+        value: {
+          request: async <R,>(
+            _name: string,
+            optionsOrCb: unknown,
+            maybeCb?: () => Promise<R>,
+          ): Promise<R> => {
+            webLockCalls += 1;
+            const cb = (
+              typeof optionsOrCb === "function" ? optionsOrCb : maybeCb
+            ) as () => Promise<R>;
+            const prev = lockQueue;
+            let release!: () => void;
+            lockQueue = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            await prev;
+            if (lockActive) lockOverlap = true;
+            lockActive = true;
+            try {
+              return await cb();
+            } finally {
+              lockActive = false;
+              release();
+            }
+          },
+        },
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+          if (url.endsWith("/api/auth/login") && method === "POST") {
+            events.push("login:start");
+            if (stallLogin) {
+              return new Promise<Response>(() => {});
+            }
+            if (holdLogin) {
+              const res = await new Promise<Response>((resolve) => {
+                resolveLogin = resolve;
+              });
+              events.push("login:end");
+              return res;
+            }
+            events.push("login:end");
+            return jsonResponse(userA);
+          }
+          if (url.endsWith("/api/auth/logout") && method === "POST") {
+            events.push("logout:start");
+            const res = jsonResponse({ logoutUrl: logoutUrlToReturn });
+            events.push("logout:end");
+            return res;
+          }
+          return baseFetch(input, init);
+        }),
+      );
+
+      const store = createAuthStore({ mutationTimeoutMs: 500 });
+      const stop = store.start();
+      const tab2Store = createAuthStore({ mutationTimeoutMs: 500 });
+      const stopTab2 = tab2Store.start();
+      await waitFor(() => expect(store.ready()).toBe(true));
+      await waitFor(() => expect(tab2Store.ready()).toBe(true));
+
+      holdLogin = true;
+      const loginP = store.login({ email: userA.email, password: "password123" });
+      await waitFor(() => expect(resolveLogin).not.toBeNull());
+      // Second tab initiates logout while Tab 1 holds the shared Web Lock for login.
+      const logoutP = tab2Store.logout();
+      await new Promise((r) => setTimeout(r, 10));
+      // Logout must still be queued behind login under Web Locks.
+      expect(events).toEqual(["login:start"]);
+      resolveLogin!(jsonResponse(userA));
+      await Promise.all([loginP, logoutP]);
+      expect(events).toEqual(["login:start", "login:end", "logout:start", "logout:end"]);
+      expect(lockOverlap).toBe(false);
+      expect(webLockCalls).toBeGreaterThanOrEqual(2);
+      stopTab2();
+
+      // 2. Fallback chain (no navigator.locks): stalled login times out and releases lock for subsequent logout.
+      delete (navigator as unknown as Record<string, unknown>).locks;
+      const timeoutStore = createAuthStore({ mutationTimeoutMs: 40 });
+      const stopTimeout = timeoutStore.start();
+      await waitFor(() => expect(timeoutStore.ready()).toBe(true));
+      holdLogin = false;
+      stallLogin = true;
+      const stalledRes = await timeoutStore.login({
+        email: userA.email,
+        password: "password123",
+      });
+      expect(stalledRes.error).toContain("Could not reach the server");
+      stallLogin = false;
+      const afterStallLogout = await timeoutStore.logout();
+      expect(afterStallLogout).toEqual({});
+      stopTimeout();
+
+      // 3. Mid-logout 401 followed by same-user edge-auth revalidation must NOT abort logout or skip SSO redirect.
+      currentUser = userA;
+      await store.revalidate();
+      expect(store.user()?.id).toBe(userA.id);
+
+      let resolveSsoLogout: ((res: Response) => void) | null = null;
+      logoutBehavior = "sso_with_mid_401";
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+          if (url.endsWith("/api/auth/logout") && method === "POST") {
+            return new Promise<Response>((resolve) => {
+              resolveSsoLogout = resolve;
+            });
+          }
+          if (url.endsWith("/api/auth/me")) {
+            return jsonResponse(
+              logoutBehavior === "switch_after_ok" ? userB : userA,
+            );
+          }
+          return baseFetch(input, init);
+        }),
+      );
+
+      const ssoLogoutP = store.logout();
+      await waitFor(() => expect(resolveSsoLogout).not.toBeNull());
+      // Transient 401 clears currentUser mid-logout, then edge-auth revalidate restores userA.
+      store.markUnauthorized();
+      expect(store.user()).toBeNull();
+      await store.revalidate();
+      expect(store.user()?.id).toBe(userA.id);
+
+      resolveSsoLogout!(jsonResponse({ logoutUrl: "/oauth2/sign_out" }));
+      await ssoLogoutP;
+      expect(store.user()).toBeNull();
+      expect(assignMock).toHaveBeenCalledTimes(1);
+      expect(assignMock.mock.calls[0]?.[0]).toContain("/oauth2/sign_out");
+
+      // 4. Different-user switch arriving while logout is in flight MUST abort post-success teardown and SSO redirect.
+      assignMock.mockClear();
+      currentUser = userA;
+      logoutBehavior = "sso_with_mid_401";
+      await store.revalidate();
+      expect(store.user()?.id).toBe(userA.id);
+
+      let resolveSwitchLogout: ((res: Response) => void) | null = null;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+          if (url.endsWith("/api/auth/logout") && method === "POST") {
+            return new Promise<Response>((resolve) => {
+              resolveSwitchLogout = resolve;
+            });
+          }
+          if (url.endsWith("/api/auth/me")) {
+            return jsonResponse(userB);
+          }
+          return baseFetch(input, init);
+        }),
+      );
+
+      const switchedLogoutP = store.logout();
+      await waitFor(() => expect(resolveSwitchLogout).not.toBeNull());
+      // Account switches to userB while userA's logout POST is in flight.
+      await store.revalidate();
+      expect(store.user()?.id).toBe(userB.id);
+
+      resolveSwitchLogout!(jsonResponse({ logoutUrl: "/oauth2/sign_out" }));
+      await switchedLogoutP;
+      expect(store.user()?.id).toBe(userB.id);
+      expect(assignMock).not.toHaveBeenCalled();
+
+      stop();
+    } finally {
+      if (originalLocks) {
+        Object.defineProperty(navigator, "locks", originalLocks);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).locks;
+      }
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
 });

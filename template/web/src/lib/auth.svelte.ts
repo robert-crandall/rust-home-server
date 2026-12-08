@@ -12,43 +12,36 @@ import {
   captureDeviceSubscription,
   cleanupForeignDevicePushSubscription,
   invalidateDevicePushSubscription,
+  withNamedLock,
 } from "./push";
 import { createSignal, type Accessor } from "./reactive.svelte";
 
 const AUTH_SNAPSHOT_KEY = "home-app:auth:v1";
 const AUTH_CHANNEL_NAME = "home-app:auth";
 const AUTH_LOCK_NAME = "home-app:auth-mutation";
+const AUTH_MUTATION_TIMEOUT_MS = 15_000;
 const AUTH_CONTEXT_KEY = Symbol("home-app:auth-context");
 
-let authLockChain: Promise<void> = Promise.resolve();
+function withAuthLock<T>(fn: () => Promise<T>): Promise<T> {
+  return withNamedLock(AUTH_LOCK_NAME, fn);
+}
 
-async function withAuthLock<T>(fn: () => Promise<T>): Promise<T> {
-  const webLocks =
-    typeof navigator !== "undefined"
-      ? (
-          navigator as Navigator & {
-            locks?: {
-              request: <R>(
-                name: string,
-                callback: () => Promise<R>,
-              ) => Promise<R>;
-            };
-          }
-        ).locks
-      : undefined;
-  if (webLocks?.request) {
-    return webLocks.request(AUTH_LOCK_NAME, fn);
-  }
-  const prev = authLockChain;
-  let release!: () => void;
-  authLockChain = new Promise<void>((resolve) => {
-    release = resolve;
+async function runWithAbortTimeout<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error("Request timed out"));
+    }, timeoutMs);
   });
-  await prev;
   try {
-    return await fn();
+    return await Promise.race([fn(controller.signal), timeoutPromise]);
   } finally {
-    release();
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -167,7 +160,15 @@ export interface ManagedAuthStore extends AuthStore {
   start: () => () => void;
 }
 
-export function createAuthStore(): ManagedAuthStore {
+export interface CreateAuthStoreOptions {
+  mutationTimeoutMs?: number;
+}
+
+export function createAuthStore(
+  options: CreateAuthStoreOptions = {},
+): ManagedAuthStore {
+  const mutationTimeoutMs =
+    options.mutationTimeoutMs ?? AUTH_MUTATION_TIMEOUT_MS;
   const initialSnapshot = readAuthSnapshot();
   const [ready, setReady] = createSignal(initialSnapshot !== null);
   const [verified, setVerified] = createSignal(false);
@@ -191,6 +192,7 @@ export function createAuthStore(): ManagedAuthStore {
 
   // Plain JS mirrors keep async logic free of reactive tracking in effects.
   let currentUser: User | null = initialSnapshot?.user ?? null;
+  let lastAuthenticatedUserId: string | null = initialSnapshot?.user?.id ?? null;
   let currentRegistrationOpen = initialSnapshot?.registrationOpen ?? false;
   let currentCloudflareAccessEnabled =
     initialSnapshot?.cloudflareAccessEnabled ?? false;
@@ -224,8 +226,11 @@ export function createAuthStore(): ManagedAuthStore {
 
   function applyUser(next: User | null, isServerVerified = false) {
     const prevId = currentUser?.id ?? null;
-    if (next && prevId !== next.id) {
-      authSessionId += 1;
+    if (next) {
+      if (lastAuthenticatedUserId !== next.id) {
+        authSessionId += 1;
+      }
+      lastAuthenticatedUserId = next.id;
     }
     if (prevId && next && prevId !== next.id) {
       advanceSessionEpoch();
@@ -516,9 +521,10 @@ export function createAuthStore(): ManagedAuthStore {
   async function login(input: LoginRequest): Promise<{ error?: string }> {
     return withAuthLock(async () => {
       try {
-        const { data, error, response } = await api.POST("/api/auth/login", {
-          body: input,
-        });
+        const { data, error, response } = await runWithAbortTimeout(
+          (signal) => api.POST("/api/auth/login", { body: input, signal }),
+          mutationTimeoutMs,
+        );
         if (isCloudflareAccessRedirect(response)) {
           setCfAccessExpired(true);
           return { error: "Session expired. Reload to sign in." };
@@ -532,6 +538,8 @@ export function createAuthStore(): ManagedAuthStore {
         applyUser(data, true);
         return {};
       } catch {
+        // Reconcile asynchronously in case the server committed before abort.
+        void refreshBootstrap();
         return { error: "Could not reach the server to sign in." };
       }
     });
@@ -541,9 +549,10 @@ export function createAuthStore(): ManagedAuthStore {
     const createdResult = await withAuthLock(
       async (): Promise<{ created?: User; error?: string }> => {
         try {
-          const { data, error, response } = await api.POST("/api/auth/register", {
-            body: input,
-          });
+          const { data, error, response } = await runWithAbortTimeout(
+            (signal) => api.POST("/api/auth/register", { body: input, signal }),
+            mutationTimeoutMs,
+          );
           if (isCloudflareAccessRedirect(response)) {
             setCfAccessExpired(true);
             return { error: "Session expired. Reload to sign in." };
@@ -557,6 +566,7 @@ export function createAuthStore(): ManagedAuthStore {
           applyUser(data, true);
           return { created: data };
         } catch {
+          void refreshBootstrap();
           return { error: "Could not reach the server to create your account." };
         }
       },
@@ -603,12 +613,17 @@ export function createAuthStore(): ManagedAuthStore {
             : undefined;
         let logoutUrl: string | null | undefined;
         try {
-          const { data, error, response } = await api.POST("/api/auth/logout", {
-            ...(pushEndpoint ? { body: { pushEndpoint } } : {}),
-            ...(signingOutUserId
-              ? { headers: { "X-Expected-User-Id": signingOutUserId } }
-              : {}),
-          });
+          const { data, error, response } = await runWithAbortTimeout(
+            (signal) =>
+              api.POST("/api/auth/logout", {
+                signal,
+                ...(pushEndpoint ? { body: { pushEndpoint } } : {}),
+                ...(signingOutUserId
+                  ? { headers: { "X-Expected-User-Id": signingOutUserId } }
+                  : {}),
+              }),
+            mutationTimeoutMs,
+          );
           if (response?.headers.get("x-user-mismatch") === "1") {
             void refreshBootstrap();
             return {
@@ -635,15 +650,16 @@ export function createAuthStore(): ManagedAuthStore {
         if (signingOutUserId) {
           await deleteUserOfflineDatabase(signingOutUserId);
         }
-        // Bounded, non-throwing local teardown runs before SSO redirect navigation.
-        // Also re-check when pre-logout capture was "absent" in case a concurrent
-        // push enrollment completed while sign-out was in flight.
+        // Bounded, non-throwing local teardown runs before SSO redirect navigation
+        // and re-checks the live browser subscription even when a pre-logout
+        // snapshot was captured so concurrent E1->E2 rotations are also torn down.
         if (capturedPush.status === "found") {
           await invalidateDevicePushSubscription({}, capturedPush.subscription);
         } else {
           await invalidateDevicePushSubscription();
         }
         currentUser = null;
+        lastAuthenticatedUserId = null;
         setUserSignal(null);
         setVerified(false);
         setCfAccessExpired(false);

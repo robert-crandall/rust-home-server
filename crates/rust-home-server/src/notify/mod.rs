@@ -1,6 +1,7 @@
 pub mod crypto;
 pub mod ssrf;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Json;
@@ -26,6 +27,7 @@ use crate::notify::ssrf::{MAX_ENDPOINT_LEN, build_hardened_client, validate_endp
 use crate::routes::{ApiError, AppState, ErrorBody, check_expected_user_id};
 
 pub const MAX_SUBSCRIPTIONS_PER_USER: i64 = 20;
+pub const MAX_REVOCATIONS_PER_USER: i64 = 100;
 pub const DEFAULT_PUSH_TTL_SECS: u32 = 86_400;
 pub const PUSH_ENDPOINT_FOREIGN_HEADER: &str = "x-push-endpoint-foreign";
 pub const PUSH_ENDPOINT_REVOKED_HEADER: &str = "x-push-endpoint-revoked";
@@ -527,45 +529,106 @@ pub(crate) fn normalize_cleanup_endpoint(raw: &str) -> Result<(String, String), 
     Ok((trimmed.to_string(), canonical))
 }
 
-/// Atomically records a per-user endpoint revocation tombstone and deletes any
-/// matching push subscription owned by `user_id`.
+/// Atomically deletes any matching push subscriptions owned by `user_id` and
+/// records bounded per-user revocation tombstones for valid endpoints.
 ///
-/// Acquires the same per-endpoint advisory transaction lock as
-/// `upsert_subscription_once` so concurrent subscribe and unsubscribe/logout
-/// transactions serialize cleanly in either commit order.
+/// Acquires per-endpoint advisory locks in strictly ascending canonical order
+/// followed by `users FOR NO KEY UPDATE`, preserving the global lock order
+/// (`sessions` -> advisory endpoint locks -> `users` -> push tables) across
+/// subscribe, unsubscribe, and logout transactions.
+pub(crate) async fn revoke_user_push_endpoints_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    endpoints: &[(String, String)],
+) -> Result<bool, sqlx::Error> {
+    if endpoints.is_empty() {
+        return Ok(false);
+    }
+
+    let mut by_canonical: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (raw, canonical) in endpoints {
+        let variants = by_canonical.entry(canonical.clone()).or_default();
+        if !variants.iter().any(|existing| existing == raw) {
+            variants.push(raw.clone());
+        }
+    }
+
+    for canonical in by_canonical.keys() {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(canonical)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    let user_locked: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if user_locked.is_none() {
+        return Ok(false);
+    }
+
+    let mut wrote_tombstone = false;
+    for (canonical, raw_variants) in &by_canonical {
+        if validate_endpoint(canonical).is_ok() {
+            sqlx::query(
+                "INSERT INTO push_endpoint_revocations (user_id, endpoint, revoked_at)
+                 VALUES ($1, $2, now())
+                 ON CONFLICT (user_id, endpoint) DO UPDATE
+                 SET revoked_at = now()",
+            )
+            .bind(user_id)
+            .bind(canonical)
+            .execute(&mut **tx)
+            .await?;
+            wrote_tombstone = true;
+        }
+
+        sqlx::query(
+            "DELETE FROM push_subscriptions
+             WHERE user_id = $1 AND (endpoint = $2 OR endpoint = ANY($3))",
+        )
+        .bind(user_id)
+        .bind(canonical)
+        .bind(raw_variants)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    if wrote_tombstone {
+        sqlx::query(
+            "DELETE FROM push_endpoint_revocations
+             WHERE user_id = $1
+               AND endpoint IN (
+                 SELECT endpoint
+                 FROM push_endpoint_revocations
+                 WHERE user_id = $1
+                 ORDER BY revoked_at DESC, endpoint DESC
+                 OFFSET $2
+               )",
+        )
+        .bind(user_id)
+        .bind(MAX_REVOCATIONS_PER_USER)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    Ok(wrote_tombstone)
+}
+
 pub(crate) async fn revoke_user_push_endpoint_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,
     raw_endpoint: &str,
     canonical_endpoint: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(canonical_endpoint)
-        .execute(&mut **tx)
-        .await?;
-
-    sqlx::query(
-        "INSERT INTO push_endpoint_revocations (user_id, endpoint, revoked_at)
-         VALUES ($1, $2, now())
-         ON CONFLICT (user_id, endpoint) DO UPDATE
-         SET revoked_at = now()",
+) -> Result<bool, sqlx::Error> {
+    revoke_user_push_endpoints_tx(
+        tx,
+        user_id,
+        &[(raw_endpoint.to_string(), canonical_endpoint.to_string())],
     )
-    .bind(user_id)
-    .bind(canonical_endpoint)
-    .execute(&mut **tx)
-    .await?;
-
-    sqlx::query(
-        "DELETE FROM push_subscriptions
-         WHERE user_id = $1 AND (endpoint = $2 OR endpoint = $3)",
-    )
-    .bind(user_id)
-    .bind(raw_endpoint)
-    .bind(canonical_endpoint)
-    .execute(&mut **tx)
-    .await?;
-
-    Ok(())
+    .await
 }
 
 /// Best-effort bounded cleanup of expired revocation tombstones outside the
@@ -765,13 +828,14 @@ async fn upsert_subscription_once(
     }
 
     // Strict ownership: never steal an endpoint currently registered to another
-    // account. Only refresh keys when the existing row belongs to `user_id`.
+    // account. Only refresh keys and originating session hash when owned by `user_id`.
     let sub_id: Option<Uuid> = sqlx::query_scalar(
-        "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth)
-         VALUES ($1, $2, $3, $4)
+        "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, session_token_hash)
+         VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (endpoint) DO UPDATE
          SET p256dh = EXCLUDED.p256dh,
              auth = EXCLUDED.auth,
+             session_token_hash = EXCLUDED.session_token_hash,
              updated_at = now()
          WHERE push_subscriptions.user_id = EXCLUDED.user_id
          RETURNING id",
@@ -780,6 +844,7 @@ async fn upsert_subscription_once(
     .bind(endpoint)
     .bind(p256dh)
     .bind(auth)
+    .bind(session_token_hash)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -965,18 +1030,21 @@ pub async fn unsubscribe_push(
         tracing::error!(?err, "failed to begin push unsubscribe transaction");
         ApiError::internal("failed to remove push subscription")
     })?;
-    revoke_user_push_endpoint_tx(&mut tx, user.id, &raw_endpoint, &canonical_endpoint)
-        .await
-        .map_err(|err| {
-            tracing::error!(?err, "failed to revoke push subscription");
-            ApiError::internal("failed to remove push subscription")
-        })?;
+    let wrote_tombstone =
+        revoke_user_push_endpoint_tx(&mut tx, user.id, &raw_endpoint, &canonical_endpoint)
+            .await
+            .map_err(|err| {
+                tracing::error!(?err, "failed to revoke push subscription");
+                ApiError::internal("failed to remove push subscription")
+            })?;
     tx.commit().await.map_err(|err| {
         tracing::error!(?err, "failed to commit push unsubscribe transaction");
         ApiError::internal("failed to remove push subscription")
     })?;
 
-    prune_expired_revocations(&state.pool).await;
+    if wrote_tombstone {
+        prune_expired_revocations(&state.pool).await;
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

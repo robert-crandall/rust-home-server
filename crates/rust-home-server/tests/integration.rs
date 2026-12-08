@@ -3896,16 +3896,46 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
         StatusCode::NO_CONTENT
     );
     // Invalid CF JWT must return 200 + /cdn-cgi/access/logout without falling back to user B's local cookie.
-    let cf_bad_jwt = client_b
+    let cf_b_cookie = rust_home_server::auth::create_session(&tdb.pool, user_b_uuid)
+        .await
+        .unwrap();
+    let cf_b_hash = rust_home_server::auth::sha256_bytes(&cf_b_cookie);
+    let cf_bad_jwt = bare
         .post(format!("{cf_url}/api/auth/logout"))
         .header("Cf-Access-Jwt-Assertion", "not-a-valid-jwt")
+        .header(
+            reqwest::header::COOKIE,
+            format!(
+                "{}={cf_b_cookie}",
+                rust_home_server::AppMeta::DEFAULT.session_cookie
+            ),
+        )
+        .header(
+            rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+            &user_a_id,
+        )
         .json(&json!({ "pushEndpoint": ep_b_keep }))
         .send()
         .await
         .unwrap();
     assert_eq!(cf_bad_jwt.status(), StatusCode::OK);
+    // Mismatched X-Expected-User-Id on Unresolved edge logout must preserve user B's local session and cookie.
+    assert!(
+        cf_bad_jwt
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .is_none(),
+        "must not clear user B's session cookie when X-Expected-User-Id belongs to user A"
+    );
     let cf_bad_body: Value = cf_bad_jwt.json().await.unwrap();
     assert_eq!(cf_bad_body["logoutUrl"], "/cdn-cgi/access/logout");
+    let b_session_preserved: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+            .bind(&cf_b_hash)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(b_session_preserved, 1);
     let b_still_present_cf: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2",
     )
@@ -3915,6 +3945,39 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
     .await
     .unwrap();
     assert_eq!(b_still_present_cf, 1);
+
+    // Matching X-Expected-User-Id on Unresolved edge logout deletes that user's local session row and clears cookie.
+    let cf_bad_jwt_own = bare
+        .post(format!("{cf_url}/api/auth/logout"))
+        .header("Cf-Access-Jwt-Assertion", "not-a-valid-jwt")
+        .header(
+            reqwest::header::COOKIE,
+            format!(
+                "{}={cf_b_cookie}",
+                rust_home_server::AppMeta::DEFAULT.session_cookie
+            ),
+        )
+        .header(
+            rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+            &user_b_id,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cf_bad_jwt_own.status(), StatusCode::OK);
+    assert!(
+        cf_bad_jwt_own
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .is_some()
+    );
+    let b_session_deleted: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+            .bind(&cf_b_hash)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(b_session_deleted, 0);
 
     let cf_ok = bare
         .post(format!("{cf_url}/api/auth/logout"))
@@ -4270,6 +4333,183 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
     .unwrap();
     assert_eq!(old_left, 0, "expired >90-day tombstone should be pruned");
     assert_eq!(fresh_left, 1, "recent tombstone must be preserved");
+
+    // 6. OpenAPI-documented JSON `null` logout body succeeds and deletes the session.
+    let null_body_token = rust_home_server::auth::create_session(&tdb.pool, user_a_uuid)
+        .await
+        .unwrap();
+    let null_body_hash = rust_home_server::auth::sha256_bytes(&null_body_token);
+    let null_logout_resp = bare
+        .post(format!("{local_url}/api/auth/logout"))
+        .header(
+            reqwest::header::COOKIE,
+            format!(
+                "{}={null_body_token}",
+                rust_home_server::AppMeta::DEFAULT.session_cookie
+            ),
+        )
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body("null")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(null_logout_resp.status(), StatusCode::OK);
+    let null_session_left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+            .bind(&null_body_hash)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(null_session_left, 0);
+
+    // 7. Barrier D: E1 -> E2 replacement under the same local session S1 while logout
+    //    only captured E1 (or omitted pushEndpoint) revokes BOTH E1 and E2 without
+    //    touching user A's other-device session S2.
+    let s1_token = rust_home_server::auth::create_session(&tdb.pool, user_a_uuid)
+        .await
+        .unwrap();
+    let s2_token = rust_home_server::auth::create_session(&tdb.pool, user_a_uuid)
+        .await
+        .unwrap();
+    let s1_cookie = format!(
+        "{}={s1_token}",
+        rust_home_server::AppMeta::DEFAULT.session_cookie
+    );
+    let s2_cookie = format!(
+        "{}={s2_token}",
+        rust_home_server::AppMeta::DEFAULT.session_cookie
+    );
+    let ep_e1 = "https://push.example.com/atomic/replace-e1";
+    let ep_e2 = "https://push.example.com/atomic/replace-e2";
+    let ep_other_device = "https://push.example.com/atomic/other-device-s2";
+
+    for (cookie, ep) in [
+        (&s1_cookie, ep_e1),
+        (&s1_cookie, ep_e2),
+        (&s2_cookie, ep_other_device),
+    ] {
+        assert_eq!(
+            bare.post(format!("{local_url}/api/push/subscribe"))
+                .header(reqwest::header::COOKIE, cookie)
+                .json(&json!({
+                    "endpoint": ep,
+                    "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    // Logout on S1 only passes E1 (simulating Tab 2 saving E2 after Tab 1 captured E1).
+    let replace_logout = bare
+        .post(format!("{local_url}/api/auth/logout"))
+        .header(reqwest::header::COOKIE, &s1_cookie)
+        .header(
+            rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+            &user_a_id,
+        )
+        .json(&json!({ "pushEndpoint": ep_e1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replace_logout.status(), StatusCode::OK);
+
+    for ep in [ep_e1, ep_e2] {
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint = $1")
+                .bind(ep)
+                .fetch_one(&tdb.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows, 0,
+            "session-bound endpoint {ep} must be deleted on logout"
+        );
+        // Retrying either E1 or E2 under another session for user A hits 410 revoked.
+        assert_eq!(
+            bare.post(format!("{local_url}/api/push/subscribe"))
+                .header(reqwest::header::COOKIE, &s2_cookie)
+                .json(&json!({
+                    "endpoint": ep,
+                    "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::GONE
+        );
+    }
+    let other_device_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint = $1")
+            .bind(ep_other_device)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        other_device_rows, 1,
+        "other device session S2 subscription must stay intact"
+    );
+
+    // 8. Junk non-URL unsubscribe does not create revocation tombstones, and valid
+    //    tombstones are bounded per user to MAX_REVOCATIONS_PER_USER.
+    assert_eq!(
+        bare.post(format!("{local_url}/api/push/unsubscribe"))
+            .header(reqwest::header::COOKIE, &s2_cookie)
+            .json(&json!({ "endpoint": "not-a-valid-push-url" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let junk_tombstones: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM push_endpoint_revocations WHERE user_id = $1 AND endpoint = $2",
+    )
+    .bind(user_a_uuid)
+    .bind("not-a-valid-push-url")
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert_eq!(junk_tombstones, 0);
+
+    // Seed 102 older tombstones and revoke one more valid endpoint -> capped at MAX_REVOCATIONS_PER_USER (100).
+    for idx in 0..102 {
+        sqlx::query(
+            "INSERT INTO push_endpoint_revocations (user_id, endpoint, revoked_at)
+             VALUES ($1, $2, now() - make_interval(secs => $3))
+             ON CONFLICT (user_id, endpoint) DO NOTHING",
+        )
+        .bind(user_a_uuid)
+        .bind(format!("https://push.example.com/atomic/cap-seed-{idx}"))
+        .bind(1000 + idx)
+        .execute(&tdb.pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        bare.post(format!("{local_url}/api/push/unsubscribe"))
+            .header(reqwest::header::COOKIE, &s2_cookie)
+            .json(&json!({ "endpoint": "https://push.example.com/atomic/cap-newest" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let total_tombstones: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_endpoint_revocations WHERE user_id = $1")
+            .bind(user_a_uuid)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        total_tombstones,
+        rust_home_server::notify::MAX_REVOCATIONS_PER_USER
+    );
 
     tdb.teardown().await;
 }

@@ -36,7 +36,7 @@ use crate::idempotency::{EXPECTED_USER_ID_HEADER, USER_MISMATCH_HEADER};
 use crate::meta::AppMeta;
 use crate::notify::{
     PushService, normalize_cleanup_endpoint, prune_expired_revocations,
-    revoke_user_push_endpoint_tx,
+    revoke_user_push_endpoints_tx,
 };
 use crate::timezone::{DEFAULT_TIMEZONE, Tz, validate_timezone};
 
@@ -665,8 +665,9 @@ async fn logout(
     let payload: LogoutRequest = if body.iter().all(u8::is_ascii_whitespace) {
         LogoutRequest::default()
     } else {
-        serde_json::from_slice(&body)
+        serde_json::from_slice::<Option<LogoutRequest>>(&body)
             .map_err(|_| ApiError::bad_request("invalid logout request payload"))?
+            .unwrap_or_default()
     };
 
     let normalized_endpoint = match payload.push_endpoint.as_deref() {
@@ -677,7 +678,7 @@ async fn logout(
     // Resolve edge-auth identity before starting the DB transaction so any
     // JWKS verification runs outside Postgres locks and strictly preserves
     // `authenticate_browser_user` precedence without falling back to cookies.
-    let edge_identity = resolve_edge_logout_identity(&state, &req_headers).await;
+    let edge_identity = resolve_edge_logout_identity(&state, &req_headers).await?;
     if let EdgeLogoutIdentity::Resolved(edge_user_id) = edge_identity
         && expected_user_id.is_some_and(|expected| expected != edge_user_id)
     {
@@ -691,106 +692,164 @@ async fn logout(
         None
     };
 
-    let mut tx = state.pool.begin().await.map_err(|err| {
-        tracing::error!(?err, "failed to begin logout transaction");
-        ApiError::internal("failed to sign out")
-    })?;
+    let needs_db = token_hash.is_some()
+        || matches!(
+            (&edge_identity, &normalized_endpoint),
+            (EdgeLogoutIdentity::Resolved(_), Some(_))
+        );
 
-    let revoke_user_id = match edge_identity {
-        EdgeLogoutIdentity::Resolved(uid) => {
-            if let Some(ref hash) = token_hash {
-                sqlx::query("DELETE FROM sessions WHERE token_hash = $1 AND user_id = $2")
-                    .bind(hash)
-                    .bind(uid)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|err| {
-                        tracing::error!(?err, "failed to delete session on edge logout");
-                        ApiError::internal("failed to sign out")
-                    })?;
-            }
-            Some(uid)
-        }
-        EdgeLogoutIdentity::Unresolved => {
-            if expected_user_id.is_none()
-                && let Some(ref hash) = token_hash
-            {
-                sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
-                    .bind(hash)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|err| {
-                        tracing::error!(?err, "failed to delete session on logout");
-                        ApiError::internal("failed to sign out")
-                    })?;
-            }
-            None
-        }
-        EdgeLogoutIdentity::NotEdgeMode => {
-            if let Some(ref hash) = token_hash {
-                let session_row = sqlx::query_as::<_, LogoutSessionRow>(
-                    "SELECT user_id, expires_at > now() AS active
-                     FROM sessions
-                     WHERE token_hash = $1
-                     FOR UPDATE",
-                )
-                .bind(hash)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|err| {
-                    tracing::error!(?err, "failed to lock session on logout");
-                    ApiError::internal("failed to sign out")
-                })?;
+    let mut clear_session_cookie = true;
+    let mut wrote_tombstone = false;
 
-                if let Some(row) = session_row {
-                    if row.active
-                        && expected_user_id.is_some_and(|expected| expected != row.user_id)
-                    {
-                        return Ok(user_mismatch_response());
-                    }
+    if needs_db {
+        let mut tx = state.pool.begin().await.map_err(|err| {
+            tracing::error!(?err, "failed to begin logout transaction");
+            ApiError::internal("failed to sign out")
+        })?;
 
-                    sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+        let mut endpoints_to_revoke: Vec<(String, String)> =
+            normalized_endpoint.into_iter().collect();
+
+        let revoke_user_id = match edge_identity {
+            EdgeLogoutIdentity::Resolved(uid) => {
+                if let Some(ref hash) = token_hash {
+                    sqlx::query("DELETE FROM sessions WHERE token_hash = $1 AND user_id = $2")
                         .bind(hash)
+                        .bind(uid)
                         .execute(&mut *tx)
                         .await
                         .map_err(|err| {
-                            tracing::error!(?err, "failed to delete session on logout");
+                            tracing::error!(?err, "failed to delete session on edge logout");
                             ApiError::internal("failed to sign out")
                         })?;
+                }
+                Some(uid)
+            }
+            EdgeLogoutIdentity::Unresolved => {
+                if let Some(ref hash) = token_hash {
+                    let session_row = sqlx::query_as::<_, LogoutSessionRow>(
+                        "SELECT user_id, expires_at > now() AS active
+                         FROM sessions
+                         WHERE token_hash = $1
+                         FOR UPDATE",
+                    )
+                    .bind(hash)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(?err, "failed to lock session on edge logout");
+                        ApiError::internal("failed to sign out")
+                    })?;
 
-                    if row.active && state.local_auth_enabled() {
-                        Some(row.user_id)
+                    if let Some(row) = session_row {
+                        if row.active
+                            && expected_user_id.is_some_and(|expected| expected != row.user_id)
+                        {
+                            // Preserve another user's active local session and cookie while
+                            // still returning the edge SSO logoutUrl.
+                            clear_session_cookie = false;
+                        } else {
+                            sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+                                .bind(hash)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(|err| {
+                                    tracing::error!(?err, "failed to delete session on logout");
+                                    ApiError::internal("failed to sign out")
+                                })?;
+                        }
+                    }
+                }
+                None
+            }
+            EdgeLogoutIdentity::NotEdgeMode => {
+                if let Some(ref hash) = token_hash {
+                    let session_row = sqlx::query_as::<_, LogoutSessionRow>(
+                        "SELECT user_id, expires_at > now() AS active
+                         FROM sessions
+                         WHERE token_hash = $1
+                         FOR UPDATE",
+                    )
+                    .bind(hash)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(?err, "failed to lock session on logout");
+                        ApiError::internal("failed to sign out")
+                    })?;
+
+                    if let Some(row) = session_row {
+                        if row.active
+                            && expected_user_id.is_some_and(|expected| expected != row.user_id)
+                        {
+                            return Ok(user_mismatch_response());
+                        }
+
+                        sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+                            .bind(hash)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|err| {
+                                tracing::error!(?err, "failed to delete session on logout");
+                                ApiError::internal("failed to sign out")
+                            })?;
+
+                        if row.active && state.local_auth_enabled() {
+                            // Also revoke any push subscriptions created under this local
+                            // session (closing uncaptured and cross-tab E1->E2 replacement races).
+                            let session_endpoints: Vec<String> = sqlx::query_scalar(
+                                "SELECT endpoint
+                                 FROM push_subscriptions
+                                 WHERE user_id = $1 AND session_token_hash = $2",
+                            )
+                            .bind(row.user_id)
+                            .bind(hash)
+                            .fetch_all(&mut *tx)
+                            .await
+                            .map_err(|err| {
+                                tracing::error!(
+                                    ?err,
+                                    "failed to load session push subscriptions on logout"
+                                );
+                                ApiError::internal("failed to sign out")
+                            })?;
+                            for ep in session_endpoints {
+                                let canonical = url::Url::parse(&ep)
+                                    .map(|u| u.to_string())
+                                    .unwrap_or_else(|_| ep.clone());
+                                endpoints_to_revoke.push((ep, canonical));
+                            }
+                            Some(row.user_id)
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
                 } else {
                     None
                 }
-            } else {
-                None
             }
-        }
-    };
+        };
 
-    let revoked_endpoint =
-        if let (Some(uid), Some((raw_ep, canonical_ep))) = (revoke_user_id, normalized_endpoint) {
-            revoke_user_push_endpoint_tx(&mut tx, uid, &raw_ep, &canonical_ep)
+        if let Some(uid) = revoke_user_id
+            && !endpoints_to_revoke.is_empty()
+        {
+            wrote_tombstone = revoke_user_push_endpoints_tx(&mut tx, uid, &endpoints_to_revoke)
                 .await
                 .map_err(|err| {
                     tracing::error!(?err, "failed to revoke push subscription on logout");
                     ApiError::internal("failed to sign out")
                 })?;
-            true
-        } else {
-            false
-        };
+        }
 
-    tx.commit().await.map_err(|err| {
-        tracing::error!(?err, "failed to commit logout transaction");
-        ApiError::internal("failed to sign out")
-    })?;
+        tx.commit().await.map_err(|err| {
+            tracing::error!(?err, "failed to commit logout transaction");
+            ApiError::internal("failed to sign out")
+        })?;
+    }
 
-    if revoked_endpoint {
+    if wrote_tombstone {
         prune_expired_revocations(&state.pool).await;
     }
 
@@ -803,10 +862,12 @@ async fn logout(
     };
 
     let mut headers = HeaderMap::new();
-    headers.insert(
-        SET_COOKIE,
-        build_clear_session_cookie(state.meta.session_cookie.as_ref(), state.secure_cookies),
-    );
+    if clear_session_cookie {
+        headers.insert(
+            SET_COOKIE,
+            build_clear_session_cookie(state.meta.session_cookie.as_ref(), state.secure_cookies),
+        );
+    }
     Ok((StatusCode::OK, headers, Json(LogoutResponse { logout_url })).into_response())
 }
 

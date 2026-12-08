@@ -378,47 +378,104 @@ export async function listServerSubscriptions(): Promise<{
   }
 }
 
+const PUSH_SUBSCRIBE_TIMEOUT_MS = 15_000;
 const PUSH_LOCK_NAME = "home-app:push-lifecycle";
 let pushMutationGen = 0;
-let pushLockChain: Promise<void> = Promise.resolve();
+const namedLockChains = new Map<string, Promise<void>>();
 
-async function withPushLock<T>(fn: () => Promise<T>): Promise<T> {
+/**
+ * Serializes cross-tab lifecycle mutations under a named Web Lock when
+ * available, falling back to an in-tab FIFO promise chain.
+ */
+export async function withNamedLock<T>(
+  name: string,
+  fn: () => Promise<T>,
+  options?: { timeoutMs?: number },
+): Promise<T> {
   const webLocks =
     typeof navigator !== "undefined"
       ? (
           navigator as Navigator & {
             locks?: {
               request: <R>(
-                name: string,
-                callback: () => Promise<R>,
+                lockName: string,
+                optionsOrCallback:
+                  | { signal?: AbortSignal }
+                  | (() => Promise<R>),
+                callback?: () => Promise<R>,
               ) => Promise<R>;
             };
           }
         ).locks
       : undefined;
   if (webLocks?.request) {
-    return webLocks.request(PUSH_LOCK_NAME, fn);
+    if (options?.timeoutMs !== undefined && typeof AbortController !== "undefined") {
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let acquired = false;
+      timer = setTimeout(() => {
+        if (!acquired) {
+          controller.abort();
+        }
+      }, options.timeoutMs);
+      try {
+        return await webLocks.request(name, { signal: controller.signal }, async () => {
+          acquired = true;
+          if (timer !== undefined) clearTimeout(timer);
+          return fn();
+        });
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+    return webLocks.request(name, fn);
   }
-  const prev = pushLockChain;
+  const prev = namedLockChains.get(name) ?? Promise.resolve();
   let release!: () => void;
-  pushLockChain = new Promise<void>((resolve) => {
+  const next = new Promise<void>((resolve) => {
     release = resolve;
   });
-  await prev;
+  namedLockChains.set(name, next);
+  try {
+    if (options?.timeoutMs !== undefined) {
+      await withTimeout(prev, options.timeoutMs);
+    } else {
+      await prev;
+    }
+  } catch (err) {
+    release();
+    throw err;
+  }
   try {
     return await fn();
   } finally {
     release();
+    if (namedLockChains.get(name) === next) {
+      namedLockChains.delete(name);
+    }
   }
+}
+
+async function withPushLock<T>(
+  fn: () => Promise<T>,
+  timeoutMs?: number,
+): Promise<T> {
+  return withNamedLock(
+    PUSH_LOCK_NAME,
+    fn,
+    timeoutMs !== undefined ? { timeoutMs } : undefined,
+  );
 }
 
 async function defaultPostSubscribe(
   body: SubscribePushRequest,
   expectedUserId?: string,
+  signal?: AbortSignal,
 ): Promise<PostSubscribeResult> {
   try {
     const { error, response } = await api.POST("/api/push/subscribe", {
       body,
+      ...(signal ? { signal } : {}),
       ...(expectedUserId
         ? { headers: { "X-Expected-User-Id": expectedUserId } }
         : {}),
@@ -637,11 +694,126 @@ export async function subscribeToPush(
     }
   }
 
+  const subscribeTimeoutMs = deps.timeoutMs ?? PUSH_SUBSCRIBE_TIMEOUT_MS;
+
+  const postWithTimeout = async (
+    body: SubscribePushRequest,
+    expectedUserId?: string,
+  ): Promise<PostSubscribeResult> => {
+    if (deps.postSubscribe) {
+      try {
+        return await withTimeout(
+          deps.postSubscribe(body, expectedUserId),
+          subscribeTimeoutMs,
+        );
+      } catch {
+        return {
+          ok: false,
+          error: "Could not save push subscription. Please try again.",
+        };
+      }
+    }
+    const controller =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const req = defaultPostSubscribe(body, expectedUserId, controller?.signal);
+      if (controller) {
+        timer = setTimeout(() => controller.abort(), subscribeTimeoutMs);
+      }
+      return await withTimeout(req, subscribeTimeoutMs);
+    } catch {
+      return {
+        ok: false,
+        error: "Could not save push subscription. Please try again.",
+      };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
   return withPushLock(async () => {
+    if (rawSub && createdLocally && deps.isStale?.()) {
+      const staleSub = toDeviceSubscription(rawSub);
+      await rollbackStaleLocalSubscription(staleSub, deps);
+      return {
+        ok: false,
+        permission,
+        error: "Session changed; notifications were not enabled.",
+      };
+    }
+
+    // Fast-path subscriptions are created before acquiring `withPushLock` so
+    // WebKit preserves user activation. Re-verify `getSubscription()` once
+    // locked so a concurrent cross-tab cleanup cannot leave us saving a dead
+    // endpoint.
+    if (rawSub && createdLocally && activeReg) {
+      let liveSub: BrowserPushSubscriptionLike | null;
+      try {
+        liveSub = await withTimeout(
+          activeReg.pushManager.getSubscription(),
+          subscribeTimeoutMs,
+        );
+      } catch {
+        return {
+          ok: false,
+          permission,
+          error: "Could not inspect browser push subscription.",
+        };
+      }
+      if (
+        !liveSub ||
+        normalizeEndpoint(liveSub.endpoint) !== normalizeEndpoint(rawSub.endpoint)
+      ) {
+        if (deps.isStale?.()) {
+          return {
+            ok: false,
+            permission,
+            error: "Session changed; notifications were not enabled.",
+          };
+        }
+        if (liveSub) {
+          rawSub = liveSub;
+          createdLocally = false;
+        } else if (applicationServerKey) {
+          try {
+            rawSub = await withTimeout(
+              activeReg.pushManager.subscribe({
+                userVisibleOnly: true,
+                applicationServerKey,
+              }),
+              subscribeTimeoutMs,
+            );
+            createdLocally = true;
+          } catch {
+            return {
+              ok: false,
+              permission,
+              error: "Could not subscribe this browser to push notifications.",
+            };
+          }
+        } else {
+          rawSub = null;
+        }
+      }
+    }
+
     if (!rawSub) {
-      const reg =
-        activeReg ??
-        (await (deps.getRegistration ?? defaultGetActiveRegistration)());
+      let reg: PushRegistrationLike | null;
+      try {
+        reg =
+          activeReg ??
+          (await withTimeout(
+            (deps.getRegistration ?? defaultGetActiveRegistration)(),
+            subscribeTimeoutMs,
+          ));
+      } catch {
+        return {
+          ok: false,
+          permission,
+          error: "Service Worker is not active yet. Reload and try again.",
+        };
+      }
       if (!reg) {
         return {
           ok: false,
@@ -652,7 +824,10 @@ export async function subscribeToPush(
       activeReg = reg;
 
       try {
-        rawSub = await reg.pushManager.getSubscription();
+        rawSub = await withTimeout(
+          reg.pushManager.getSubscription(),
+          subscribeTimeoutMs,
+        );
       } catch {
         return {
           ok: false,
@@ -668,7 +843,10 @@ export async function subscribeToPush(
         !arrayBuffersEqual(rawSub.options.applicationServerKey, applicationServerKey)
       ) {
         // VAPID key rotated: replace the stale browser subscription cleanly.
-        const removed = await rawSub.unsubscribe().catch(() => false);
+        const removed = await withTimeout(
+          rawSub.unsubscribe().catch(() => false),
+          subscribeTimeoutMs,
+        ).catch(() => false);
         if (!removed) {
           return {
             ok: false,
@@ -681,10 +859,13 @@ export async function subscribeToPush(
 
       if (!rawSub && applicationServerKey) {
         try {
-          rawSub = await reg.pushManager.subscribe({
-            userVisibleOnly: true,
-            applicationServerKey,
-          });
+          rawSub = await withTimeout(
+            reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey,
+            }),
+            subscribeTimeoutMs,
+          );
         } catch {
           return {
             ok: false,
@@ -717,7 +898,10 @@ export async function subscribeToPush(
     }
     if (!sub.endpoint || !sub.keys) {
       if (createdLocally) {
-        await sub.unsubscribe().catch(() => false);
+        await withTimeout(
+          sub.unsubscribe().catch(() => false),
+          subscribeTimeoutMs,
+        ).catch(() => false);
       }
       return {
         ok: false,
@@ -726,8 +910,7 @@ export async function subscribeToPush(
       };
     }
 
-    const postSub = deps.postSubscribe ?? defaultPostSubscribe;
-    let saved = await postSub(
+    let saved = await postWithTimeout(
       {
         endpoint: sub.endpoint,
         keys: sub.keys,
@@ -746,7 +929,10 @@ export async function subscribeToPush(
       activeReg &&
       applicationServerKey
     ) {
-      const removed = await rawSub.unsubscribe().catch(() => false);
+      const removed = await withTimeout(
+        rawSub.unsubscribe().catch(() => false),
+        subscribeTimeoutMs,
+      ).catch(() => false);
       if (!removed) {
         return {
           ok: false,
@@ -762,10 +948,13 @@ export async function subscribeToPush(
         };
       }
       try {
-        rawSub = await activeReg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey,
-        });
+        rawSub = await withTimeout(
+          activeReg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey,
+          }),
+          subscribeTimeoutMs,
+        );
       } catch {
         return {
           ok: false,
@@ -784,14 +973,17 @@ export async function subscribeToPush(
         };
       }
       if (!sub.endpoint || !sub.keys) {
-        await sub.unsubscribe().catch(() => false);
+        await withTimeout(
+          sub.unsubscribe().catch(() => false),
+          subscribeTimeoutMs,
+        ).catch(() => false);
         return {
           ok: false,
           permission,
           error: "Browser returned an incomplete push subscription.",
         };
       }
-      saved = await postSub(
+      saved = await postWithTimeout(
         {
           endpoint: sub.endpoint,
           keys: sub.keys,
@@ -907,6 +1099,12 @@ export async function unsubscribeFromPush(
         error: "Session changed; notifications were not disabled.",
       };
     }
+    if (deps.expectedUserId && serverRes === "failed") {
+      return {
+        ok: false,
+        error: "Could not confirm push revocation. Try again.",
+      };
+    }
 
     const localResult = await unsubscribeBounded(rawSub, timeoutMs);
     if (localResult !== "invalidated") {
@@ -970,6 +1168,11 @@ export async function removeServerPushSubscription(
 ): Promise<RemoveServerPushResult> {
   if (!endpoint) return "failed";
   const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
+  const controller =
+    !deps.postUnsubscribe && typeof AbortController !== "undefined"
+      ? new AbortController()
+      : null;
+  let abortTimer: ReturnType<typeof setTimeout> | undefined;
   const run = async (): Promise<RemoveServerPushResult> => {
     if (deps.postUnsubscribe) {
       try {
@@ -983,6 +1186,7 @@ export async function removeServerPushSubscription(
     try {
       const { response } = await api.POST("/api/push/unsubscribe", {
         body: { endpoint },
+        ...(controller ? { signal: controller.signal } : {}),
         ...(deps.expectedUserId
           ? { headers: { "X-Expected-User-Id": deps.expectedUserId } }
           : {}),
@@ -996,9 +1200,14 @@ export async function removeServerPushSubscription(
     }
   };
   try {
+    if (controller) {
+      abortTimer = setTimeout(() => controller.abort(), timeoutMs);
+    }
     return await withTimeout(run(), timeoutMs);
   } catch {
     return "failed";
+  } finally {
+    if (abortTimer !== undefined) clearTimeout(abortTimer);
   }
 }
 
@@ -1064,18 +1273,35 @@ export async function invalidateDevicePushSubscription(
   captured?: DevicePushSubscription,
 ): Promise<InvalidateResult> {
   const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
-  if (captured) {
-    return unsubscribeBounded(captured, timeoutMs);
-  }
   const getReg = deps.getRegistration ?? defaultGetRegistration;
-  let rawSub: BrowserPushSubscriptionLike | null;
+
+  let capturedResult: InvalidateResult | null = null;
+  if (captured) {
+    capturedResult = await unsubscribeBounded(captured, timeoutMs);
+  }
+
+  let liveSub: BrowserPushSubscriptionLike | null = null;
   try {
     const reg = await withTimeout(getReg(), timeoutMs);
-    if (!reg) return "absent";
-    rawSub = await withTimeout(reg.pushManager.getSubscription(), timeoutMs);
+    if (reg) {
+      liveSub = await withTimeout(reg.pushManager.getSubscription(), timeoutMs);
+    }
   } catch {
+    return capturedResult ?? "failed";
+  }
+
+  if (!liveSub) {
+    return capturedResult ?? "absent";
+  }
+  if (
+    captured &&
+    normalizeEndpoint(liveSub.endpoint) === normalizeEndpoint(captured.endpoint)
+  ) {
+    return capturedResult ?? "invalidated";
+  }
+  const liveResult = await unsubscribeBounded(liveSub, timeoutMs);
+  if (capturedResult === "failed" || liveResult === "failed") {
     return "failed";
   }
-  if (!rawSub) return "absent";
-  return unsubscribeBounded(rawSub, timeoutMs);
+  return liveResult;
 }

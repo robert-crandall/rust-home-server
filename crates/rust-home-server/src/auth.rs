@@ -618,46 +618,49 @@ async fn authenticate_cf_access(
     find_or_provision_edge_user(state, &email).await
 }
 
-async fn find_existing_user_id_by_email(pool: &PgPool, email: &str) -> Option<Uuid> {
+async fn find_existing_user_id_by_email(
+    pool: &PgPool,
+    email: &str,
+) -> Result<Option<Uuid>, ApiError> {
     sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = $1")
         .bind(email)
         .fetch_optional(pool)
         .await
         .map_err(|err| {
-            tracing::warn!(?err, "failed to look up external auth user during logout");
-            err
+            tracing::error!(?err, "failed to look up external auth user during logout");
+            ApiError::internal("failed to sign out")
         })
-        .ok()
-        .flatten()
 }
 
 /// Resolves an already-provisioned edge-auth user for logout without creating
 /// new user rows or failing logout when edge credentials are missing/expired.
+/// Database lookup failures propagate as `500` so logout never silently skips
+/// `X-Expected-User-Id` checks or `pushEndpoint` revocation during a DB outage.
 pub(crate) async fn resolve_edge_logout_identity(
     state: &AppState,
     headers: &HeaderMap,
-) -> EdgeLogoutIdentity {
+) -> Result<EdgeLogoutIdentity, ApiError> {
     if let Some(fa) = &state.forward_auth {
         let Ok(email) = fa.verify_headers(headers) else {
-            return EdgeLogoutIdentity::Unresolved;
+            return Ok(EdgeLogoutIdentity::Unresolved);
         };
-        return match find_existing_user_id_by_email(&state.pool, &email).await {
-            Some(id) => EdgeLogoutIdentity::Resolved(id),
-            None => EdgeLogoutIdentity::Unresolved,
+        return match find_existing_user_id_by_email(&state.pool, &email).await? {
+            Some(id) => Ok(EdgeLogoutIdentity::Resolved(id)),
+            None => Ok(EdgeLogoutIdentity::Unresolved),
         };
     }
     if let Some(cf) = &state.cf_access
         && let Some(token) = extract_cf_access_jwt(headers)
     {
         let Ok(email) = verify_cf_access_email(cf, &token).await else {
-            return EdgeLogoutIdentity::Unresolved;
+            return Ok(EdgeLogoutIdentity::Unresolved);
         };
-        return match find_existing_user_id_by_email(&state.pool, &email).await {
-            Some(id) => EdgeLogoutIdentity::Resolved(id),
-            None => EdgeLogoutIdentity::Unresolved,
+        return match find_existing_user_id_by_email(&state.pool, &email).await? {
+            Some(id) => Ok(EdgeLogoutIdentity::Resolved(id)),
+            None => Ok(EdgeLogoutIdentity::Unresolved),
         };
     }
-    EdgeLogoutIdentity::NotEdgeMode
+    Ok(EdgeLogoutIdentity::NotEdgeMode)
 }
 
 pub async fn create_session(pool: &PgPool, user_id: Uuid) -> Result<String, ApiError> {
