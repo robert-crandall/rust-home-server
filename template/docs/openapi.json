@@ -115,6 +115,22 @@
           "auth"
         ],
         "operationId": "logout",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/LogoutRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Signed out",
@@ -126,8 +142,28 @@
               }
             }
           },
+          "400": {
+            "description": "Malformed logout body, invalid pushEndpoint, or invalid X-Expected-User-Id header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "403": {
             "description": "Cross-origin or non-browser request rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Active session user mismatch (session and cookie preserved)",
             "content": {
               "application/json": {
                 "schema": {
@@ -678,7 +714,17 @@
             }
           },
           "409": {
-            "description": "Active session user mismatch or concurrent conflict",
+            "description": "Active session user mismatch, endpoint owned by another account, or concurrent conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Push endpoint was previously revoked for this user",
             "content": {
               "application/json": {
                 "schema": {
@@ -866,10 +912,10 @@
         },
         "responses": {
           "204": {
-            "description": "Push subscription removed if present"
+            "description": "Push subscription removed and endpoint revoked for this user"
           },
           "400": {
-            "description": "Endpoint is required",
+            "description": "Endpoint is required or invalid X-Expected-User-Id header",
             "content": {
               "application/json": {
                 "schema": {
@@ -890,6 +936,16 @@
           },
           "403": {
             "description": "Browser session required or cross-origin request rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Active session user mismatch",
             "content": {
               "application/json": {
                 "schema": {
@@ -1361,6 +1417,17 @@
           },
           "password": {
             "type": "string"
+          }
+        }
+      },
+      "LogoutRequest": {
+        "type": "object",
+        "properties": {
+          "pushEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

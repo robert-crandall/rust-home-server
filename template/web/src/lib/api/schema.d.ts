@@ -341,6 +341,9 @@ export interface components {
             email: string;
             password: string;
         };
+        LogoutRequest: {
+            pushEndpoint?: string | null;
+        };
         LogoutResponse: {
             logoutUrl?: string | null;
         };
@@ -516,7 +519,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["LogoutRequest"] | null;
+            };
+        };
         responses: {
             /** @description Signed out */
             200: {
@@ -527,8 +534,26 @@ export interface operations {
                     "application/json": components["schemas"]["LogoutResponse"];
                 };
             };
+            /** @description Malformed logout body, invalid pushEndpoint, or invalid X-Expected-User-Id header */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
             /** @description Cross-origin or non-browser request rejected */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Active session user mismatch (session and cookie preserved) */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -978,8 +1003,17 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description Active session user mismatch or concurrent conflict */
+            /** @description Active session user mismatch, endpoint owned by another account, or concurrent conflict */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Push endpoint was previously revoked for this user */
+            410: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1132,14 +1166,14 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Push subscription removed if present */
+            /** @description Push subscription removed and endpoint revoked for this user */
             204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description Endpoint is required */
+            /** @description Endpoint is required or invalid X-Expected-User-Id header */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -1159,6 +1193,15 @@ export interface operations {
             };
             /** @description Browser session required or cross-origin request rejected */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Active session user mismatch */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

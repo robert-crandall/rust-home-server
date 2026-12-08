@@ -2702,7 +2702,9 @@ async fn web_push_subscriptions_auth_cap_reown_and_disabled_cleanup() {
             .any(|s| s["endpoint"] == "https://push.example.com/user-a/20")
     );
 
-    // Opposing concurrent re-owns between two capped users must both succeed without deadlock failure.
+    // Strict ownership: opposing concurrent attempts to claim another user's
+    // endpoint must return 409 Conflict with x-push-endpoint-foreign: 1 and leave
+    // each user's subscriptions untouched.
     let (res_a, res_b) = tokio::join!(
         client_a
             .post(format!("{enabled_url}/api/push/subscribe"))
@@ -2719,8 +2721,24 @@ async fn web_push_subscriptions_auth_cap_reown_and_disabled_cleanup() {
             }))
             .send(),
     );
-    assert_eq!(res_a.unwrap().status(), StatusCode::NO_CONTENT);
-    assert_eq!(res_b.unwrap().status(), StatusCode::NO_CONTENT);
+    let res_a = res_a.unwrap();
+    let res_b = res_b.unwrap();
+    assert_eq!(res_a.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        res_a
+            .headers()
+            .get(rust_home_server::notify::PUSH_ENDPOINT_FOREIGN_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(res_b.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        res_b
+            .headers()
+            .get(rust_home_server::notify::PUSH_ENDPOINT_FOREIGN_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
 
     let subs_a_after: Vec<serde_json::Value> = client_a
         .get(format!("{enabled_url}/api/push/subscriptions"))
@@ -2743,12 +2761,12 @@ async fn web_push_subscriptions_auth_cap_reown_and_disabled_cleanup() {
     assert!(
         subs_a_after
             .iter()
-            .any(|s| s["endpoint"] == "https://push.example.com/user-b/00")
+            .any(|s| s["endpoint"] == "https://push.example.com/user-a/01")
     );
     assert!(
         subs_b_after
             .iter()
-            .any(|s| s["endpoint"] == "https://push.example.com/user-a/01")
+            .any(|s| s["endpoint"] == "https://push.example.com/user-b/00")
     );
 
     // User isolation: user B cannot unsubscribe user A's endpoint.
@@ -2776,8 +2794,9 @@ async fn web_push_subscriptions_auth_cap_reown_and_disabled_cleanup() {
             .any(|s| s["endpoint"] == "https://push.example.com/user-a/20")
     );
 
-    // Equivalent URLs differing only by explicit :443 canonicalize to the same row,
-    // transferring ownership cleanly and supporting unsubscribe with either form.
+    // Equivalent URLs differing only by explicit :443 canonicalize to the same row:
+    // user B gets 409 foreign conflict while user A owns it; once user A unsubscribes
+    // (using either form), user A gets 410 revoked on reuse while user B can claim it.
     assert_eq!(
         client_a
             .post(format!("{enabled_url}/api/push/subscribe"))
@@ -2791,6 +2810,65 @@ async fn web_push_subscriptions_auth_cap_reown_and_disabled_cleanup() {
             .status(),
         StatusCode::NO_CONTENT
     );
+    let foreign_canon = client_b
+        .post(format!("{enabled_url}/api/push/subscribe"))
+        .json(&serde_json::json!({
+            "endpoint": "https://push.example.com/canon-sub",
+            "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_canon.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        foreign_canon
+            .headers()
+            .get(rust_home_server::notify::PUSH_ENDPOINT_FOREIGN_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    // Same-user refresh with equivalent URL succeeds.
+    assert_eq!(
+        client_a
+            .post(format!("{enabled_url}/api/push/subscribe"))
+            .json(&serde_json::json!({
+                "endpoint": "https://push.example.com/canon-sub",
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        client_a
+            .post(format!("{enabled_url}/api/push/unsubscribe"))
+            .json(&serde_json::json!({ "endpoint": "https://push.example.com:443/canon-sub" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let revoked_reuse = client_a
+        .post(format!("{enabled_url}/api/push/subscribe"))
+        .json(&serde_json::json!({
+            "endpoint": "https://push.example.com/canon-sub",
+            "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_reuse.status(), StatusCode::GONE);
+    assert_eq!(
+        revoked_reuse
+            .headers()
+            .get(rust_home_server::notify::PUSH_ENDPOINT_REVOKED_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    // Another user is not blocked by user A's per-user tombstone once the row is deleted.
     assert_eq!(
         client_b
             .post(format!("{enabled_url}/api/push/subscribe"))
@@ -2803,19 +2881,6 @@ async fn web_push_subscriptions_auth_cap_reown_and_disabled_cleanup() {
             .unwrap()
             .status(),
         StatusCode::NO_CONTENT
-    );
-    let subs_a_canon: Vec<serde_json::Value> = client_a
-        .get(format!("{enabled_url}/api/push/subscriptions"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        !subs_a_canon
-            .iter()
-            .any(|s| s["endpoint"].as_str().unwrap_or("").contains("canon-sub"))
     );
     assert_eq!(
         client_b
@@ -3326,4 +3391,885 @@ async fn migrations_support_fresh_baseline_legacy_skip_checksum_and_duplicate_ch
 
     legacy_pool.close().await;
     drop_db(&base_url, &legacy_name).await;
+}
+
+#[tokio::test]
+async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
+    let Some(tdb) = TestDb::setup().await else {
+        return;
+    };
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let (vapid_pub, vapid_priv) = generate_integration_p256_pair();
+    let vapid_cfg = rust_home_server::notify::crypto::VapidConfig::from_raw(
+        &vapid_pub,
+        &vapid_priv,
+        "mailto:alerts@example.com",
+    )
+    .unwrap();
+    let push_service =
+        Arc::new(rust_home_server::notify::PushService::new(tdb.pool.clone(), vapid_cfg).unwrap());
+
+    // 1. Local-auth server with push enabled.
+    let mut local_state = AppState::new(tdb.pool.clone());
+    local_state.push = Some(push_service.clone());
+    let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = local_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(local_listener, build_router(local_state)).await;
+    });
+    let local_url = format!("http://{local_addr}");
+
+    let (valid_p256dh, _) = generate_integration_p256_pair();
+    let valid_auth = URL_SAFE_NO_PAD.encode([7u8; 16]);
+
+    let client_a = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let client_b = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+
+    let user_a: Value = client_a
+        .post(format!("{local_url}/api/auth/register"))
+        .json(&json!({
+            "email": "atomic-a@example.com",
+            "password": "password-1234",
+            "name": "Atomic A"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let user_a_id = user_a["id"].as_str().unwrap().to_string();
+    let user_a_uuid = Uuid::parse_str(&user_a_id).unwrap();
+
+    let user_b: Value = client_b
+        .post(format!("{local_url}/api/auth/register"))
+        .json(&json!({
+            "email": "atomic-b@example.com",
+            "password": "password-1234",
+            "name": "Atomic B"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let user_b_id = user_b["id"].as_str().unwrap().to_string();
+    let user_b_uuid = Uuid::parse_str(&user_b_id).unwrap();
+
+    let ep_a = "https://push.example.com/atomic/a-1";
+    assert_eq!(
+        client_a
+            .post(format!("{local_url}/api/push/subscribe"))
+            .header(
+                rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+                &user_a_id
+            )
+            .json(&json!({
+                "endpoint": ep_a,
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // X-Expected-User-Id mismatch on unsubscribe returns 409 + x-user-mismatch: 1 without deleting or revoking.
+    let unsub_mismatch = client_a
+        .post(format!("{local_url}/api/push/unsubscribe"))
+        .header(
+            rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+            &user_b_id,
+        )
+        .json(&json!({ "endpoint": ep_a }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsub_mismatch.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        unsub_mismatch
+            .headers()
+            .get(rust_home_server::idempotency::USER_MISMATCH_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    let count_a: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2",
+    )
+    .bind(user_a_uuid)
+    .bind(ep_a)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert_eq!(count_a, 1);
+
+    // Malformed non-empty logout body and oversized pushEndpoint return 400 without logging out.
+    assert_eq!(
+        client_a
+            .post(format!("{local_url}/api/auth/logout"))
+            .header("content-type", "application/json")
+            .body("{not-json")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client_a
+            .post(format!("{local_url}/api/auth/logout"))
+            .json(
+                &json!({ "pushEndpoint": format!("https://push.example.com/{}", "x".repeat(2100)) })
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Logout with X-Expected-User-Id mismatch returns 409 + x-user-mismatch: 1,
+    // does NOT emit Set-Cookie, and preserves both the session and push subscription.
+    let logout_mismatch = client_a
+        .post(format!("{local_url}/api/auth/logout"))
+        .header(
+            rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+            &user_b_id,
+        )
+        .json(&json!({ "pushEndpoint": ep_a }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_mismatch.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        logout_mismatch
+            .headers()
+            .get(rust_home_server::idempotency::USER_MISMATCH_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert!(
+        logout_mismatch
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .is_none(),
+        "mismatch logout must not clear the active session cookie"
+    );
+    assert_eq!(
+        client_a
+            .get(format!("{local_url}/api/auth/me"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Matching atomic logout deletes session, removes push subscription, and writes revocation tombstone.
+    let logout_ok = client_a
+        .post(format!("{local_url}/api/auth/logout"))
+        .header(
+            rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+            &user_a_id,
+        )
+        .json(&json!({ "pushEndpoint": ep_a }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_ok.status(), StatusCode::OK);
+    assert!(
+        logout_ok
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .is_some()
+    );
+    let logout_body: Value = logout_ok.json().await.unwrap();
+    assert!(logout_body["logoutUrl"].is_null());
+    assert_eq!(
+        client_a
+            .get(format!("{local_url}/api/auth/me"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let remaining_a: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2",
+    )
+    .bind(user_a_uuid)
+    .bind(ep_a)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining_a, 0);
+
+    // Re-login as user A: attempting to re-register the revoked endpoint returns 410 Gone.
+    assert_eq!(
+        client_a
+            .post(format!("{local_url}/api/auth/login"))
+            .json(&json!({ "email": "atomic-a@example.com", "password": "password-1234" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let reuse_after_logout = client_a
+        .post(format!("{local_url}/api/push/subscribe"))
+        .json(&json!({
+            "endpoint": ep_a,
+            "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reuse_after_logout.status(), StatusCode::GONE);
+    assert_eq!(
+        reuse_after_logout
+            .headers()
+            .get(rust_home_server::notify::PUSH_ENDPOINT_REVOKED_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+
+    // Empty-body logout remains backwards-compatible (200 OK).
+    assert_eq!(
+        client_a
+            .post(format!("{local_url}/api/auth/logout"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Expired session cookie on logout deletes expired row and returns 200 without revoking push.
+    let ep_b_keep = "https://push.example.com/atomic/b-keep";
+    assert_eq!(
+        client_b
+            .post(format!("{local_url}/api/push/subscribe"))
+            .json(&json!({
+                "endpoint": ep_b_keep,
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let expired_token = "expired-cookie-token-for-test";
+    let expired_hash = rust_home_server::auth::sha256_bytes(expired_token);
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, expires_at)
+         VALUES ($1, $2, now() - interval '1 hour')",
+    )
+    .bind(&expired_hash)
+    .bind(user_b_uuid)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+    let bare = reqwest::Client::new();
+    let expired_logout = bare
+        .post(format!("{local_url}/api/auth/logout"))
+        .header(
+            reqwest::header::COOKIE,
+            format!(
+                "{}={expired_token}",
+                rust_home_server::AppMeta::DEFAULT.session_cookie
+            ),
+        )
+        .header(
+            rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+            &user_a_id,
+        )
+        .json(&json!({ "pushEndpoint": ep_b_keep }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_logout.status(), StatusCode::OK);
+    let expired_row_left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+            .bind(&expired_hash)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(expired_row_left, 0);
+    let b_keep_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2",
+    )
+    .bind(user_b_uuid)
+    .bind(ep_b_keep)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        b_keep_left, 1,
+        "expired session must not revoke push subscriptions"
+    );
+
+    // 2. Forward-auth atomic logout: revokes push, enforces X-Expected-User-Id, and never falls back to local cookie.
+    let fa_secret = "forward-auth-push-secret";
+    let mut fa_state = AppState::new(tdb.pool.clone());
+    fa_state.push = Some(push_service.clone());
+    fa_state.forward_auth = Some(rust_home_server::auth::ForwardAuth::new(
+        rust_home_server::config::ForwardAuthConfig {
+            secret: fa_secret.to_string(),
+        },
+    ));
+    let fa_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fa_addr = fa_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(fa_listener, build_router(fa_state)).await;
+    });
+    let fa_url = format!("http://{fa_addr}");
+
+    let ep_fa = "https://push.example.com/atomic/fa-1";
+    assert_eq!(
+        bare.post(format!("{fa_url}/api/push/subscribe"))
+            .header("x-forward-auth-secret", fa_secret)
+            .header("x-auth-request-email", "atomic-a@example.com")
+            .json(&json!({
+                "endpoint": ep_fa,
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    // Mismatch on forward_auth logout returns 409 without revoking or clearing cookie.
+    let fa_mismatch = bare
+        .post(format!("{fa_url}/api/auth/logout"))
+        .header("x-forward-auth-secret", fa_secret)
+        .header("x-auth-request-email", "atomic-a@example.com")
+        .header(
+            rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+            &user_b_id,
+        )
+        .json(&json!({ "pushEndpoint": ep_fa }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fa_mismatch.status(), StatusCode::CONFLICT);
+    assert!(
+        fa_mismatch
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .is_none()
+    );
+
+    // Missing/bad proxy headers return 200 + /oauth2/sign_out and MUST NOT fall back to user B's local cookie.
+    let fa_missing_headers = client_b
+        .post(format!("{fa_url}/api/auth/logout"))
+        .json(&json!({ "pushEndpoint": ep_b_keep }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fa_missing_headers.status(), StatusCode::OK);
+    let fa_missing_body: Value = fa_missing_headers.json().await.unwrap();
+    assert_eq!(fa_missing_body["logoutUrl"], "/oauth2/sign_out");
+    let b_still_present: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2",
+    )
+    .bind(user_b_uuid)
+    .bind(ep_b_keep)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert_eq!(b_still_present, 1);
+
+    // Valid forward_auth logout revokes ep_fa and returns /oauth2/sign_out.
+    let fa_ok = bare
+        .post(format!("{fa_url}/api/auth/logout"))
+        .header("x-forward-auth-secret", fa_secret)
+        .header("x-auth-request-email", "atomic-a@example.com")
+        .header(
+            rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+            &user_a_id,
+        )
+        .json(&json!({ "pushEndpoint": ep_fa }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fa_ok.status(), StatusCode::OK);
+    let fa_ok_body: Value = fa_ok.json().await.unwrap();
+    assert_eq!(fa_ok_body["logoutUrl"], "/oauth2/sign_out");
+    assert_eq!(
+        bare.post(format!("{fa_url}/api/push/subscribe"))
+            .header("x-forward-auth-secret", fa_secret)
+            .header("x-auth-request-email", "atomic-a@example.com")
+            .json(&json!({
+                "endpoint": ep_fa,
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::GONE
+    );
+
+    // 3. Cloudflare Access atomic logout: revokes push, enforces X-Expected-User-Id, and never falls back on bad JWT.
+    use rsa::pkcs8::EncodePrivateKey as _;
+    use rsa::traits::PublicKeyParts as _;
+    let mut rng = rsa::rand_core::OsRng;
+    let private_key = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let public_key = rsa::RsaPublicKey::from(&private_key);
+    let pem = private_key
+        .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
+        .unwrap();
+    let encoding_key = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
+    let kid = "cf-push-kid";
+    let team_domain = "https://team.cloudflareaccess.com";
+    let aud = "cf-push-aud";
+    let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_value(json!({
+        "keys": [{
+            "kty": "RSA",
+            "alg": "RS256",
+            "use": "sig",
+            "kid": kid,
+            "n": URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be()),
+            "e": URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be()),
+        }]
+    }))
+    .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let mut jwt_header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    jwt_header.kid = Some(kid.to_string());
+    let cf_jwt_a = jsonwebtoken::encode(
+        &jwt_header,
+        &json!({
+            "email": "atomic-a@example.com",
+            "iss": team_domain,
+            "aud": [aud],
+            "exp": now + 300,
+            "nbf": now - 10,
+        }),
+        &encoding_key,
+    )
+    .unwrap();
+
+    let mut cf_state = AppState::new(tdb.pool.clone());
+    cf_state.push = Some(push_service.clone());
+    cf_state.cf_access = Some(rust_home_server::auth::CfAccessAuth::with_jwks(
+        rust_home_server::config::CfAccessConfig {
+            team_domain: team_domain.to_string(),
+            aud: aud.to_string(),
+        },
+        jwks,
+    ));
+    let cf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cf_addr = cf_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cf_listener, build_router(cf_state)).await;
+    });
+    let cf_url = format!("http://{cf_addr}");
+
+    let ep_cf = "https://push.example.com/atomic/cf-1";
+    assert_eq!(
+        bare.post(format!("{cf_url}/api/push/subscribe"))
+            .header("Cf-Access-Jwt-Assertion", &cf_jwt_a)
+            .json(&json!({
+                "endpoint": ep_cf,
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    // Invalid CF JWT must return 200 + /cdn-cgi/access/logout without falling back to user B's local cookie.
+    let cf_bad_jwt = client_b
+        .post(format!("{cf_url}/api/auth/logout"))
+        .header("Cf-Access-Jwt-Assertion", "not-a-valid-jwt")
+        .json(&json!({ "pushEndpoint": ep_b_keep }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cf_bad_jwt.status(), StatusCode::OK);
+    let cf_bad_body: Value = cf_bad_jwt.json().await.unwrap();
+    assert_eq!(cf_bad_body["logoutUrl"], "/cdn-cgi/access/logout");
+    let b_still_present_cf: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2",
+    )
+    .bind(user_b_uuid)
+    .bind(ep_b_keep)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert_eq!(b_still_present_cf, 1);
+
+    let cf_ok = bare
+        .post(format!("{cf_url}/api/auth/logout"))
+        .header("Cf-Access-Jwt-Assertion", &cf_jwt_a)
+        .header(
+            rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+            &user_a_id,
+        )
+        .json(&json!({ "pushEndpoint": ep_cf }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cf_ok.status(), StatusCode::OK);
+    let cf_ok_body: Value = cf_ok.json().await.unwrap();
+    assert_eq!(cf_ok_body["logoutUrl"], "/cdn-cgi/access/logout");
+    assert_eq!(
+        bare.post(format!("{cf_url}/api/push/subscribe"))
+            .header("Cf-Access-Jwt-Assertion", &cf_jwt_a)
+            .json(&json!({
+                "endpoint": ep_cf,
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::GONE
+    );
+
+    // 4. Deterministic Postgres lock-barrier concurrency tests.
+    // Barrier A: logout deletes session while an already-authenticated subscribe is blocked on sessions FOR SHARE -> 401 & 0 rows.
+    let barrier_token = rust_home_server::auth::create_session(&tdb.pool, user_a_uuid)
+        .await
+        .unwrap();
+    let barrier_hash = rust_home_server::auth::sha256_bytes(&barrier_token);
+    let ep_barrier_a = "https://push.example.com/atomic/barrier-session-race";
+
+    let mut lock_tx = tdb.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM sessions WHERE token_hash = $1 FOR UPDATE")
+        .bind(&barrier_hash)
+        .fetch_one(&mut *lock_tx)
+        .await
+        .unwrap();
+
+    let sub_req = tokio::spawn({
+        let bare = bare.clone();
+        let local_url = local_url.clone();
+        let valid_p256dh = valid_p256dh.clone();
+        let valid_auth = valid_auth.clone();
+        async move {
+            bare.post(format!("{local_url}/api/push/subscribe"))
+                .header(
+                    reqwest::header::COOKIE,
+                    format!(
+                        "{}={barrier_token}",
+                        rust_home_server::AppMeta::DEFAULT.session_cookie
+                    ),
+                )
+                .json(&json!({
+                    "endpoint": ep_barrier_a,
+                    "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    });
+
+    // Wait until subscribe_push is genuinely waiting on the locked sessions row.
+    let mut saw_waiter = false;
+    for _ in 0..100 {
+        let waiters: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks
+             WHERE NOT granted
+               AND locktype IN ('transactionid', 'tuple')
+               AND pid IN (SELECT pid FROM pg_stat_activity WHERE datname = current_database())",
+        )
+        .fetch_one(&tdb.pool)
+        .await
+        .unwrap();
+        if waiters > 0 {
+            saw_waiter = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_waiter,
+        "expected subscribe_push to block on sessions FOR SHARE"
+    );
+
+    // Delete the session and commit (simulating concurrent logout winning the lock).
+    sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+        .bind(&barrier_hash)
+        .execute(&mut *lock_tx)
+        .await
+        .unwrap();
+    lock_tx.commit().await.unwrap();
+
+    assert_eq!(sub_req.await.unwrap(), StatusCode::UNAUTHORIZED);
+    let barrier_a_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint = $1")
+            .bind(ep_barrier_a)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(barrier_a_rows, 0);
+
+    // Barrier B: subscribe commits first while logout waits on sessions/advisory lock -> logout deletes the newly committed row and writes tombstone.
+    let barrier_b_token = rust_home_server::auth::create_session(&tdb.pool, user_a_uuid)
+        .await
+        .unwrap();
+    let ep_barrier_b = "https://push.example.com/atomic/barrier-sub-first";
+    let mut adv_tx = tdb.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(ep_barrier_b)
+        .execute(&mut *adv_tx)
+        .await
+        .unwrap();
+
+    let sub_b_handle = tokio::spawn({
+        let bare = bare.clone();
+        let local_url = local_url.clone();
+        let cookie_val = format!(
+            "{}={barrier_b_token}",
+            rust_home_server::AppMeta::DEFAULT.session_cookie
+        );
+        let valid_p256dh = valid_p256dh.clone();
+        let valid_auth = valid_auth.clone();
+        async move {
+            bare.post(format!("{local_url}/api/push/subscribe"))
+                .header(reqwest::header::COOKIE, cookie_val)
+                .json(&json!({
+                    "endpoint": ep_barrier_b,
+                    "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    });
+
+    // Wait until subscribe_push holds sessions FOR SHARE and blocks on the advisory lock.
+    let mut saw_adv_waiter = false;
+    for _ in 0..100 {
+        let waiters: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks
+             WHERE NOT granted
+               AND locktype = 'advisory'
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(&tdb.pool)
+        .await
+        .unwrap();
+        if waiters > 0 {
+            saw_adv_waiter = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_adv_waiter,
+        "expected subscribe_push to block on endpoint advisory lock"
+    );
+
+    let logout_b_handle = tokio::spawn({
+        let bare = bare.clone();
+        let local_url = local_url.clone();
+        let cookie_val = format!(
+            "{}={barrier_b_token}",
+            rust_home_server::AppMeta::DEFAULT.session_cookie
+        );
+        let user_a_id = user_a_id.clone();
+        async move {
+            bare.post(format!("{local_url}/api/auth/logout"))
+                .header(reqwest::header::COOKIE, cookie_val)
+                .header(
+                    rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
+                    user_a_id,
+                )
+                .json(&json!({ "pushEndpoint": ep_barrier_b }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    });
+
+    // Wait until logout blocks on sessions FOR UPDATE (held FOR SHARE by subscribe_push).
+    let mut saw_logout_waiter = false;
+    for _ in 0..100 {
+        let waiters: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks
+             WHERE NOT granted
+               AND locktype IN ('transactionid', 'tuple')
+               AND pid IN (SELECT pid FROM pg_stat_activity WHERE datname = current_database())",
+        )
+        .fetch_one(&tdb.pool)
+        .await
+        .unwrap();
+        if waiters > 0 {
+            saw_logout_waiter = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_logout_waiter,
+        "expected logout to block behind subscribe_push sessions FOR SHARE"
+    );
+
+    // Release advisory lock: subscribe commits first, then logout deletes the row and writes tombstone!
+    adv_tx.commit().await.unwrap();
+    assert_eq!(sub_b_handle.await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(logout_b_handle.await.unwrap(), StatusCode::OK);
+    let barrier_b_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint = $1")
+            .bind(ep_barrier_b)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        barrier_b_rows, 0,
+        "logout must delete row committed by earlier subscribe"
+    );
+    let barrier_b_tombstones: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM push_endpoint_revocations WHERE user_id = $1 AND endpoint = $2",
+    )
+    .bind(user_a_uuid)
+    .bind(ep_barrier_b)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert_eq!(barrier_b_tombstones, 1);
+
+    // Barrier C: stateless forward_auth unsubscribe commits tombstone while subscribe blocks on advisory lock -> 410 Gone & 0 rows.
+    let ep_barrier_c = "https://push.example.com/atomic/barrier-tombstone";
+    let mut tomb_tx = tdb.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(ep_barrier_c)
+        .execute(&mut *tomb_tx)
+        .await
+        .unwrap();
+
+    let sub_c_handle = tokio::spawn({
+        let bare = bare.clone();
+        let fa_url = fa_url.clone();
+        let valid_p256dh = valid_p256dh.clone();
+        let valid_auth = valid_auth.clone();
+        async move {
+            bare.post(format!("{fa_url}/api/push/subscribe"))
+                .header("x-forward-auth-secret", fa_secret)
+                .header("x-auth-request-email", "atomic-a@example.com")
+                .json(&json!({
+                    "endpoint": ep_barrier_c,
+                    "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    });
+
+    let mut saw_c_waiter = false;
+    for _ in 0..100 {
+        let waiters: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks
+             WHERE NOT granted
+               AND locktype = 'advisory'
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(&tdb.pool)
+        .await
+        .unwrap();
+        if waiters > 0 {
+            saw_c_waiter = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_c_waiter,
+        "expected forward_auth subscribe to block on advisory lock"
+    );
+
+    sqlx::query(
+        "INSERT INTO push_endpoint_revocations (user_id, endpoint, revoked_at) VALUES ($1, $2, now())",
+    )
+    .bind(user_a_uuid)
+    .bind(ep_barrier_c)
+    .execute(&mut *tomb_tx)
+    .await
+    .unwrap();
+    tomb_tx.commit().await.unwrap();
+
+    assert_eq!(sub_c_handle.await.unwrap(), StatusCode::GONE);
+    let barrier_c_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint = $1")
+            .bind(ep_barrier_c)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(barrier_c_rows, 0);
+
+    // 5. Opportunistic tombstone pruning removes >90-day rows while preserving fresh tombstones.
+    let ep_old = "https://push.example.com/atomic/old-tombstone";
+    let ep_fresh = "https://push.example.com/atomic/fresh-tombstone";
+    sqlx::query(
+        "INSERT INTO push_endpoint_revocations (user_id, endpoint, revoked_at)
+         VALUES ($1, $2, now() - interval '91 days'),
+                ($1, $3, now() - interval '1 day')",
+    )
+    .bind(user_a_uuid)
+    .bind(ep_old)
+    .bind(ep_fresh)
+    .execute(&tdb.pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        bare.post(format!("{fa_url}/api/push/subscribe"))
+            .header("x-forward-auth-secret", fa_secret)
+            .header("x-auth-request-email", "atomic-a@example.com")
+            .json(&json!({
+                "endpoint": "https://push.example.com/atomic/prune-trigger",
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let old_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM push_endpoint_revocations WHERE user_id = $1 AND endpoint = $2",
+    )
+    .bind(user_a_uuid)
+    .bind(ep_old)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    let fresh_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM push_endpoint_revocations WHERE user_id = $1 AND endpoint = $2",
+    )
+    .bind(user_a_uuid)
+    .bind(ep_fresh)
+    .fetch_one(&tdb.pool)
+    .await
+    .unwrap();
+    assert_eq!(old_left, 0, "expired >90-day tombstone should be pruned");
+    assert_eq!(fresh_left, 1, "recent tombstone must be preserved");
+
+    tdb.teardown().await;
 }

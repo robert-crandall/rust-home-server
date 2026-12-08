@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRef, Path, State};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HeaderName, SET_COOKIE,
@@ -21,18 +22,22 @@ use utoipa_axum::routes;
 use uuid::Uuid;
 
 use crate::auth::{
-    ApiToken, AuthenticatedUser, CfAccessAuth, CreatedApiToken, ForwardAuth, SessionUser, User,
-    build_clear_session_cookie, build_session_cookie, create_session, extract_cf_access_jwt,
-    extract_session_cookie, hash_password, normalize_and_validate_email, normalize_display_name,
-    random_hex_secret, register_user_with_session, security_middleware, sha256_bytes,
-    validate_password, validate_updated_display_name, verify_password,
+    ApiToken, AuthenticatedUser, CfAccessAuth, CreatedApiToken, EdgeLogoutIdentity, ForwardAuth,
+    SessionUser, User, build_clear_session_cookie, build_session_cookie, create_session,
+    extract_cf_access_jwt, extract_session_cookie, hash_password, normalize_and_validate_email,
+    normalize_display_name, random_hex_secret, register_user_with_session,
+    resolve_edge_logout_identity, security_middleware, sha256_bytes, validate_password,
+    validate_updated_display_name, verify_password,
 };
 use crate::config::Config;
 use crate::files::{UploadStore, default_upload_body_limit};
 use crate::household::HouseholdProfiles;
 use crate::idempotency::{EXPECTED_USER_ID_HEADER, USER_MISMATCH_HEADER};
 use crate::meta::AppMeta;
-use crate::notify::PushService;
+use crate::notify::{
+    PushService, normalize_cleanup_endpoint, prune_expired_revocations,
+    revoke_user_push_endpoint_tx,
+};
 use crate::timezone::{DEFAULT_TIMEZONE, Tz, validate_timezone};
 
 #[derive(Clone)]
@@ -175,6 +180,13 @@ impl ApiError {
         }
     }
 
+    pub fn gone(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::GONE,
+            message: msg.into(),
+        }
+    }
+
     pub fn too_many_requests(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
@@ -245,6 +257,13 @@ pub struct AppInfo {
     pub forward_auth_enabled: bool,
     #[serde(default)]
     pub uploads_enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LogoutRequest {
+    #[serde(default)]
+    pub push_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -612,19 +631,29 @@ async fn login(
     Ok((StatusCode::OK, headers, Json(user)).into_response())
 }
 
+#[derive(sqlx::FromRow)]
+struct LogoutSessionRow {
+    user_id: Uuid,
+    active: bool,
+}
+
 #[utoipa::path(
     post,
     path = "/api/auth/logout",
     tag = "auth",
+    request_body(content = Option<LogoutRequest>, content_type = "application/json"),
     responses(
         (status = 200, description = "Signed out", body = LogoutResponse),
+        (status = 400, description = "Malformed logout body, invalid pushEndpoint, or invalid X-Expected-User-Id header", body = ErrorBody),
         (status = 403, description = "Cross-origin or non-browser request rejected", body = ErrorBody),
+        (status = 409, description = "Active session user mismatch (session and cookie preserved)", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody)
     )
 )]
 async fn logout(
     State(state): State<AppState>,
     req_headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Response, ApiError> {
     if req_headers.contains_key(AUTHORIZATION) {
         return Err(ApiError::forbidden(
@@ -632,19 +661,137 @@ async fn logout(
         ));
     }
 
-    if req_headers.contains_key(COOKIE)
-        && let Some(raw_token) =
-            extract_session_cookie(&req_headers, state.meta.session_cookie.as_ref())
+    let expected_user_id = parse_expected_user_id(&req_headers)?;
+    let payload: LogoutRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        LogoutRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| ApiError::bad_request("invalid logout request payload"))?
+    };
+
+    let normalized_endpoint = match payload.push_endpoint.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(normalize_cleanup_endpoint(raw)?),
+        _ => None,
+    };
+
+    // Resolve edge-auth identity before starting the DB transaction so any
+    // JWKS verification runs outside Postgres locks and strictly preserves
+    // `authenticate_browser_user` precedence without falling back to cookies.
+    let edge_identity = resolve_edge_logout_identity(&state, &req_headers).await;
+    if let EdgeLogoutIdentity::Resolved(edge_user_id) = edge_identity
+        && expected_user_id.is_some_and(|expected| expected != edge_user_id)
     {
-        let token_hash = sha256_bytes(&raw_token);
-        sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
-            .bind(token_hash)
-            .execute(&state.pool)
-            .await
-            .map_err(|err| {
-                tracing::error!(?err, "failed to delete session on logout");
-                ApiError::internal("failed to sign out")
-            })?;
+        return Ok(user_mismatch_response());
+    }
+
+    let token_hash = if req_headers.contains_key(COOKIE) {
+        extract_session_cookie(&req_headers, state.meta.session_cookie.as_ref())
+            .map(|raw_token| sha256_bytes(&raw_token))
+    } else {
+        None
+    };
+
+    let mut tx = state.pool.begin().await.map_err(|err| {
+        tracing::error!(?err, "failed to begin logout transaction");
+        ApiError::internal("failed to sign out")
+    })?;
+
+    let revoke_user_id = match edge_identity {
+        EdgeLogoutIdentity::Resolved(uid) => {
+            if let Some(ref hash) = token_hash {
+                sqlx::query("DELETE FROM sessions WHERE token_hash = $1 AND user_id = $2")
+                    .bind(hash)
+                    .bind(uid)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(?err, "failed to delete session on edge logout");
+                        ApiError::internal("failed to sign out")
+                    })?;
+            }
+            Some(uid)
+        }
+        EdgeLogoutIdentity::Unresolved => {
+            if expected_user_id.is_none()
+                && let Some(ref hash) = token_hash
+            {
+                sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+                    .bind(hash)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(?err, "failed to delete session on logout");
+                        ApiError::internal("failed to sign out")
+                    })?;
+            }
+            None
+        }
+        EdgeLogoutIdentity::NotEdgeMode => {
+            if let Some(ref hash) = token_hash {
+                let session_row = sqlx::query_as::<_, LogoutSessionRow>(
+                    "SELECT user_id, expires_at > now() AS active
+                     FROM sessions
+                     WHERE token_hash = $1
+                     FOR UPDATE",
+                )
+                .bind(hash)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| {
+                    tracing::error!(?err, "failed to lock session on logout");
+                    ApiError::internal("failed to sign out")
+                })?;
+
+                if let Some(row) = session_row {
+                    if row.active
+                        && expected_user_id.is_some_and(|expected| expected != row.user_id)
+                    {
+                        return Ok(user_mismatch_response());
+                    }
+
+                    sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+                        .bind(hash)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|err| {
+                            tracing::error!(?err, "failed to delete session on logout");
+                            ApiError::internal("failed to sign out")
+                        })?;
+
+                    if row.active && state.local_auth_enabled() {
+                        Some(row.user_id)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    let revoked_endpoint =
+        if let (Some(uid), Some((raw_ep, canonical_ep))) = (revoke_user_id, normalized_endpoint) {
+            revoke_user_push_endpoint_tx(&mut tx, uid, &raw_ep, &canonical_ep)
+                .await
+                .map_err(|err| {
+                    tracing::error!(?err, "failed to revoke push subscription on logout");
+                    ApiError::internal("failed to sign out")
+                })?;
+            true
+        } else {
+            false
+        };
+
+    tx.commit().await.map_err(|err| {
+        tracing::error!(?err, "failed to commit logout transaction");
+        ApiError::internal("failed to sign out")
+    })?;
+
+    if revoked_endpoint {
+        prune_expired_revocations(&state.pool).await;
     }
 
     let logout_url = if state.forward_auth.is_some() {
@@ -692,10 +839,7 @@ async fn me(AuthenticatedUser(user): AuthenticatedUser) -> Json<User> {
     Json(user)
 }
 
-pub(crate) fn check_expected_user_id(
-    req_headers: &HeaderMap,
-    actual_user_id: Uuid,
-) -> Result<Option<Response>, ApiError> {
+pub(crate) fn parse_expected_user_id(req_headers: &HeaderMap) -> Result<Option<Uuid>, ApiError> {
     let Some(expected_header) = req_headers.get(EXPECTED_USER_ID_HEADER) else {
         return Ok(None);
     };
@@ -704,14 +848,28 @@ pub(crate) fn check_expected_user_id(
         .ok()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| ApiError::bad_request("invalid X-Expected-User-Id header"))?;
+    Ok(Some(expected_id))
+}
+
+pub(crate) fn user_mismatch_response() -> Response {
+    let mut resp =
+        ApiError::conflict("active session does not match expected user").into_response();
+    resp.headers_mut().insert(
+        HeaderName::from_static(USER_MISMATCH_HEADER),
+        HeaderValue::from_static("1"),
+    );
+    resp
+}
+
+pub(crate) fn check_expected_user_id(
+    req_headers: &HeaderMap,
+    actual_user_id: Uuid,
+) -> Result<Option<Response>, ApiError> {
+    let Some(expected_id) = parse_expected_user_id(req_headers)? else {
+        return Ok(None);
+    };
     if expected_id != actual_user_id {
-        let mut resp =
-            ApiError::conflict("active session does not match expected user").into_response();
-        resp.headers_mut().insert(
-            HeaderName::from_static(USER_MISMATCH_HEADER),
-            HeaderValue::from_static("1"),
-        );
-        return Ok(Some(resp));
+        return Ok(Some(user_mismatch_response()));
     }
     Ok(None)
 }

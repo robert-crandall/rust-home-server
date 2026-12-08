@@ -1830,12 +1830,13 @@ describe("Home App SPA foundation", () => {
     });
   });
 
-  it("removes server push subscription before logout, unsubscribes locally before SSO redirect, and cleans up on 401", async () => {
+  it("atomically revokes push during logout, guards user mismatch, unsubscribes locally before SSO redirect, and cleans up on 401", async () => {
     const events: string[] = [];
-    let failLogout = false;
+    let failLogout: false | "500" | "mismatch" = false;
     let rejectLocalUnsub = false;
     let failSubsList = false;
     let failNextGetSub = false;
+    let holdNextGetSub: (() => void) | null = null;
     const localSub = {
       endpoint: "https://push.example.com/sub/auth-test",
       options: { applicationServerKey: null },
@@ -1895,9 +1896,22 @@ describe("Home App SPA foundation", () => {
           return new Response(null, { status: 204 });
         }
         if (url.pathname === "/api/auth/logout" && req.method === "POST") {
-          events.push("POST /api/auth/logout");
-          if (failLogout) {
+          const text = await req.text();
+          const parsed = text ? (JSON.parse(text) as { pushEndpoint?: string }) : {};
+          events.push(
+            `POST /api/auth/logout:${req.headers.get("X-Expected-User-Id") ?? ""}:${parsed.pushEndpoint ?? ""}`,
+          );
+          if (failLogout === "500") {
             return jsonResponse({ error: "logout failed" }, 500);
+          }
+          if (failLogout === "mismatch") {
+            return new Response(JSON.stringify({ error: "active session mismatch" }), {
+              status: 409,
+              headers: {
+                "content-type": "application/json",
+                "x-user-mismatch": "1",
+              },
+            });
           }
           return jsonResponse({ logoutUrl });
         }
@@ -1916,6 +1930,14 @@ describe("Home App SPA foundation", () => {
           getRegistration: vi.fn(async () => ({
             pushManager: {
               getSubscription: vi.fn(async () => {
+                if (holdNextGetSub && authRef?.loggingOut()) {
+                  const release = holdNextGetSub;
+                  holdNextGetSub = null;
+                  await new Promise<void>((resolve) => {
+                    release();
+                    setTimeout(resolve, 25);
+                  });
+                }
                 if (failNextGetSub) {
                   failNextGetSub = false;
                   throw new Error("transient SW lookup failure");
@@ -1952,30 +1974,88 @@ describe("Home App SPA foundation", () => {
         expect(host.querySelector('[data-user="user-push-1"]')).not.toBeNull();
       });
 
-      // 1. Failed logout restores the server subscription with X-Expected-User-Id and skips local unsubscribe.
-      failLogout = true;
+      // 1. Failed logout leaves push untouched on the server (no separate unsubscribe or restore) and skips local unsubscribe.
+      failLogout = "500";
       const failedRes = await authRef!.logout();
       expect(failedRes.error).toBe("logout failed");
-      await waitFor(() => {
-        expect(events).toContain("POST /api/push/subscribe:user-push-1");
-      });
-      expect(events).not.toContain("local.unsubscribe");
+      expect(events).toEqual([
+        `POST /api/auth/logout:user-push-1:${localSub.endpoint}`,
+      ]);
 
-      // 2. Successful SSO logout removes server row first, runs local unsubscribe (even if it rejects),
-      //    and STILL completes clearing local auth and redirecting to /oauth2/sign_out.
+      // 1b. 409 x-user-mismatch aborts without clearing local state or calling local.unsubscribe, and reconciles bootstrap.
+      events.length = 0;
+      failLogout = "mismatch";
+      currentUser = {
+        id: "user-push-2",
+        email: "push2@example.com",
+        name: "Push User 2",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      const mismatchRes = await authRef!.logout();
+      expect(mismatchRes.error).toBe("active session mismatch");
+      expect(events).not.toContain("local.unsubscribe");
+      await waitFor(() => {
+        expect(host.querySelector('[data-user="user-push-2"]')).not.toBeNull();
+      });
+
+      // Restore user-push-1 for remaining checks.
+      currentUser = {
+        id: "user-push-1",
+        email: "push@example.com",
+        name: "Push User",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      await authRef!.revalidate();
+      await waitFor(() => {
+        expect(host.querySelector('[data-user="user-push-1"]')).not.toBeNull();
+      });
+
+      // 2. Successful SSO logout sends one atomic POST /api/auth/logout with pushEndpoint + X-Expected-User-Id,
+      //    runs local unsubscribe (even if it rejects), and STILL completes clearing auth and redirecting.
       events.length = 0;
       failLogout = false;
       rejectLocalUnsub = true;
       logoutUrl = "/oauth2/sign_out";
       const okRes = await authRef!.logout();
       expect(okRes.error).toBeUndefined();
-      expect(events[0]).toBe("POST /api/push/unsubscribe");
-      expect(events[1]).toBe("POST /api/auth/logout");
-      expect(events[2]).toBe("local.unsubscribe");
-      expect(events[3]).toContain("redirect:/oauth2/sign_out");
+      expect(events[0]).toBe(
+        `POST /api/auth/logout:user-push-1:${localSub.endpoint}`,
+      );
+      expect(events[1]).toBe("local.unsubscribe");
+      expect(events[2]).toContain("redirect:/oauth2/sign_out");
       await waitFor(() => {
         expect(host.querySelector('[data-user="none"]')).not.toBeNull();
       });
+
+      // 2b. Mid-logout 401 during capture must NOT falsely abort logout (SSO redirect still runs).
+      events.length = 0;
+      rejectLocalUnsub = false;
+      currentUser = {
+        id: "user-push-1",
+        email: "push@example.com",
+        name: "Push User",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      await authRef!.revalidate();
+      await waitFor(() => {
+        expect(host.querySelector('[data-user="user-push-1"]')).not.toBeNull();
+      });
+      holdNextGetSub = () => {
+        authRef!.markUnauthorized();
+      };
+      logoutUrl = "/oauth2/sign_out";
+      const mid401Res = await authRef!.logout();
+      expect(mid401Res.error).toBeUndefined();
+      expect(events).toContain(
+        `POST /api/auth/logout:user-push-1:${localSub.endpoint}`,
+      );
+      expect(events.some((e) => e.startsWith("redirect:/oauth2/sign_out"))).toBe(true);
 
       // 3. Re-sign in and trigger 401 -> locally unsubscribes WITHOUT calling POST /api/push/unsubscribe.
       events.length = 0;
@@ -2033,13 +2113,13 @@ describe("Home App SPA foundation", () => {
       });
       expect(events).not.toContain("POST /api/push/unsubscribe");
 
-      // 5. Failed pre-logout capture still retries local unsubscribe before SSO redirect.
+      // 5. Failed pre-logout capture still sends logout without pushEndpoint and retries local unsubscribe before SSO redirect.
       events.length = 0;
       failNextGetSub = true;
       logoutUrl = "/oauth2/sign_out";
       const retryLogoutRes = await authRef!.logout();
       expect(retryLogoutRes.error).toBeUndefined();
-      expect(events[0]).toBe("POST /api/auth/logout");
+      expect(events[0]).toBe("POST /api/auth/logout:user-push-2:");
       expect(events[1]).toBe("local.unsubscribe");
       expect(events[2]).toContain("redirect:/oauth2/sign_out");
 

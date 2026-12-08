@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::HeaderName;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use ring::signature::EcdsaKeyPair;
@@ -16,19 +17,23 @@ use tokio::task::JoinSet;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::auth::SessionUser;
+use crate::auth::{SessionUser, SessionUserWithToken};
 use crate::notify::crypto::{
     MAX_PUSH_PLAINTEXT_BYTES, VapidConfig, build_vapid_authorization, encrypt_aes128gcm,
     validate_subscription_keys,
 };
-use crate::notify::ssrf::{build_hardened_client, validate_endpoint};
+use crate::notify::ssrf::{MAX_ENDPOINT_LEN, build_hardened_client, validate_endpoint};
 use crate::routes::{ApiError, AppState, ErrorBody, check_expected_user_id};
 
 pub const MAX_SUBSCRIPTIONS_PER_USER: i64 = 20;
 pub const DEFAULT_PUSH_TTL_SECS: u32 = 86_400;
+pub const PUSH_ENDPOINT_FOREIGN_HEADER: &str = "x-push-endpoint-foreign";
+pub const PUSH_ENDPOINT_REVOKED_HEADER: &str = "x-push-endpoint-revoked";
 const MAX_CONCURRENT_SENDS: usize = 4;
 const MAX_DEADLOCK_RETRIES: usize = 3;
 const MAX_TOPIC_LEN: usize = 32;
+const REVOCATION_RETENTION_DAYS: i32 = 90;
+const REVOCATION_PRUNE_BATCH: i64 = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -501,10 +506,109 @@ fn is_deadlock_error(err: &sqlx::Error) -> bool {
         == Some("40P01")
 }
 
-/// Upserts a validated push subscription for `user_id` while enforcing an atomic
-/// per-user cap (`MAX_SUBSCRIPTIONS_PER_USER`), evicting the user's oldest
-/// subscription if necessary (including when re-owning a shared-device endpoint
-/// at capacity).
+pub(crate) fn normalize_cleanup_endpoint(raw: &str) -> Result<(String, String), ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ENDPOINT_LEN
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(ApiError::bad_request(
+            "endpoint must be a non-empty string (max 2048 chars, no control characters)",
+        ));
+    }
+    let canonical = url::Url::parse(trimmed)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| trimmed.to_string());
+    if canonical.len() > MAX_ENDPOINT_LEN {
+        return Err(ApiError::bad_request(
+            "endpoint must be a non-empty string (max 2048 chars, no control characters)",
+        ));
+    }
+    Ok((trimmed.to_string(), canonical))
+}
+
+/// Atomically records a per-user endpoint revocation tombstone and deletes any
+/// matching push subscription owned by `user_id`.
+///
+/// Acquires the same per-endpoint advisory transaction lock as
+/// `upsert_subscription_once` so concurrent subscribe and unsubscribe/logout
+/// transactions serialize cleanly in either commit order.
+pub(crate) async fn revoke_user_push_endpoint_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    raw_endpoint: &str,
+    canonical_endpoint: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(canonical_endpoint)
+        .execute(&mut **tx)
+        .await?;
+
+    sqlx::query(
+        "INSERT INTO push_endpoint_revocations (user_id, endpoint, revoked_at)
+         VALUES ($1, $2, now())
+         ON CONFLICT (user_id, endpoint) DO UPDATE
+         SET revoked_at = now()",
+    )
+    .bind(user_id)
+    .bind(canonical_endpoint)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        "DELETE FROM push_subscriptions
+         WHERE user_id = $1 AND (endpoint = $2 OR endpoint = $3)",
+    )
+    .bind(user_id)
+    .bind(raw_endpoint)
+    .bind(canonical_endpoint)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(())
+}
+
+/// Best-effort bounded cleanup of expired revocation tombstones outside the
+/// critical subscribe/logout transactions so lock contention never spills over.
+pub(crate) async fn prune_expired_revocations(pool: &PgPool) {
+    if let Err(err) = sqlx::query(
+        "DELETE FROM push_endpoint_revocations
+         WHERE (user_id, endpoint) IN (
+             SELECT user_id, endpoint
+             FROM push_endpoint_revocations
+             WHERE revoked_at < now() - make_interval(days => $1)
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED
+         )",
+    )
+    .bind(REVOCATION_RETENTION_DAYS)
+    .bind(REVOCATION_PRUNE_BATCH)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(?err, "failed to prune expired push endpoint revocations");
+    }
+}
+
+fn push_rejection_response(err: ApiError, header_name: &'static str) -> Response {
+    let mut resp = err.into_response();
+    resp.headers_mut().insert(
+        HeaderName::from_static(header_name),
+        HeaderValue::from_static("1"),
+    );
+    resp
+}
+
+enum UpsertSubscriptionError {
+    Api(ApiError),
+    EndpointForeign,
+    EndpointRevoked,
+}
+
+/// Upserts a validated push subscription for `user_id` while enforcing strict
+/// endpoint ownership, per-user revocation tombstones, and an atomic per-user
+/// cap (`MAX_SUBSCRIPTIONS_PER_USER`), evicting the user's oldest subscription
+/// if necessary.
 pub async fn upsert_subscription(
     pool: &PgPool,
     user_id: Uuid,
@@ -512,37 +616,82 @@ pub async fn upsert_subscription(
     p256dh: &str,
     auth: &str,
 ) -> Result<Uuid, ApiError> {
+    match upsert_subscription_for_session(pool, user_id, None, endpoint, p256dh, auth).await {
+        Ok(id) => Ok(id),
+        Err(UpsertSubscriptionError::EndpointForeign) => Err(ApiError::conflict(
+            "push endpoint is registered to another account",
+        )),
+        Err(UpsertSubscriptionError::EndpointRevoked) => Err(ApiError::gone(
+            "push endpoint was revoked; create a fresh subscription",
+        )),
+        Err(UpsertSubscriptionError::Api(err)) => Err(err),
+    }
+}
+
+async fn upsert_subscription_for_session(
+    pool: &PgPool,
+    user_id: Uuid,
+    session_token_hash: Option<&[u8]>,
+    endpoint: &str,
+    p256dh: &str,
+    auth: &str,
+) -> Result<Uuid, UpsertSubscriptionError> {
     let canonical_endpoint = validate_endpoint(endpoint)
-        .map_err(ApiError::unprocessable_entity)?
+        .map_err(|msg| UpsertSubscriptionError::Api(ApiError::unprocessable_entity(msg)))?
         .to_string();
-    validate_subscription_keys(p256dh, auth).map_err(ApiError::unprocessable_entity)?;
+    validate_subscription_keys(p256dh, auth)
+        .map_err(|msg| UpsertSubscriptionError::Api(ApiError::unprocessable_entity(msg)))?;
 
     for attempt in 0..MAX_DEADLOCK_RETRIES {
-        match upsert_subscription_once(pool, user_id, &canonical_endpoint, p256dh, auth).await {
+        match upsert_subscription_once(
+            pool,
+            user_id,
+            session_token_hash,
+            &canonical_endpoint,
+            p256dh,
+            auth,
+        )
+        .await
+        {
             Ok(id) => return Ok(id),
             Err(UpsertTxError::Deadlock) if attempt + 1 < MAX_DEADLOCK_RETRIES => continue,
             Err(UpsertTxError::Deadlock) => {
                 tracing::error!(user_id = %user_id, "push subscription upsert deadlocked after retries");
-                return Err(ApiError::conflict(
+                return Err(UpsertSubscriptionError::Api(ApiError::conflict(
                     "push subscription update conflicted; please retry",
-                ));
+                )));
             }
-            Err(UpsertTxError::UserNotFound) => {
-                return Err(ApiError::unauthorized("authentication required"));
+            Err(UpsertTxError::SessionInvalid | UpsertTxError::UserNotFound) => {
+                return Err(UpsertSubscriptionError::Api(ApiError::unauthorized(
+                    "authentication required",
+                )));
+            }
+            Err(UpsertTxError::EndpointForeign) => {
+                return Err(UpsertSubscriptionError::EndpointForeign);
+            }
+            Err(UpsertTxError::EndpointRevoked) => {
+                return Err(UpsertSubscriptionError::EndpointRevoked);
             }
             Err(UpsertTxError::Db(err)) => {
                 tracing::error!(?err, "failed to save push subscription");
-                return Err(ApiError::internal("failed to save push subscription"));
+                return Err(UpsertSubscriptionError::Api(ApiError::internal(
+                    "failed to save push subscription",
+                )));
             }
         }
     }
 
-    Err(ApiError::internal("failed to save push subscription"))
+    Err(UpsertSubscriptionError::Api(ApiError::internal(
+        "failed to save push subscription",
+    )))
 }
 
 enum UpsertTxError {
     Deadlock,
+    SessionInvalid,
     UserNotFound,
+    EndpointForeign,
+    EndpointRevoked,
     Db(sqlx::Error),
 }
 
@@ -559,14 +708,54 @@ impl From<sqlx::Error> for UpsertTxError {
 async fn upsert_subscription_once(
     pool: &PgPool,
     user_id: Uuid,
+    session_token_hash: Option<&[u8]>,
     endpoint: &str,
     p256dh: &str,
     auth: &str,
 ) -> Result<Uuid, UpsertTxError> {
     let mut tx = pool.begin().await.map_err(UpsertTxError::Db)?;
 
+    // Lock order across push/logout transactions:
+    // 1. `sessions` (`FOR SHARE` here; `FOR UPDATE` / `DELETE` in logout)
+    // 2. `pg_advisory_xact_lock(hashtextextended(endpoint, 0))`
+    // 3. `users` (`FOR NO KEY UPDATE` so FK checks don't contend)
+    // 4. `push_endpoint_revocations` / `push_subscriptions`
+    if let Some(token_hash) = session_token_hash {
+        let session_active: Option<i32> = sqlx::query_scalar(
+            "SELECT 1
+             FROM sessions
+             WHERE token_hash = $1 AND user_id = $2 AND expires_at > now()
+             FOR SHARE",
+        )
+        .bind(token_hash)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if session_active.is_none() {
+            return Err(UpsertTxError::SessionInvalid);
+        }
+    }
+
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(endpoint)
+        .execute(&mut *tx)
+        .await?;
+
+    let revoked: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM push_endpoint_revocations WHERE user_id = $1 AND endpoint = $2",
+    )
+    .bind(user_id)
+    .bind(endpoint)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if revoked.is_some() {
+        return Err(UpsertTxError::EndpointRevoked);
+    }
+
     let user_locked: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
             .bind(user_id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -575,33 +764,30 @@ async fn upsert_subscription_once(
         return Err(UpsertTxError::UserNotFound);
     }
 
-    // Re-owning a shared-device endpoint resets `created_at` to `now()` so the
-    // newly claimed subscription is never immediately evicted as the oldest row.
-    let sub_id: Uuid = sqlx::query_scalar(
+    // Strict ownership: never steal an endpoint currently registered to another
+    // account. Only refresh keys when the existing row belongs to `user_id`.
+    let sub_id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT (endpoint) DO UPDATE
-         SET user_id = EXCLUDED.user_id,
-             p256dh = EXCLUDED.p256dh,
+         SET p256dh = EXCLUDED.p256dh,
              auth = EXCLUDED.auth,
-             updated_at = now(),
-             created_at = CASE
-                 WHEN push_subscriptions.user_id = EXCLUDED.user_id
-                     THEN push_subscriptions.created_at
-                 ELSE now()
-             END
+             updated_at = now()
+         WHERE push_subscriptions.user_id = EXCLUDED.user_id
          RETURNING id",
     )
     .bind(user_id)
     .bind(endpoint)
     .bind(p256dh)
     .bind(auth)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
 
+    let Some(sub_id) = sub_id else {
+        return Err(UpsertTxError::EndpointForeign);
+    };
+
     // Evict excess oldest subscriptions while keeping the newly upserted row.
-    // The outer `user_id = $1` fence ensures Postgres READ COMMITTED lock
-    // re-evaluation cannot delete a row concurrently re-owned by another user.
     sqlx::query(
         "DELETE FROM push_subscriptions
          WHERE user_id = $1
@@ -695,14 +881,18 @@ pub async fn list_push_subscriptions(
         (status = 400, description = "Malformed request or invalid X-Expected-User-Id header", body = ErrorBody),
         (status = 401, description = "Not signed in", body = ErrorBody),
         (status = 403, description = "Browser session required or cross-origin request rejected", body = ErrorBody),
-        (status = 409, description = "Active session user mismatch or concurrent conflict", body = ErrorBody),
+        (status = 409, description = "Active session user mismatch, endpoint owned by another account, or concurrent conflict", body = ErrorBody),
+        (status = 410, description = "Push endpoint was previously revoked for this user", body = ErrorBody),
         (status = 422, description = "Invalid push endpoint or key material", body = ErrorBody),
         (status = 503, description = "Web Push notifications are disabled", body = ErrorBody)
     )
 )]
 pub async fn subscribe_push(
     State(state): State<AppState>,
-    SessionUser(user): SessionUser,
+    SessionUserWithToken {
+        user,
+        session_token_hash,
+    }: SessionUserWithToken,
     req_headers: HeaderMap,
     Json(payload): Json<SubscribePushRequest>,
 ) -> Result<Response, ApiError> {
@@ -716,16 +906,30 @@ pub async fn subscribe_push(
         ));
     }
 
-    upsert_subscription(
+    match upsert_subscription_for_session(
         &state.pool,
         user.id,
+        session_token_hash.as_deref(),
         &payload.endpoint,
         &payload.keys.p256dh,
         &payload.keys.auth,
     )
-    .await?;
-
-    Ok(StatusCode::NO_CONTENT.into_response())
+    .await
+    {
+        Ok(_) => {
+            prune_expired_revocations(&state.pool).await;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        Err(UpsertSubscriptionError::EndpointForeign) => Ok(push_rejection_response(
+            ApiError::conflict("push endpoint is registered to another account"),
+            PUSH_ENDPOINT_FOREIGN_HEADER,
+        )),
+        Err(UpsertSubscriptionError::EndpointRevoked) => Ok(push_rejection_response(
+            ApiError::gone("push endpoint was revoked; create a fresh subscription"),
+            PUSH_ENDPOINT_REVOKED_HEADER,
+        )),
+        Err(UpsertSubscriptionError::Api(err)) => Err(err),
+    }
 }
 
 #[utoipa::path(
@@ -735,42 +939,45 @@ pub async fn subscribe_push(
     security(("sessionCookie" = [])),
     request_body = UnsubscribePushRequest,
     responses(
-        (status = 204, description = "Push subscription removed if present"),
-        (status = 400, description = "Endpoint is required", body = ErrorBody),
+        (status = 204, description = "Push subscription removed and endpoint revoked for this user"),
+        (status = 400, description = "Endpoint is required or invalid X-Expected-User-Id header", body = ErrorBody),
         (status = 401, description = "Not signed in", body = ErrorBody),
         (status = 403, description = "Browser session required or cross-origin request rejected", body = ErrorBody),
+        (status = 409, description = "Active session user mismatch", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody)
     )
 )]
 pub async fn unsubscribe_push(
     State(state): State<AppState>,
     SessionUser(user): SessionUser,
+    req_headers: HeaderMap,
     Json(payload): Json<UnsubscribePushRequest>,
-) -> Result<StatusCode, ApiError> {
-    let endpoint = payload.endpoint.trim();
-    if endpoint.is_empty() {
-        return Err(ApiError::bad_request("endpoint is required"));
+) -> Result<Response, ApiError> {
+    if let Some(mismatch_resp) = check_expected_user_id(&req_headers, user.id)? {
+        return Ok(mismatch_resp);
     }
-    let canonical = url::Url::parse(endpoint)
-        .map(|u| u.to_string())
-        .unwrap_or_else(|_| endpoint.to_string());
+
+    let (raw_endpoint, canonical_endpoint) = normalize_cleanup_endpoint(&payload.endpoint)?;
 
     // Intentionally allowed even when VAPID is disabled so devices can still
-    // clean up stale server rows.
-    sqlx::query(
-        "DELETE FROM push_subscriptions WHERE user_id = $1 AND (endpoint = $2 OR endpoint = $3)",
-    )
-    .bind(user.id)
-    .bind(endpoint)
-    .bind(&canonical)
-    .execute(&state.pool)
-    .await
-    .map_err(|err| {
-        tracing::error!(?err, "failed to delete push subscription");
+    // clean up stale server rows and record revocation tombstones.
+    let mut tx = state.pool.begin().await.map_err(|err| {
+        tracing::error!(?err, "failed to begin push unsubscribe transaction");
+        ApiError::internal("failed to remove push subscription")
+    })?;
+    revoke_user_push_endpoint_tx(&mut tx, user.id, &raw_endpoint, &canonical_endpoint)
+        .await
+        .map_err(|err| {
+            tracing::error!(?err, "failed to revoke push subscription");
+            ApiError::internal("failed to remove push subscription")
+        })?;
+    tx.commit().await.map_err(|err| {
+        tracing::error!(?err, "failed to commit push unsubscribe transaction");
         ApiError::internal("failed to remove push subscription")
     })?;
 
-    Ok(StatusCode::NO_CONTENT)
+    prune_expired_revocations(&state.pool).await;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[utoipa::path(
