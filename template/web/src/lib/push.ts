@@ -23,6 +23,16 @@ export interface PushCapability {
   requiresHomeScreenInstall: boolean;
 }
 
+export type RemoveServerPushResult = "removed" | "user_mismatch" | "failed";
+
+export interface PostSubscribeResult {
+  ok: boolean;
+  error?: string;
+  endpointForeign?: boolean;
+  endpointRevoked?: boolean;
+  userMismatch?: boolean;
+}
+
 export interface PushLifecycleDeps {
   isSupported?: () => boolean;
   getPermission?: () => NotificationPermission;
@@ -40,9 +50,9 @@ export interface PushLifecycleDeps {
   postSubscribe?: (
     body: SubscribePushRequest,
     expectedUserId?: string,
-  ) => Promise<{ ok: boolean; error?: string }>;
+  ) => Promise<PostSubscribeResult>;
   expectedUserId?: string;
-  /** Returns true if the initiating session signed out or switched users while enrollment was in flight. */
+  /** Returns true if the initiating session signed out or switched users while the operation was in flight. */
   isStale?: () => boolean;
   /** Returns true if another authenticated session is currently active (not signing out) so stale rollback checks ownership before unsubscribing. */
   isActiveSession?: () => boolean;
@@ -50,7 +60,10 @@ export interface PushLifecycleDeps {
   vapidPublicKey?: string | null;
   /** Pre-warmed active ServiceWorkerRegistration so PushManager.subscribe() runs synchronously inside transient user activation. */
   activeRegistration?: PushRegistrationLike | null;
-  postUnsubscribe?: (endpoint: string) => Promise<boolean>;
+  postUnsubscribe?: (
+    endpoint: string,
+    expectedUserId?: string,
+  ) => Promise<boolean | RemoveServerPushResult>;
   postTest?: () => Promise<{
     ok: boolean;
     result?: PushTestResponse;
@@ -365,19 +378,108 @@ export async function listServerSubscriptions(): Promise<{
   }
 }
 
+const PUSH_SUBSCRIBE_TIMEOUT_MS = 15_000;
+const PUSH_LOCK_NAME = "home-app:push-lifecycle";
+let pushMutationGen = 0;
+const namedLockChains = new Map<string, Promise<void>>();
+
+/**
+ * Runs an async request with both an `AbortSignal` and a hard `Promise.race`
+ * deadline so real fetches abort promptly and promises that ignore abort still
+ * stop waiting at `timeoutMs`.
+ */
+export async function runWithAbortTimeout<T>(
+  fn: (signal: AbortSignal | undefined) => Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  const controller =
+    typeof AbortController !== "undefined" ? new AbortController() : null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller?.abort();
+      reject(new Error("Request timed out"));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([fn(controller?.signal), timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
+ * Serializes cross-tab lifecycle mutations under a named Web Lock when
+ * available, falling back to an in-tab FIFO promise chain.
+ */
+export async function withNamedLock<T>(
+  name: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const webLocks =
+    typeof navigator !== "undefined"
+      ? (
+          navigator as Navigator & {
+            locks?: {
+              request: <R>(
+                lockName: string,
+                callback: () => Promise<R>,
+              ) => Promise<R>;
+            };
+          }
+        ).locks
+      : undefined;
+  if (webLocks?.request) {
+    return webLocks.request(name, fn);
+  }
+  const prev = namedLockChains.get(name) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  namedLockChains.set(name, next);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (namedLockChains.get(name) === next) {
+      namedLockChains.delete(name);
+    }
+  }
+}
+
+async function withPushLock<T>(fn: () => Promise<T>): Promise<T> {
+  return withNamedLock(PUSH_LOCK_NAME, fn);
+}
+
 async function defaultPostSubscribe(
   body: SubscribePushRequest,
   expectedUserId?: string,
-): Promise<{ ok: boolean; error?: string }> {
+  signal?: AbortSignal,
+): Promise<PostSubscribeResult> {
   try {
     const { error, response } = await api.POST("/api/push/subscribe", {
       body,
+      ...(signal ? { signal } : {}),
       ...(expectedUserId
         ? { headers: { "X-Expected-User-Id": expectedUserId } }
         : {}),
     });
     if (error || !response.ok) {
-      return { ok: false, error: error?.error ?? "Could not save push subscription." };
+      return {
+        ok: false,
+        error: error?.error ?? "Could not save push subscription.",
+        endpointForeign:
+          response.status === 409 &&
+          response.headers.get("x-push-endpoint-foreign") === "1",
+        endpointRevoked:
+          response.status === 410 &&
+          response.headers.get("x-push-endpoint-revoked") === "1",
+        userMismatch:
+          response.status === 409 &&
+          response.headers.get("x-user-mismatch") === "1",
+      };
     }
     return { ok: true };
   } catch {
@@ -501,13 +603,16 @@ export async function subscribeToPush(
       ? deps.activeRegistration
       : null;
 
+  pushMutationGen += 1;
+
   let rawSub: BrowserPushSubscriptionLike | null = null;
+  let activeReg: PushRegistrationLike | null = warmReg;
+  let applicationServerKey: Uint8Array<ArrayBuffer> | null = null;
   let createdLocally = false;
 
   // One-tap WebKit fast path: zero awaits before PushManager.subscribe() so
   // iOS Safari prompts for permission and creates the subscription in one tap.
   if (permission === "default" && warmKey && warmReg) {
-    let applicationServerKey: Uint8Array<ArrayBuffer>;
     try {
       applicationServerKey = urlBase64ToUint8Array(warmKey);
     } catch {
@@ -564,7 +669,6 @@ export async function subscribeToPush(
       publicKey = keyInfo.publicKey;
     }
 
-    let applicationServerKey: Uint8Array<ArrayBuffer>;
     try {
       applicationServerKey = urlBase64ToUint8Array(publicKey);
     } catch {
@@ -574,51 +678,281 @@ export async function subscribeToPush(
         error: "Invalid VAPID public key from server.",
       };
     }
+  }
 
-    const reg =
-      warmReg ??
-      (await (deps.getRegistration ?? defaultGetActiveRegistration)());
-    if (!reg) {
-      return {
-        ok: false,
-        permission,
-        error: "Service Worker is not active yet. Reload and try again.",
-      };
-    }
+  const subscribeTimeoutMs = deps.timeoutMs ?? PUSH_SUBSCRIBE_TIMEOUT_MS;
 
+  const postWithTimeout = async (
+    body: SubscribePushRequest,
+    expectedUserId?: string,
+  ): Promise<PostSubscribeResult> => {
     try {
-      rawSub = await reg.pushManager.getSubscription();
+      return await runWithAbortTimeout(
+        (signal) =>
+          deps.postSubscribe
+            ? deps.postSubscribe(body, expectedUserId)
+            : defaultPostSubscribe(body, expectedUserId, signal),
+        subscribeTimeoutMs,
+      );
     } catch {
       return {
         ok: false,
+        error: "Could not save push subscription. Please try again.",
+      };
+    }
+  };
+
+  return withPushLock(async () => {
+    if (deps.isStale?.()) {
+      if (rawSub && createdLocally) {
+        const staleSub = toDeviceSubscription(rawSub);
+        await rollbackStaleLocalSubscription(staleSub, deps);
+      }
+      return {
+        ok: false,
         permission,
-        error: "Could not inspect browser push subscription.",
+        error: "Session changed; notifications were not enabled.",
       };
     }
 
-    if (
-      rawSub &&
-      rawSub.options?.applicationServerKey &&
-      !arrayBuffersEqual(rawSub.options.applicationServerKey, applicationServerKey)
-    ) {
-      // VAPID key rotated: replace the stale browser subscription cleanly.
-      const removed = await rawSub.unsubscribe().catch(() => false);
+    // Fast-path subscriptions are created before acquiring `withPushLock` so
+    // WebKit preserves user activation. Re-verify `getSubscription()` once
+    // locked so a concurrent cross-tab cleanup cannot leave us saving a dead
+    // endpoint.
+    if (rawSub && createdLocally && activeReg) {
+      let liveSub: BrowserPushSubscriptionLike | null;
+      try {
+        liveSub = await withTimeout(
+          activeReg.pushManager.getSubscription(),
+          subscribeTimeoutMs,
+        );
+      } catch {
+        return {
+          ok: false,
+          permission,
+          error: "Could not inspect browser push subscription.",
+        };
+      }
+      if (
+        !liveSub ||
+        normalizeEndpoint(liveSub.endpoint) !== normalizeEndpoint(rawSub.endpoint)
+      ) {
+        if (deps.isStale?.()) {
+          return {
+            ok: false,
+            permission,
+            error: "Session changed; notifications were not enabled.",
+          };
+        }
+        if (liveSub) {
+          rawSub = liveSub;
+          createdLocally = false;
+        } else if (applicationServerKey) {
+          try {
+            rawSub = await withTimeout(
+              activeReg.pushManager.subscribe({
+                userVisibleOnly: true,
+                applicationServerKey,
+              }),
+              subscribeTimeoutMs,
+            );
+            createdLocally = true;
+          } catch {
+            return {
+              ok: false,
+              permission,
+              error: "Could not subscribe this browser to push notifications.",
+            };
+          }
+        } else {
+          rawSub = null;
+        }
+      }
+    }
+
+    if (!rawSub) {
+      let reg: PushRegistrationLike | null;
+      try {
+        reg =
+          activeReg ??
+          (await withTimeout(
+            (deps.getRegistration ?? defaultGetActiveRegistration)(),
+            subscribeTimeoutMs,
+          ));
+      } catch {
+        return {
+          ok: false,
+          permission,
+          error: "Service Worker is not active yet. Reload and try again.",
+        };
+      }
+      if (!reg) {
+        return {
+          ok: false,
+          permission,
+          error: "Service Worker is not active yet. Reload and try again.",
+        };
+      }
+      activeReg = reg;
+
+      try {
+        rawSub = await withTimeout(
+          reg.pushManager.getSubscription(),
+          subscribeTimeoutMs,
+        );
+      } catch {
+        return {
+          ok: false,
+          permission,
+          error: "Could not inspect browser push subscription.",
+        };
+      }
+
+      if (
+        rawSub &&
+        applicationServerKey &&
+        rawSub.options?.applicationServerKey &&
+        !arrayBuffersEqual(rawSub.options.applicationServerKey, applicationServerKey)
+      ) {
+        // VAPID key rotated: replace the stale browser subscription cleanly.
+        const removed = await withTimeout(
+          rawSub.unsubscribe().catch(() => false),
+          subscribeTimeoutMs,
+        ).catch(() => false);
+        if (!removed) {
+          return {
+            ok: false,
+            permission,
+            error: "Could not remove the previous push subscription. Try again.",
+          };
+        }
+        rawSub = null;
+      }
+
+      if (!rawSub && applicationServerKey) {
+        try {
+          rawSub = await withTimeout(
+            reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey,
+            }),
+            subscribeTimeoutMs,
+          );
+        } catch {
+          return {
+            ok: false,
+            permission,
+            error: "Could not subscribe this browser to push notifications.",
+          };
+        }
+        createdLocally = true;
+      }
+    }
+
+    if (!rawSub) {
+      return {
+        ok: false,
+        permission,
+        error: "Could not subscribe this browser to push notifications.",
+      };
+    }
+
+    // Save the subscription, rotating once locally if the server rejects a
+    // reused endpoint as owned by another user (409) or previously revoked (410).
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const sub = toDeviceSubscription(rawSub);
+      if (deps.isStale?.()) {
+        if (createdLocally) {
+          await rollbackStaleLocalSubscription(sub, deps, subscribeTimeoutMs);
+        }
+        return {
+          ok: false,
+          permission,
+          error: "Session changed; notifications were not enabled.",
+        };
+      }
+      if (!sub.endpoint || !sub.keys) {
+        if (createdLocally) {
+          await unsubscribeBounded(sub, subscribeTimeoutMs);
+        }
+        return {
+          ok: false,
+          permission,
+          error: "Browser returned an incomplete push subscription.",
+        };
+      }
+
+      const saved = await postWithTimeout(
+        {
+          endpoint: sub.endpoint,
+          keys: sub.keys,
+        },
+        deps.expectedUserId,
+      );
+
+      if (saved.ok) {
+        if (deps.isStale?.()) {
+          if (createdLocally) {
+            await rollbackStaleLocalSubscription(sub, deps, subscribeTimeoutMs);
+          }
+          return {
+            ok: false,
+            permission,
+            error: "Session changed; notifications were not enabled.",
+          };
+        }
+        return { ok: true, endpoint: sub.endpoint, permission };
+      }
+
+      const canRotate =
+        attempt === 0 &&
+        !createdLocally &&
+        (saved.endpointForeign || saved.endpointRevoked) &&
+        !saved.userMismatch &&
+        !deps.isStale?.() &&
+        Boolean(activeReg) &&
+        Boolean(applicationServerKey);
+
+      if (!canRotate) {
+        if (createdLocally) {
+          if (deps.isStale?.() || saved.userMismatch) {
+            await rollbackStaleLocalSubscription(sub, deps, subscribeTimeoutMs);
+          } else {
+            await unsubscribeBounded(sub, subscribeTimeoutMs);
+          }
+        }
+        return {
+          ok: false,
+          permission,
+          error: saved.error ?? "Could not save push subscription.",
+        };
+      }
+
+      const removed =
+        (await unsubscribeBounded(rawSub, subscribeTimeoutMs)) ===
+        "invalidated";
       if (!removed) {
         return {
           ok: false,
           permission,
-          error: "Could not remove the previous push subscription. Try again.",
+          error: "Could not replace the previous push subscription. Try again.",
         };
       }
-      rawSub = null;
-    }
-
-    if (!rawSub) {
+      if (deps.isStale?.()) {
+        return {
+          ok: false,
+          permission,
+          error: "Session changed; notifications were not enabled.",
+        };
+      }
       try {
-        rawSub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey,
-        });
+        rawSub = await withTimeout(
+          activeReg!.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: applicationServerKey!,
+          }),
+          subscribeTimeoutMs,
+        );
       } catch {
         return {
           ok: false,
@@ -628,72 +962,23 @@ export async function subscribeToPush(
       }
       createdLocally = true;
     }
-  }
 
-  const sub = toDeviceSubscription(rawSub);
-  if (deps.isStale?.()) {
-    if (createdLocally) {
-      await rollbackStaleLocalSubscription(sub, deps);
-    }
     return {
       ok: false,
       permission,
-      error: "Session changed; notifications were not enabled.",
+      error: "Could not save push subscription.",
     };
-  }
-  if (!sub.endpoint || !sub.keys) {
-    if (createdLocally) {
-      await sub.unsubscribe().catch(() => false);
-    }
-    return {
-      ok: false,
-      permission,
-      error: "Browser returned an incomplete push subscription.",
-    };
-  }
-
-  const saved = await (deps.postSubscribe ?? defaultPostSubscribe)(
-    {
-      endpoint: sub.endpoint,
-      keys: sub.keys,
-    },
-    deps.expectedUserId,
-  );
-  if (!saved.ok) {
-    if (createdLocally) {
-      if (deps.isStale?.()) {
-        await rollbackStaleLocalSubscription(sub, deps);
-      } else {
-        await sub.unsubscribe().catch(() => false);
-      }
-    }
-    return {
-      ok: false,
-      permission,
-      error: saved.error ?? "Could not save push subscription.",
-    };
-  }
-  if (deps.isStale?.()) {
-    if (createdLocally) {
-      await rollbackStaleLocalSubscription(sub, deps);
-    }
-    return {
-      ok: false,
-      permission,
-      error: "Session changed; notifications were not enabled.",
-    };
-  }
-
-  return { ok: true, endpoint: sub.endpoint, permission };
+  });
 }
 
 async function rollbackStaleLocalSubscription(
   sub: DevicePushSubscription,
   deps: PushLifecycleDeps,
+  fallbackTimeoutMs = PUSH_CLEANUP_TIMEOUT_MS,
 ): Promise<void> {
+  const timeoutMs = deps.timeoutMs ?? fallbackTimeoutMs;
   if (deps.isActiveSession?.()) {
     const listSubs = deps.listSubscriptions ?? listServerSubscriptions;
-    const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
     try {
       const server = await withTimeout(listSubs(), timeoutMs);
       if (server.error || !server.subscriptions) {
@@ -711,7 +996,7 @@ async function rollbackStaleLocalSubscription(
       return;
     }
   }
-  await sub.unsubscribe().catch(() => false);
+  await unsubscribeBounded(sub, timeoutMs);
 }
 
 async function unsubscribeBounded(
@@ -727,36 +1012,74 @@ async function unsubscribeBounded(
 }
 
 /**
- * Unsubscribes this device: removes the server row first (bounded timeout)
- * while the session is valid, then tears down the browser subscription locally.
+ * Unsubscribes this device: revokes the server row first (bounded timeout,
+ * guarded by X-Expected-User-Id when supplied), then tears down the browser
+ * subscription locally unless the session changed or mismatched.
  */
 export async function unsubscribeFromPush(
   deps: PushLifecycleDeps = {},
 ): Promise<UnsubscribePushResult> {
-  const getReg = deps.getRegistration ?? defaultGetRegistration;
-  const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
+  pushMutationGen += 1;
+  return withPushLock(async () => {
+    if (deps.isStale?.()) {
+      return {
+        ok: false,
+        error: "Session changed; notifications were not disabled.",
+      };
+    }
 
-  let rawSub: BrowserPushSubscriptionLike | null;
-  try {
-    const reg = await getReg();
-    rawSub = reg ? await reg.pushManager.getSubscription() : null;
-  } catch {
-    return { ok: false, error: "Could not inspect browser push subscription." };
-  }
+    const getReg = deps.getRegistration ?? defaultGetRegistration;
+    const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
 
-  if (!rawSub) {
+    let rawSub: BrowserPushSubscriptionLike | null;
+    try {
+      const reg = await withTimeout(getReg(), timeoutMs);
+      rawSub = reg
+        ? await withTimeout(reg.pushManager.getSubscription(), timeoutMs)
+        : null;
+    } catch {
+      return { ok: false, error: "Could not inspect browser push subscription." };
+    }
+
+    if (!rawSub) {
+      return { ok: true };
+    }
+
+    if (deps.isStale?.()) {
+      return {
+        ok: false,
+        error: "Session changed; notifications were not disabled.",
+      };
+    }
+
+    const serverRes = await removeServerPushSubscription(rawSub.endpoint, {
+      ...deps,
+      timeoutMs:
+        deps.timeoutMs ??
+        (deps.expectedUserId ? PUSH_SUBSCRIBE_TIMEOUT_MS : PUSH_CLEANUP_TIMEOUT_MS),
+    });
+    if (serverRes === "user_mismatch" || deps.isStale?.()) {
+      return {
+        ok: false,
+        error: "Session changed; notifications were not disabled.",
+      };
+    }
+    if (deps.expectedUserId && serverRes === "failed") {
+      return {
+        ok: false,
+        error: "Could not confirm push revocation. Try again.",
+      };
+    }
+
+    const localResult = await unsubscribeBounded(rawSub, timeoutMs);
+    if (localResult !== "invalidated") {
+      return {
+        ok: false,
+        error: "Could not unsubscribe this browser from push notifications.",
+      };
+    }
     return { ok: true };
-  }
-
-  await removeServerPushSubscription(rawSub.endpoint, deps);
-  const localResult = await unsubscribeBounded(rawSub, timeoutMs);
-  if (localResult !== "invalidated") {
-    return {
-      ok: false,
-      error: "Could not unsubscribe this browser from push notifications.",
-    };
-  }
-  return { ok: true };
+  });
 }
 
 export async function sendTestNotification(
@@ -799,141 +1122,98 @@ export async function captureDeviceSubscription(
   }
 }
 
-export interface ServerPushRemovalResult {
-  status: "removed" | "uncertain" | "failed" | "timed_out";
-  pending?: Promise<boolean>;
-}
-
 /**
- * Auth-boundary helper: deletes this device's server row while the session
- * cookie is still active. Bounded timeout; never throws. Distinguishes a
- * timeout (`"timed_out"` + in-flight `pending` promise) and ambiguous
- * transport/5xx errors (`"uncertain"`) from confirmed client rejection so
- * failed-logout restoration can still re-own the device when needed.
+ * Deletes and revokes this device's server push subscription row while the
+ * session is active. Bounded timeout; never throws. Distinguishes a confirmed
+ * active-user mismatch (`"user_mismatch"`) so callers abort local teardown.
  */
 export async function removeServerPushSubscription(
   endpoint: string,
   deps: PushLifecycleDeps = {},
-): Promise<ServerPushRemovalResult> {
-  if (!endpoint) return { status: "failed" };
+): Promise<RemoveServerPushResult> {
+  if (!endpoint) return "failed";
   const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
-  const run = async (): Promise<"removed" | "uncertain" | "failed"> => {
-    if (deps.postUnsubscribe) {
-      try {
-        return (await deps.postUnsubscribe(endpoint)) ? "removed" : "uncertain";
-      } catch {
-        return "uncertain";
+  try {
+    return await runWithAbortTimeout(async (signal) => {
+      if (deps.postUnsubscribe) {
+        try {
+          const res = await deps.postUnsubscribe(endpoint, deps.expectedUserId);
+          if (typeof res === "string") return res;
+          return res ? "removed" : "failed";
+        } catch {
+          return "failed";
+        }
       }
-    }
-    try {
-      const { response } = await api.POST("/api/push/unsubscribe", {
-        body: { endpoint },
-      });
-      if (response.ok) return "removed";
-      return response.status >= 400 && response.status < 500
-        ? "failed"
-        : "uncertain";
-    } catch {
-      return "uncertain";
-    }
-  };
-  const pendingStatus = run();
-  const pending = pendingStatus.then((s) => s !== "failed");
-  try {
-    const status = await withTimeout(pendingStatus, timeoutMs);
-    return { status };
+      try {
+        const { response } = await api.POST("/api/push/unsubscribe", {
+          body: { endpoint },
+          ...(signal ? { signal } : {}),
+          ...(deps.expectedUserId
+            ? { headers: { "X-Expected-User-Id": deps.expectedUserId } }
+            : {}),
+        });
+        if (response.headers.get("x-user-mismatch") === "1") {
+          return "user_mismatch";
+        }
+        return response.ok ? "removed" : "failed";
+      } catch {
+        return "failed";
+      }
+    }, timeoutMs);
   } catch {
-    return { status: "timed_out", pending };
-  }
-}
-
-/**
- * Auth-boundary helper: restores a server subscription row if logout failed
- * after removal (or after a timed-out removal whose in-flight request may still
- * commit). Waits for any in-flight unsubscribe to settle before re-saving so a
- * late delete cannot erase the restored row, verifies the local browser
- * subscription is still the same endpoint, and sends `X-Expected-User-Id` so a
- * cross-tab account switch can never register under a different user.
- */
-export async function restoreServerPushSubscription(
-  captured: DevicePushSubscription,
-  expectedUserId: string,
-  removal?: ServerPushRemovalResult,
-  deps: PushLifecycleDeps = {},
-): Promise<boolean> {
-  if (!captured.endpoint || !captured.keys || !expectedUserId) return false;
-  if (removal?.status === "failed") return false;
-  if (removal?.status === "timed_out" && removal.pending) {
-    const lateRemoved = await removal.pending.catch(() => false);
-    if (!lateRemoved) return false;
-  }
-  const current = await captureDeviceSubscription(deps);
-  if (
-    current.status !== "found" ||
-    normalizeEndpoint(current.subscription.endpoint) !==
-      normalizeEndpoint(captured.endpoint) ||
-    !current.subscription.keys
-  ) {
-    return false;
-  }
-  const postSub = deps.postSubscribe ?? defaultPostSubscribe;
-  const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
-  try {
-    const res = await withTimeout(
-      postSub(
-        {
-          endpoint: current.subscription.endpoint,
-          keys: current.subscription.keys,
-        },
-        expectedUserId,
-      ),
-      timeoutMs,
-    );
-    return res.ok;
-  } catch {
-    return false;
+    return "failed";
   }
 }
 
 /**
  * Auth-boundary helper for shared-device user switches: tears down the exact
  * checked browser subscription locally ONLY when the newly active user does not
- * own it on the server, returning `"failed"` on transient lookup errors so the
- * caller can retry on the next revalidation.
+ * own it on the server and no concurrent push mutation or session change raced
+ * with the check. Returns `"failed"` on transient lookup errors or races so the
+ * caller retries on the next revalidation.
  */
 export async function cleanupForeignDevicePushSubscription(
   deps: PushLifecycleDeps = {},
 ): Promise<InvalidateResult> {
-  const getReg = deps.getRegistration ?? defaultGetRegistration;
-  const listSubs = deps.listSubscriptions ?? listServerSubscriptions;
-  const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
+  const startGen = pushMutationGen;
+  return withPushLock(async () => {
+    if (deps.isStale?.() || pushMutationGen !== startGen) {
+      return "failed";
+    }
+    const getReg = deps.getRegistration ?? defaultGetRegistration;
+    const listSubs = deps.listSubscriptions ?? listServerSubscriptions;
+    const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
 
-  let rawSub: BrowserPushSubscriptionLike | null;
-  try {
-    const reg = await withTimeout(getReg(), timeoutMs);
-    if (!reg) return "absent";
-    rawSub = await withTimeout(reg.pushManager.getSubscription(), timeoutMs);
-  } catch {
-    return "failed";
-  }
-  if (!rawSub) return "absent";
+    let rawSub: BrowserPushSubscriptionLike | null;
+    try {
+      const reg = await withTimeout(getReg(), timeoutMs);
+      if (!reg) return "absent";
+      rawSub = await withTimeout(reg.pushManager.getSubscription(), timeoutMs);
+    } catch {
+      return "failed";
+    }
+    if (!rawSub) return "absent";
 
-  let server: { subscriptions?: PushSubscriptionItem[]; error?: string };
-  try {
-    server = await withTimeout(listSubs(), timeoutMs);
-  } catch {
-    return "failed";
-  }
-  if (server.error || !server.subscriptions) return "failed";
-  const normalizedLocal = normalizeEndpoint(rawSub.endpoint);
-  if (
-    server.subscriptions.some(
-      (item) => normalizeEndpoint(item.endpoint) === normalizedLocal,
-    )
-  ) {
-    return "absent";
-  }
-  return unsubscribeBounded(rawSub, timeoutMs);
+    let server: { subscriptions?: PushSubscriptionItem[]; error?: string };
+    try {
+      server = await withTimeout(listSubs(), timeoutMs);
+    } catch {
+      return "failed";
+    }
+    if (server.error || !server.subscriptions) return "failed";
+    if (deps.isStale?.() || pushMutationGen !== startGen) {
+      return "failed";
+    }
+    const normalizedLocal = normalizeEndpoint(rawSub.endpoint);
+    if (
+      server.subscriptions.some(
+        (item) => normalizeEndpoint(item.endpoint) === normalizedLocal,
+      )
+    ) {
+      return "absent";
+    }
+    return unsubscribeBounded(rawSub, timeoutMs);
+  });
 }
 
 /**
@@ -946,19 +1226,46 @@ export async function invalidateDevicePushSubscription(
   deps: PushLifecycleDeps = {},
   captured?: DevicePushSubscription,
 ): Promise<InvalidateResult> {
-  const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
-  if (captured) {
-    return unsubscribeBounded(captured, timeoutMs);
+  if (deps.isStale?.()) {
+    return "absent";
   }
+  const timeoutMs = deps.timeoutMs ?? PUSH_CLEANUP_TIMEOUT_MS;
   const getReg = deps.getRegistration ?? defaultGetRegistration;
-  let rawSub: BrowserPushSubscriptionLike | null;
+
+  let capturedResult: InvalidateResult | null = null;
+  if (captured) {
+    capturedResult = await unsubscribeBounded(captured, timeoutMs);
+  }
+
+  if (deps.isStale?.()) {
+    return capturedResult ?? "absent";
+  }
+
+  let liveSub: BrowserPushSubscriptionLike | null = null;
   try {
     const reg = await withTimeout(getReg(), timeoutMs);
-    if (!reg) return "absent";
-    rawSub = await withTimeout(reg.pushManager.getSubscription(), timeoutMs);
+    if (reg) {
+      liveSub = await withTimeout(reg.pushManager.getSubscription(), timeoutMs);
+    }
   } catch {
     return "failed";
   }
-  if (!rawSub) return "absent";
-  return unsubscribeBounded(rawSub, timeoutMs);
+
+  if (deps.isStale?.()) {
+    return capturedResult ?? "absent";
+  }
+  if (!liveSub) {
+    return capturedResult ?? "absent";
+  }
+  if (
+    captured &&
+    normalizeEndpoint(liveSub.endpoint) === normalizeEndpoint(captured.endpoint)
+  ) {
+    return capturedResult ?? "invalidated";
+  }
+  const liveResult = await unsubscribeBounded(liveSub, timeoutMs);
+  if (capturedResult === "failed" || liveResult === "failed") {
+    return "failed";
+  }
+  return liveResult;
 }

@@ -12,14 +12,20 @@ import {
   captureDeviceSubscription,
   cleanupForeignDevicePushSubscription,
   invalidateDevicePushSubscription,
-  removeServerPushSubscription,
-  restoreServerPushSubscription,
+  runWithAbortTimeout,
+  withNamedLock,
 } from "./push";
 import { createSignal, type Accessor } from "./reactive.svelte";
 
 const AUTH_SNAPSHOT_KEY = "home-app:auth:v1";
 const AUTH_CHANNEL_NAME = "home-app:auth";
+const AUTH_LOCK_NAME = "home-app:auth-mutation";
+const AUTH_MUTATION_TIMEOUT_MS = 15_000;
 const AUTH_CONTEXT_KEY = Symbol("home-app:auth-context");
+
+function withAuthLock<T>(fn: () => Promise<T>): Promise<T> {
+  return withNamedLock(AUTH_LOCK_NAME, fn);
+}
 
 interface AuthSnapshot {
   user: User;
@@ -136,7 +142,15 @@ export interface ManagedAuthStore extends AuthStore {
   start: () => () => void;
 }
 
-export function createAuthStore(): ManagedAuthStore {
+export interface CreateAuthStoreOptions {
+  mutationTimeoutMs?: number;
+}
+
+export function createAuthStore(
+  options: CreateAuthStoreOptions = {},
+): ManagedAuthStore {
+  const mutationTimeoutMs =
+    options.mutationTimeoutMs ?? AUTH_MUTATION_TIMEOUT_MS;
   const initialSnapshot = readAuthSnapshot();
   const [ready, setReady] = createSignal(initialSnapshot !== null);
   const [verified, setVerified] = createSignal(false);
@@ -160,6 +174,7 @@ export function createAuthStore(): ManagedAuthStore {
 
   // Plain JS mirrors keep async logic free of reactive tracking in effects.
   let currentUser: User | null = initialSnapshot?.user ?? null;
+  let lastAuthenticatedUserId: string | null = initialSnapshot?.user?.id ?? null;
   let currentRegistrationOpen = initialSnapshot?.registrationOpen ?? false;
   let currentCloudflareAccessEnabled =
     initialSnapshot?.cloudflareAccessEnabled ?? false;
@@ -167,9 +182,11 @@ export function createAuthStore(): ManagedAuthStore {
   let currentUploadsEnabled = initialSnapshot?.uploadsEnabled ?? false;
   let authGeneration = 0;
   let sessionEpoch = 0;
+  let authSessionId = 0;
   let verifiedSeq = 0;
   let activeProfileMutationEpoch: number | null = null;
   let logoutInFlight: Promise<{ error?: string }> | null = null;
+  let confirmedLogoutUserId: string | null = null;
   let pushCleanupPending = initialSnapshot !== null;
   let authChannel: BroadcastChannel | null = null;
 
@@ -192,6 +209,12 @@ export function createAuthStore(): ManagedAuthStore {
 
   function applyUser(next: User | null, isServerVerified = false) {
     const prevId = currentUser?.id ?? null;
+    if (next) {
+      if (lastAuthenticatedUserId !== next.id) {
+        authSessionId += 1;
+      }
+      lastAuthenticatedUserId = next.id;
+    }
     if (prevId && next && prevId !== next.id) {
       advanceSessionEpoch();
       // User switched on a shared device: drop previous read cache only so
@@ -203,7 +226,9 @@ export function createAuthStore(): ManagedAuthStore {
       // to the newly active user, retrying on future revalidations if lookup failed.
       const targetUserId = next.id;
       pushCleanupPending = false;
-      void cleanupForeignDevicePushSubscription().then((res) => {
+      void cleanupForeignDevicePushSubscription({
+        isStale: () => currentUser?.id !== targetUserId || logoutInFlight !== null,
+      }).then((res) => {
         if (res === "failed" && currentUser?.id === targetUserId) {
           pushCleanupPending = true;
         }
@@ -262,6 +287,7 @@ export function createAuthStore(): ManagedAuthStore {
   function handleUnauthorized(fromBroadcast = false) {
     authGeneration += 1;
     advanceSessionEpoch();
+    const startedSessionId = authSessionId;
     const prevId = currentUser?.id ?? null;
     const snapshotUserId = readAuthSnapshot()?.user.id ?? null;
     if (prevId !== null && snapshotUserId === prevId) {
@@ -273,7 +299,13 @@ export function createAuthStore(): ManagedAuthStore {
       void clearUserReadCache(prevId);
     }
     if (!fromBroadcast) {
-      void invalidateDevicePushSubscription();
+      void invalidateDevicePushSubscription({
+        isStale: () => {
+          if (authSessionId !== startedSessionId) return true;
+          const snapshotId = readAuthSnapshot()?.user.id ?? null;
+          return prevId !== null && snapshotId !== null && snapshotId !== prevId;
+        },
+      });
     }
     currentUser = null;
     setUserSignal(null);
@@ -330,15 +362,24 @@ export function createAuthStore(): ManagedAuthStore {
           setCfAccessExpired(true);
         }
       } else if (data) {
-        const effective =
-          currentUser &&
-          currentUser.id === data.id &&
-          !isNewerOrEqualProfile(data, currentUser)
-            ? currentUser
-            : data;
-        applyUser(effective, true);
+        if (confirmedLogoutUserId !== null && data.id === confirmedLogoutUserId) {
+          // Confirmed logout teardown is still running (for example before an
+          // edge-auth SSO logoutUrl redirect); do not re-apply the signing-out
+          // user or increment authSessionId and abort teardown.
+        } else {
+          const effective =
+            currentUser &&
+            currentUser.id === data.id &&
+            !isNewerOrEqualProfile(data, currentUser)
+              ? currentUser
+              : data;
+          applyUser(effective, true);
+        }
       } else if (response?.status === 401) {
-        if (verifiedSeq === startedVerifiedSeq) {
+        if (
+          verifiedSeq === startedVerifiedSeq &&
+          (confirmedLogoutUserId === null || currentUser !== null)
+        ) {
           handleUnauthorized(false);
         }
       }
@@ -477,46 +518,61 @@ export function createAuthStore(): ManagedAuthStore {
   }
 
   async function login(input: LoginRequest): Promise<{ error?: string }> {
-    try {
-      const { data, error, response } = await api.POST("/api/auth/login", {
-        body: input,
-      });
-      if (isCloudflareAccessRedirect(response)) {
-        setCfAccessExpired(true);
-        return { error: "Session expired. Reload to sign in." };
+    return withAuthLock(async () => {
+      try {
+        const { data, error, response } = await runWithAbortTimeout(
+          (signal) => api.POST("/api/auth/login", { body: input, signal }),
+          mutationTimeoutMs,
+        );
+        if (isCloudflareAccessRedirect(response)) {
+          setCfAccessExpired(true);
+          return { error: "Session expired. Reload to sign in." };
+        }
+        if (error || !data) {
+          return { error: error?.error ?? "Unable to sign in." };
+        }
+        authGeneration += 1;
+        authSessionId += 1;
+        advanceSessionEpoch();
+        applyUser(data, true);
+        return {};
+      } catch {
+        // Reconcile asynchronously in case the server committed before abort.
+        void refreshBootstrap();
+        return { error: "Could not reach the server to sign in." };
       }
-      if (error || !data) {
-        return { error: error?.error ?? "Unable to sign in." };
-      }
-      authGeneration += 1;
-      advanceSessionEpoch();
-      applyUser(data, true);
-      return {};
-    } catch {
-      return { error: "Could not reach the server to sign in." };
-    }
+    });
   }
 
   async function register(input: RegisterRequest): Promise<{ error?: string }> {
-    let created: User;
-    try {
-      const { data, error, response } = await api.POST("/api/auth/register", {
-        body: input,
-      });
-      if (isCloudflareAccessRedirect(response)) {
-        setCfAccessExpired(true);
-        return { error: "Session expired. Reload to sign in." };
-      }
-      if (error || !data) {
-        return { error: error?.error ?? "Unable to create account." };
-      }
-      created = data;
-    } catch {
-      return { error: "Could not reach the server to create your account." };
+    const createdResult = await withAuthLock(
+      async (): Promise<{ created?: User; error?: string }> => {
+        try {
+          const { data, error, response } = await runWithAbortTimeout(
+            (signal) => api.POST("/api/auth/register", { body: input, signal }),
+            mutationTimeoutMs,
+          );
+          if (isCloudflareAccessRedirect(response)) {
+            setCfAccessExpired(true);
+            return { error: "Session expired. Reload to sign in." };
+          }
+          if (error || !data) {
+            return { error: error?.error ?? "Unable to create account." };
+          }
+          authGeneration += 1;
+          authSessionId += 1;
+          advanceSessionEpoch();
+          applyUser(data, true);
+          return { created: data };
+        } catch {
+          void refreshBootstrap();
+          return { error: "Could not reach the server to create your account." };
+        }
+      },
+    );
+    if (createdResult.error || !createdResult.created) {
+      return { error: createdResult.error ?? "Unable to create account." };
     }
-    authGeneration += 1;
-    advanceSessionEpoch();
-    applyUser(created, true);
     try {
       const appRes = await api.GET("/api/app");
       if (appRes.data) {
@@ -535,84 +591,138 @@ export function createAuthStore(): ManagedAuthStore {
 
   async function performLogout(): Promise<{ error?: string }> {
     let postLogoutEpoch: number | null = null;
+    const signingOutUserId = currentUser?.id ?? lastAuthenticatedUserId;
+    const startedAuthSessionId = authSessionId;
     try {
-      const signingOutUserId = currentUser?.id ?? null;
-      // Remove this device's push subscription row while the session is still
-      // valid; if sign-out fails, restore it guarded by X-Expected-User-Id.
-      const capturedPush = await captureDeviceSubscription();
-      const capturedPushSub =
-        capturedPush.status === "found" ? capturedPush.subscription : null;
-      const serverPushRemoval = capturedPushSub?.endpoint
-        ? await removeServerPushSubscription(capturedPushSub.endpoint)
-        : undefined;
-      let logoutUrl: string | null | undefined;
-      try {
-        const { data, error, response } = await api.POST("/api/auth/logout");
-        if (error || !response.ok) {
-          if (
-            capturedPushSub &&
-            signingOutUserId &&
-            serverPushRemoval &&
-            serverPushRemoval.status !== "failed"
-          ) {
-            void restoreServerPushSubscription(
-              capturedPushSub,
-              signingOutUserId,
-              serverPushRemoval,
-            );
+      const result = await withAuthLock(async (): Promise<{
+        error?: string;
+        redirected?: boolean;
+        aborted?: boolean;
+      }> => {
+        if (authSessionId !== startedAuthSessionId) {
+          return { aborted: true };
+        }
+        const capturedPush = await captureDeviceSubscription();
+        if (authSessionId !== startedAuthSessionId) {
+          return { aborted: true };
+        }
+        const pushEndpoint =
+          capturedPush.status === "found"
+            ? capturedPush.subscription.endpoint
+            : undefined;
+        let logoutUrl: string | null | undefined;
+        let logoutConfirmed = false;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (authSessionId !== startedAuthSessionId) {
+            return { aborted: true };
           }
-          return { error: error?.error ?? "Unable to sign out." };
+          try {
+            const { data, error, response } = await runWithAbortTimeout(
+              (signal) =>
+                api.POST("/api/auth/logout", {
+                  signal,
+                  ...(pushEndpoint ? { body: { pushEndpoint } } : {}),
+                  ...(signingOutUserId
+                    ? { headers: { "X-Expected-User-Id": signingOutUserId } }
+                    : {}),
+                }),
+              mutationTimeoutMs,
+            );
+            if (response?.headers.get("x-user-mismatch") === "1") {
+              void refreshBootstrap();
+              return {
+                error: error?.error ?? "Session changed. Reloading account.",
+              };
+            }
+            if (error || !response.ok) {
+              return { error: error?.error ?? "Unable to sign out." };
+            }
+            logoutUrl = data?.logoutUrl;
+            logoutConfirmed = true;
+            break;
+          } catch {
+            // POST /api/auth/logout is idempotent; retry once on transport
+            // drop so a committed server logout still completes local offline
+            // DB deletion and SSO redirect rather than falling into 401.
+            if (attempt === 0) {
+              continue;
+            }
+            void refreshBootstrap();
+            return { error: "Could not reach the server to sign out." };
+          }
         }
-        logoutUrl = data?.logoutUrl;
-      } catch {
-        if (
-          capturedPushSub &&
-          signingOutUserId &&
-          serverPushRemoval &&
-          serverPushRemoval.status !== "failed"
-        ) {
-          void restoreServerPushSubscription(
-            capturedPushSub,
-            signingOutUserId,
-            serverPushRemoval,
+        const isLogoutStale = () => {
+          if (authSessionId !== startedAuthSessionId) return true;
+          const snapshotId = readAuthSnapshot()?.user.id ?? null;
+          return snapshotId !== null && snapshotId !== signingOutUserId;
+        };
+        if (!logoutConfirmed || isLogoutStale()) {
+          return { aborted: true };
+        }
+        // Invalidate in-flight bootstrap/profile responses and clear the local
+        // auth state + snapshot immediately on confirmed logout so closing the
+        // tab or receiving a bootstrap response during async teardown cannot
+        // leave stale auth state behind.
+        authGeneration += 1;
+        advanceSessionEpoch();
+        postLogoutEpoch = sessionEpoch;
+        confirmedLogoutUserId = signingOutUserId;
+        clearAuthSnapshot();
+        currentUser = null;
+        lastAuthenticatedUserId = null;
+        setUserSignal(null);
+        setVerified(false);
+        setCfAccessExpired(false);
+        if (signingOutUserId) {
+          await deleteUserOfflineDatabase(signingOutUserId);
+        }
+        if (isLogoutStale()) {
+          return { aborted: true };
+        }
+        // Bounded, non-throwing local teardown runs before SSO redirect navigation
+        // and re-checks the live browser subscription even when a pre-logout
+        // snapshot was captured so concurrent E1->E2 rotations are also torn down.
+        if (capturedPush.status === "found") {
+          await invalidateDevicePushSubscription(
+            { isStale: isLogoutStale },
+            capturedPush.subscription,
           );
-        }
-        return { error: "Could not reach the server to sign out." };
-      }
-      authGeneration += 1;
-      advanceSessionEpoch();
-      postLogoutEpoch = sessionEpoch;
-      clearAuthSnapshot();
-      if (signingOutUserId) {
-        await deleteUserOfflineDatabase(signingOutUserId);
-      }
-      // Bounded, non-throwing local teardown runs before SSO redirect navigation.
-      // Also re-check when pre-logout capture was "absent" in case a concurrent
-      // push enrollment completed while sign-out was in flight.
-      if (capturedPush.status === "found") {
-        await invalidateDevicePushSubscription({}, capturedPush.subscription);
-      } else {
-        await invalidateDevicePushSubscription();
-      }
-      currentUser = null;
-      setUserSignal(null);
-      setVerified(false);
-      setCfAccessExpired(false);
-      broadcastAuthEvent("logout", signingOutUserId);
-      if (logoutUrl) {
-        if (logoutUrl === "/oauth2/sign_out") {
-          // Pause on the proxy sign-in button page after clearing the shared cookie,
-          // preserving the current app origin so signing back in returns here rather
-          // than landing on auth.example.com/.
-          const origin = window.location.origin;
-          const signInTarget = `${origin}/oauth2/sign_in?rd=${encodeURIComponent(`${origin}/`)}`;
-          window.location.assign(`${logoutUrl}?rd=${encodeURIComponent(signInTarget)}`);
         } else {
-          window.location.assign(logoutUrl);
+          await invalidateDevicePushSubscription({ isStale: isLogoutStale });
         }
+        if (isLogoutStale()) {
+          return { aborted: true };
+        }
+        broadcastAuthEvent("logout", signingOutUserId);
+        if (logoutUrl) {
+          if (logoutUrl === "/oauth2/sign_out") {
+            // Pause on the proxy sign-in button page after clearing the shared cookie,
+            // preserving the current app origin so signing back in returns here rather
+            // than landing on auth.example.com/.
+            const origin = window.location.origin;
+            const signInTarget = `${origin}/oauth2/sign_in?rd=${encodeURIComponent(`${origin}/`)}`;
+            window.location.assign(`${logoutUrl}?rd=${encodeURIComponent(signInTarget)}`);
+          } else {
+            window.location.assign(logoutUrl);
+          }
+          return { redirected: true };
+        }
+        return {};
+      });
+      if (result.error) {
+        return { error: result.error };
+      }
+      if (result.redirected || result.aborted) {
         return {};
       }
     } finally {
+      if (confirmedLogoutUserId !== null && currentUser === null) {
+        // Discard any bootstrap refresh started during confirmed-logout
+        // teardown so a late same-user response cannot apply after this marker
+        // clears.
+        authGeneration += 1;
+      }
+      confirmedLogoutUserId = null;
       logoutInFlight = null;
       setLoggingOut(false);
     }

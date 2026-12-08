@@ -483,17 +483,30 @@ export async function clearUserReadCache(userId: string): Promise<void> {
   }
 }
 
-export async function deleteUserOfflineDatabase(userId: string): Promise<void> {
+const DELETE_DB_TIMEOUT_MS = 3_000;
+
+export async function deleteUserOfflineDatabase(
+  userId: string,
+  timeoutMs = DELETE_DB_TIMEOUT_MS,
+): Promise<void> {
   memoryBuckets.delete(userId);
   if (typeof indexedDB === "undefined") return;
   await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
     try {
       const req = indexedDB.deleteDatabase(`${DB_PREFIX}${userId}`);
-      req.onsuccess = () => resolve();
-      req.onerror = () => resolve();
-      req.onblocked = () => resolve();
+      req.onsuccess = finish;
+      req.onerror = finish;
+      req.onblocked = finish;
     } catch {
-      resolve();
+      finish();
     }
   });
 }

@@ -8,7 +8,6 @@ import {
   isPushSupported,
   isStandalonePwa,
   removeServerPushSubscription,
-  restoreServerPushSubscription,
   sendTestNotification,
   subscribeToPush,
   unsubscribeFromPush,
@@ -272,100 +271,121 @@ describe("push helpers", () => {
     });
     expect(hanging).toBe("failed");
 
-    const postSubscribe = vi.fn(async () => ({ ok: true }));
-    const captured = {
-      endpoint: "https://push.example.com/sub/restore",
-      keys: { p256dh: "BKey", auth: "Auth" },
-      applicationServerKey: null,
-      unsubscribe: async () => true,
-    };
+    // 409 endpointForeign and 410 endpointRevoked trigger a single local rotation + retry.
+    for (const reason of ["foreign", "revoked"] as const) {
+      const staleUnsub = vi.fn(async () => true);
+      const staleSub = makeFakeSub({
+        endpoint: `https://push.example.com/sub/${reason}-old`,
+        unsubscribe: staleUnsub,
+      });
+      const freshSub = makeFakeSub({
+        endpoint: `https://push.example.com/sub/${reason}-fresh`,
+      });
+      const subscribeSpy = vi.fn(async () => freshSub);
+      const postSubscribe = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: false,
+          error: reason === "foreign" ? "owned by another account" : "revoked",
+          endpointForeign: reason === "foreign",
+          endpointRevoked: reason === "revoked",
+        })
+        .mockResolvedValueOnce({ ok: true });
 
-    // Skips restore if browser subscription changed to a different endpoint.
-    const skipped = await restoreServerPushSubscription(
-      captured,
-      "user-1",
-      { status: "removed" },
-      {
+      const rotated = await subscribeToPush({
+        isSupported: () => true,
+        getPermission: () => "granted",
+        getVapidKey: async () => ({ enabled: true, publicKey: "AAAA" }),
         getRegistration: async () => ({
           pushManager: {
-            getSubscription: async () =>
-              makeFakeSub({ endpoint: "https://push.example.com/sub/other" }),
-            subscribe: vi.fn(),
+            getSubscription: async () => staleSub,
+            subscribe: subscribeSpy,
           },
         }),
         postSubscribe,
-      },
-    );
-    expect(skipped).toBe(false);
-    expect(postSubscribe).not.toHaveBeenCalled();
+        expectedUserId: "user-1",
+      });
+      expect(rotated).toEqual({
+        ok: true,
+        endpoint: `https://push.example.com/sub/${reason}-fresh`,
+        permission: "granted",
+      });
+      expect(staleUnsub).toHaveBeenCalledTimes(1);
+      expect(subscribeSpy).toHaveBeenCalledTimes(1);
+      expect(postSubscribe).toHaveBeenCalledTimes(2);
+    }
 
-    // Restores with expectedUserId when browser endpoint is still current.
-    const restored = await restoreServerPushSubscription(
-      captured,
-      "user-1",
-      { status: "removed" },
-      {
-        getRegistration: async () => ({
-          pushManager: {
-            getSubscription: async () =>
-              makeFakeSub({
-                endpoint: "https://push.example.com/sub/restore",
-                p256dh: "BKey",
-                auth: "Auth",
-              }),
-            subscribe: vi.fn(),
-          },
-        }),
-        postSubscribe,
-      },
-    );
-    expect(restored).toBe(true);
-    expect(postSubscribe).toHaveBeenCalledWith(
-      {
-        endpoint: "https://push.example.com/sub/restore",
-        keys: { p256dh: "BKey", auth: "Auth" },
-      },
+    // userMismatch on unsubscribe aborts WITHOUT calling local rawSub.unsubscribe().
+    const mismatchUnsub = vi.fn(async () => true);
+    const postUnsub = vi.fn(async () => "user_mismatch" as const);
+    const mismatchRes = await unsubscribeFromPush({
+      expectedUserId: "user-1",
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () =>
+            makeFakeSub({
+              endpoint: "https://push.example.com/sub/other-user",
+              unsubscribe: mismatchUnsub,
+            }),
+          subscribe: vi.fn(),
+        },
+      }),
+      postUnsubscribe: postUnsub,
+    });
+    expect(mismatchRes.ok).toBe(false);
+    expect(postUnsub).toHaveBeenCalledWith(
+      "https://push.example.com/sub/other-user",
       "user-1",
     );
+    expect(mismatchUnsub).not.toHaveBeenCalled();
 
-    // Timed-out server unsubscribe returns pending handle and still restores once settled.
-    let resolveLateUnsub: ((ok: boolean) => void) | undefined;
-    const removal = await removeServerPushSubscription(
-      "https://push.example.com/sub/restore",
+    // removeServerPushSubscription returns "failed" on timeout.
+    const timedOut = await removeServerPushSubscription(
+      "https://push.example.com/sub/slow",
       {
         timeoutMs: 15,
-        postUnsubscribe: () =>
-          new Promise<boolean>((resolve) => {
-            resolveLateUnsub = resolve;
-          }),
+        postUnsubscribe: () => new Promise<boolean>(() => {}),
       },
     );
-    expect(removal.status).toBe("timed_out");
-    expect(removal.pending).toBeDefined();
-    postSubscribe.mockClear();
-    const restorePromise = restoreServerPushSubscription(
-      captured,
-      "user-1",
-      removal,
-      {
-        timeoutMs: 500,
-        getRegistration: async () => ({
-          pushManager: {
-            getSubscription: async () =>
-              makeFakeSub({
-                endpoint: "https://push.example.com/sub/restore",
-                p256dh: "BKey",
-                auth: "Auth",
-              }),
-            subscribe: vi.fn(),
-          },
+    expect(timedOut).toBe("failed");
+
+    // Concurrent subscribeToPush invalidates an in-flight cleanupForeignDevicePushSubscription via pushMutationGen.
+    let releaseForeignList!: () => void;
+    const concurrentSubUnsub = vi.fn(async () => true);
+    const concurrentSub = makeFakeSub({
+      endpoint: "https://push.example.com/sub/concurrent",
+      unsubscribe: concurrentSubUnsub,
+    });
+    const cleanupPromise = cleanupForeignDevicePushSubscription({
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => concurrentSub,
+          subscribe: vi.fn(),
+        },
+      }),
+      listSubscriptions: () =>
+        new Promise((resolve) => {
+          releaseForeignList = () => resolve({ subscriptions: [] });
         }),
-        postSubscribe,
-      },
-    );
-    resolveLateUnsub?.(true);
-    expect(await restorePromise).toBe(true);
-    expect(postSubscribe).toHaveBeenCalledTimes(1);
+    });
+    // Wait until cleanupForeignDevicePushSubscription is blocked in listSubscriptions.
+    await new Promise((r) => setTimeout(r, 10));
+    const subPromise = subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "granted",
+      getVapidKey: async () => ({ enabled: true, publicKey: "AAAA" }),
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () => concurrentSub,
+          subscribe: vi.fn(),
+        },
+      }),
+      postSubscribe: async () => ({ ok: true }),
+    });
+    releaseForeignList();
+    expect(await cleanupPromise).toBe("failed");
+    expect((await subPromise).ok).toBe(true);
+    expect(concurrentSubUnsub).not.toHaveBeenCalled();
   });
 
   it("handles failed rotation unsubscribe, pushManager.subscribe rejection, and foreign-subscription cleanup", async () => {
@@ -475,7 +495,7 @@ describe("push helpers", () => {
       }),
     ).toBe("failed");
 
-    // Stalled server unsubscribe in unsubscribeFromPush still proceeds to local teardown.
+    // Stalled server unsubscribe in unsubscribeFromPush still proceeds to local teardown when expectedUserId is omitted.
     const stalledLocalUnsub = vi.fn(async () => true);
     const stalledRes = await unsubscribeFromPush({
       timeoutMs: 20,
@@ -493,6 +513,107 @@ describe("push helpers", () => {
     });
     expect(stalledRes.ok).toBe(true);
     expect(stalledLocalUnsub).toHaveBeenCalledTimes(1);
+
+    // When expectedUserId IS supplied, a timed-out/failed server revoke must NOT tear down the browser subscription.
+    const guardedLocalUnsub = vi.fn(async () => true);
+    const guardedRes = await unsubscribeFromPush({
+      timeoutMs: 20,
+      expectedUserId: "user-a",
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () =>
+            makeFakeSub({
+              endpoint: "https://push.example.com/sub/guarded",
+              unsubscribe: guardedLocalUnsub,
+            }),
+          subscribe: vi.fn(),
+        },
+      }),
+      postUnsubscribe: () => new Promise<boolean>(() => {}),
+    });
+    expect(guardedRes).toEqual({
+      ok: false,
+      error: "Could not confirm push revocation. Try again.",
+    });
+    expect(guardedLocalUnsub).not.toHaveBeenCalled();
+
+    // invalidateDevicePushSubscription tears down BOTH captured E1 and a live replacement E2.
+    const e1Unsub = vi.fn(async () => true);
+    const e2Unsub = vi.fn(async () => true);
+    const e2Sub = makeFakeSub({
+      endpoint: "https://push.example.com/sub/live-e2",
+      unsubscribe: e2Unsub,
+    });
+    const invBoth = await invalidateDevicePushSubscription(
+      {
+        getRegistration: async () => ({
+          pushManager: {
+            getSubscription: async () => e2Sub,
+            subscribe: vi.fn(),
+          },
+        }),
+      },
+      {
+        endpoint: "https://push.example.com/sub/captured-e1",
+        keys: { p256dh: "BTestKey", auth: "TestAuth" },
+        applicationServerKey: null,
+        unsubscribe: e1Unsub,
+      },
+    );
+    expect(invBoth).toBe("invalidated");
+    expect(e1Unsub).toHaveBeenCalledTimes(1);
+    expect(e2Unsub).toHaveBeenCalledTimes(1);
+
+    // invalidateDevicePushSubscription skips live browser teardown when session became stale.
+    const staleLiveUnsub = vi.fn(async () => true);
+    const invStale = await invalidateDevicePushSubscription({
+      isStale: () => true,
+      getRegistration: async () => ({
+        pushManager: {
+          getSubscription: async () =>
+            makeFakeSub({
+              endpoint: "https://push.example.com/sub/replacement-live",
+              unsubscribe: staleLiveUnsub,
+            }),
+          subscribe: vi.fn(),
+        },
+      }),
+    });
+    expect(invStale).toBe("absent");
+    expect(staleLiveUnsub).not.toHaveBeenCalled();
+
+    // invalidateDevicePushSubscription returns "failed" if live inspection throws even when captured succeeded.
+    const capturedOkUnsub = vi.fn(async () => true);
+    const invLiveErr = await invalidateDevicePushSubscription(
+      {
+        getRegistration: async () => {
+          throw new Error("sw lookup failed");
+        },
+      },
+      {
+        endpoint: "https://push.example.com/sub/captured-ok",
+        keys: { p256dh: "", auth: "" },
+        applicationServerKey: null,
+        unsubscribe: capturedOkUnsub,
+      },
+    );
+    expect(capturedOkUnsub).toHaveBeenCalledTimes(1);
+    expect(invLiveErr).toBe("failed");
+
+    // Stalled getRegistration() in unsubscribeFromPush times out cleanly and releases withPushLock.
+    const stalledLookupRes = await unsubscribeFromPush({
+      timeoutMs: 20,
+      getRegistration: () => new Promise(() => {}),
+    });
+    expect(stalledLookupRes).toEqual({
+      ok: false,
+      error: "Could not inspect browser push subscription.",
+    });
+    expect(
+      await cleanupForeignDevicePushSubscription({
+        getRegistration: async () => null,
+      }),
+    ).toBe("absent");
 
     const foreignUnsub = vi.fn(async () => true);
     const foreignSub = makeFakeSub({
@@ -617,7 +738,11 @@ describe("push helpers", () => {
     const requestPermission = vi.fn(async () => "granted" as NotificationPermission);
     const getVapidKey = vi.fn(async () => ({ enabled: true, publicKey: "BAECAwQ" }));
     const createdSub = makeFakeSub({ endpoint: "https://web.push.apple.com/one-tap" });
-    const subscribe = vi.fn(async () => createdSub);
+    let activeSub: BrowserPushSubscriptionLike | null = null;
+    const subscribe = vi.fn(async () => {
+      activeSub = createdSub;
+      return createdSub;
+    });
     const postSubscribe = vi.fn(async () => ({ ok: true }));
 
     const resultPromise = subscribeToPush({
@@ -629,7 +754,7 @@ describe("push helpers", () => {
       activeRegistration: {
         active: {} as ServiceWorker,
         pushManager: {
-          getSubscription: vi.fn(async () => null),
+          getSubscription: vi.fn(async () => activeSub),
           subscribe,
         },
       },
@@ -654,6 +779,99 @@ describe("push helpers", () => {
       },
       "user-1",
     );
+
+    // Re-verifies getSubscription() inside withPushLock if another tab cleaned up the
+    // fast-path subscription before enrollment acquired the lock, re-subscribing instead of posting a dead endpoint.
+    let racedCurrentSub: BrowserPushSubscriptionLike | null = null;
+    let racedSubCalls = 0;
+    const racedDeadSub = makeFakeSub({ endpoint: "https://web.push.apple.com/raced-dead" });
+    const racedFreshSub = makeFakeSub({ endpoint: "https://web.push.apple.com/raced-fresh" });
+    const racedSubscribe = vi.fn(async () => {
+      racedSubCalls += 1;
+      if (racedSubCalls === 1) {
+        // Simulate another tab unsubscribing immediately before lock acquisition.
+        racedCurrentSub = null;
+        return racedDeadSub;
+      }
+      racedCurrentSub = racedFreshSub;
+      return racedFreshSub;
+    });
+    const racedPost = vi.fn(async () => ({ ok: true }));
+    const racedRes = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "default",
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => racedCurrentSub),
+          subscribe: racedSubscribe,
+        },
+      },
+      postSubscribe: racedPost,
+    });
+    expect(racedRes.ok).toBe(true);
+    expect(racedRes.endpoint).toBe("https://web.push.apple.com/raced-fresh");
+    expect(racedSubscribe).toHaveBeenCalledTimes(2);
+    expect(racedPost).toHaveBeenCalledWith(
+      {
+        endpoint: "https://web.push.apple.com/raced-fresh",
+        keys: { p256dh: "BTestKey", auth: "TestAuth" },
+      },
+      undefined,
+    );
+
+    // Stalled postSubscribe + stalled rollback sub.unsubscribe() both time out and release withPushLock.
+    const stalledUnsub = vi.fn(() => new Promise<boolean>(() => {}));
+    const stalledSub = makeFakeSub({
+      endpoint: "https://web.push.apple.com/stalled-save",
+      unsubscribe: stalledUnsub,
+    });
+    let stalledActive: BrowserPushSubscriptionLike | null = null;
+    const stalledSaveRes = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "granted",
+      vapidPublicKey: "BAECAwQ",
+      timeoutMs: 25,
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: vi.fn(async () => stalledActive),
+          subscribe: vi.fn(async () => {
+            stalledActive = stalledSub;
+            return stalledSub;
+          }),
+        },
+      },
+      postSubscribe: () => new Promise(() => {}),
+    });
+    expect(stalledSaveRes.ok).toBe(false);
+    expect(stalledSaveRes.error).toContain("Could not save push subscription");
+    expect(stalledUnsub).toHaveBeenCalledTimes(1);
+    // Lock must now be free for immediate cleanup.
+    expect(
+      await cleanupForeignDevicePushSubscription({
+        getRegistration: async () => null,
+      }),
+    ).toBe("absent");
+
+    // Non-fast-path stale session checked on lock entry skips pushManager inspection entirely.
+    const staleEntryGetSub = vi.fn(async () => null);
+    const staleEntryRes = await subscribeToPush({
+      isSupported: () => true,
+      getPermission: () => "granted",
+      vapidPublicKey: "BAECAwQ",
+      activeRegistration: {
+        active: {} as ServiceWorker,
+        pushManager: {
+          getSubscription: staleEntryGetSub,
+          subscribe: vi.fn(),
+        },
+      },
+      isStale: () => true,
+    });
+    expect(staleEntryRes.ok).toBe(false);
+    expect(staleEntryGetSub).not.toHaveBeenCalled();
 
     // Reports blocked permission if user declines the native prompt inside subscribe().
     let perm: NotificationPermission = "default";
@@ -702,6 +920,8 @@ describe("push helpers", () => {
     // Stale session after postSubscribe tears down the newly created local sub.
     let becameStale = false;
     const lateStaleUnsub = vi.fn(async () => true);
+    const lateStaleSub = makeFakeSub({ unsubscribe: lateStaleUnsub });
+    let lateStaleActive: BrowserPushSubscriptionLike | null = null;
     const staleAfterSave = await subscribeToPush({
       isSupported: () => true,
       getPermission: () => "default",
@@ -709,8 +929,11 @@ describe("push helpers", () => {
       activeRegistration: {
         active: {} as ServiceWorker,
         pushManager: {
-          getSubscription: vi.fn(async () => null),
-          subscribe: vi.fn(async () => makeFakeSub({ unsubscribe: lateStaleUnsub })),
+          getSubscription: vi.fn(async () => lateStaleActive),
+          subscribe: vi.fn(async () => {
+            lateStaleActive = lateStaleSub;
+            return lateStaleSub;
+          }),
         },
       },
       isStale: () => becameStale,
@@ -758,6 +981,11 @@ describe("push helpers", () => {
     // Account switch where the newly active user does NOT own the endpoint still unsubscribes it.
     let switchedAfterSave = false;
     const unclaimedUnsub = vi.fn(async () => true);
+    const unclaimedSub = makeFakeSub({
+      endpoint: "https://web.push.apple.com/unclaimed",
+      unsubscribe: unclaimedUnsub,
+    });
+    let unclaimedActive: BrowserPushSubscriptionLike | null = null;
     const unclaimedSwitch = await subscribeToPush({
       isSupported: () => true,
       getPermission: () => "default",
@@ -765,13 +993,11 @@ describe("push helpers", () => {
       activeRegistration: {
         active: {} as ServiceWorker,
         pushManager: {
-          getSubscription: vi.fn(async () => null),
-          subscribe: vi.fn(async () =>
-            makeFakeSub({
-              endpoint: "https://web.push.apple.com/unclaimed",
-              unsubscribe: unclaimedUnsub,
-            }),
-          ),
+          getSubscription: vi.fn(async () => unclaimedActive),
+          subscribe: vi.fn(async () => {
+            unclaimedActive = unclaimedSub;
+            return unclaimedSub;
+          }),
         },
       },
       isStale: () => switchedAfterSave,

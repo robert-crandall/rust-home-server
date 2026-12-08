@@ -1830,12 +1830,13 @@ describe("Home App SPA foundation", () => {
     });
   });
 
-  it("removes server push subscription before logout, unsubscribes locally before SSO redirect, and cleans up on 401", async () => {
+  it("atomically revokes push during logout, guards user mismatch, unsubscribes locally before SSO redirect, and cleans up on 401", async () => {
     const events: string[] = [];
-    let failLogout = false;
+    let failLogout: false | "500" | "mismatch" = false;
     let rejectLocalUnsub = false;
     let failSubsList = false;
     let failNextGetSub = false;
+    let holdNextGetSub: (() => void) | null = null;
     const localSub = {
       endpoint: "https://push.example.com/sub/auth-test",
       options: { applicationServerKey: null },
@@ -1895,9 +1896,22 @@ describe("Home App SPA foundation", () => {
           return new Response(null, { status: 204 });
         }
         if (url.pathname === "/api/auth/logout" && req.method === "POST") {
-          events.push("POST /api/auth/logout");
-          if (failLogout) {
+          const text = await req.text();
+          const parsed = text ? (JSON.parse(text) as { pushEndpoint?: string }) : {};
+          events.push(
+            `POST /api/auth/logout:${req.headers.get("X-Expected-User-Id") ?? ""}:${parsed.pushEndpoint ?? ""}`,
+          );
+          if (failLogout === "500") {
             return jsonResponse({ error: "logout failed" }, 500);
+          }
+          if (failLogout === "mismatch") {
+            return new Response(JSON.stringify({ error: "active session mismatch" }), {
+              status: 409,
+              headers: {
+                "content-type": "application/json",
+                "x-user-mismatch": "1",
+              },
+            });
           }
           return jsonResponse({ logoutUrl });
         }
@@ -1916,6 +1930,14 @@ describe("Home App SPA foundation", () => {
           getRegistration: vi.fn(async () => ({
             pushManager: {
               getSubscription: vi.fn(async () => {
+                if (holdNextGetSub && authRef?.loggingOut()) {
+                  const release = holdNextGetSub;
+                  holdNextGetSub = null;
+                  await new Promise<void>((resolve) => {
+                    release();
+                    setTimeout(resolve, 25);
+                  });
+                }
                 if (failNextGetSub) {
                   failNextGetSub = false;
                   throw new Error("transient SW lookup failure");
@@ -1952,30 +1974,88 @@ describe("Home App SPA foundation", () => {
         expect(host.querySelector('[data-user="user-push-1"]')).not.toBeNull();
       });
 
-      // 1. Failed logout restores the server subscription with X-Expected-User-Id and skips local unsubscribe.
-      failLogout = true;
+      // 1. Failed logout leaves push untouched on the server (no separate unsubscribe or restore) and skips local unsubscribe.
+      failLogout = "500";
       const failedRes = await authRef!.logout();
       expect(failedRes.error).toBe("logout failed");
-      await waitFor(() => {
-        expect(events).toContain("POST /api/push/subscribe:user-push-1");
-      });
-      expect(events).not.toContain("local.unsubscribe");
+      expect(events).toEqual([
+        `POST /api/auth/logout:user-push-1:${localSub.endpoint}`,
+      ]);
 
-      // 2. Successful SSO logout removes server row first, runs local unsubscribe (even if it rejects),
-      //    and STILL completes clearing local auth and redirecting to /oauth2/sign_out.
+      // 1b. 409 x-user-mismatch aborts without clearing local state or calling local.unsubscribe, and reconciles bootstrap.
+      events.length = 0;
+      failLogout = "mismatch";
+      currentUser = {
+        id: "user-push-2",
+        email: "push2@example.com",
+        name: "Push User 2",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      const mismatchRes = await authRef!.logout();
+      expect(mismatchRes.error).toBe("active session mismatch");
+      expect(events).not.toContain("local.unsubscribe");
+      await waitFor(() => {
+        expect(host.querySelector('[data-user="user-push-2"]')).not.toBeNull();
+      });
+
+      // Restore user-push-1 for remaining checks.
+      currentUser = {
+        id: "user-push-1",
+        email: "push@example.com",
+        name: "Push User",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      await authRef!.revalidate();
+      await waitFor(() => {
+        expect(host.querySelector('[data-user="user-push-1"]')).not.toBeNull();
+      });
+
+      // 2. Successful SSO logout sends one atomic POST /api/auth/logout with pushEndpoint + X-Expected-User-Id,
+      //    runs local unsubscribe (even if it rejects), and STILL completes clearing auth and redirecting.
       events.length = 0;
       failLogout = false;
       rejectLocalUnsub = true;
       logoutUrl = "/oauth2/sign_out";
       const okRes = await authRef!.logout();
       expect(okRes.error).toBeUndefined();
-      expect(events[0]).toBe("POST /api/push/unsubscribe");
-      expect(events[1]).toBe("POST /api/auth/logout");
-      expect(events[2]).toBe("local.unsubscribe");
-      expect(events[3]).toContain("redirect:/oauth2/sign_out");
+      expect(events[0]).toBe(
+        `POST /api/auth/logout:user-push-1:${localSub.endpoint}`,
+      );
+      expect(events[1]).toBe("local.unsubscribe");
+      expect(events[2]).toContain("redirect:/oauth2/sign_out");
       await waitFor(() => {
         expect(host.querySelector('[data-user="none"]')).not.toBeNull();
       });
+
+      // 2b. Mid-logout 401 during capture must NOT falsely abort logout (SSO redirect still runs).
+      events.length = 0;
+      rejectLocalUnsub = false;
+      currentUser = {
+        id: "user-push-1",
+        email: "push@example.com",
+        name: "Push User",
+        timezone: "UTC",
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      };
+      await authRef!.revalidate();
+      await waitFor(() => {
+        expect(host.querySelector('[data-user="user-push-1"]')).not.toBeNull();
+      });
+      holdNextGetSub = () => {
+        authRef!.markUnauthorized();
+      };
+      logoutUrl = "/oauth2/sign_out";
+      const mid401Res = await authRef!.logout();
+      expect(mid401Res.error).toBeUndefined();
+      expect(events).toContain(
+        `POST /api/auth/logout:user-push-1:${localSub.endpoint}`,
+      );
+      expect(events.some((e) => e.startsWith("redirect:/oauth2/sign_out"))).toBe(true);
 
       // 3. Re-sign in and trigger 401 -> locally unsubscribes WITHOUT calling POST /api/push/unsubscribe.
       events.length = 0;
@@ -2033,13 +2113,13 @@ describe("Home App SPA foundation", () => {
       });
       expect(events).not.toContain("POST /api/push/unsubscribe");
 
-      // 5. Failed pre-logout capture still retries local unsubscribe before SSO redirect.
+      // 5. Failed pre-logout capture still sends logout without pushEndpoint and retries local unsubscribe before SSO redirect.
       events.length = 0;
       failNextGetSub = true;
       logoutUrl = "/oauth2/sign_out";
       const retryLogoutRes = await authRef!.logout();
       expect(retryLogoutRes.error).toBeUndefined();
-      expect(events[0]).toBe("POST /api/auth/logout");
+      expect(events[0]).toBe("POST /api/auth/logout:user-push-2:");
       expect(events[1]).toBe("local.unsubscribe");
       expect(events[2]).toContain("redirect:/oauth2/sign_out");
 
@@ -2598,6 +2678,376 @@ describe("Home App SPA foundation", () => {
       } else {
         delete (window as unknown as Record<string, unknown>).Notification;
       }
+    }
+  });
+
+  it("serializes auth mutations under Web Locks/fallback, bounds stalled login, and distinguishes same-user revalidation from replacement login during logout", async () => {
+    const userA = {
+      id: "00000000-0000-0000-0000-000000000041",
+      email: "lock-a@example.com",
+      name: "Lock A",
+      timezone: "UTC",
+      createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
+    };
+    const userB = {
+      id: "00000000-0000-0000-0000-000000000042",
+      email: "lock-b@example.com",
+      name: "Lock B",
+      timezone: "UTC",
+      createdAt: "2026-04-20T00:00:00Z",
+      updatedAt: "2026-04-20T00:00:00.000000Z",
+    };
+
+    const originalLocks = Object.getOwnPropertyDescriptor(navigator, "locks");
+    const originalLocation = window.location;
+    const assignMock = vi.fn();
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: {
+        ...originalLocation,
+        origin: originalLocation.origin,
+        assign: assignMock,
+      },
+    });
+
+    const events: string[] = [];
+    let holdLogin = false;
+    let resolveLogin: ((res: Response) => void) | null = null;
+    let stallLogin = false;
+    let logoutUrlToReturn: string | null = null;
+    const baseFetch = globalThis.fetch;
+
+    const { createAuthStore } = await import("./lib/auth.svelte");
+
+    try {
+      // 1. Web Locks serialization: overlapping login and logout execute sequentially and release on failure.
+      let lockActive = false;
+      let lockOverlap = false;
+      let webLockCalls = 0;
+      let lockQueue = Promise.resolve();
+      Object.defineProperty(navigator, "locks", {
+        configurable: true,
+        value: {
+          request: async <R,>(
+            _name: string,
+            optionsOrCb: unknown,
+            maybeCb?: () => Promise<R>,
+          ): Promise<R> => {
+            webLockCalls += 1;
+            const cb = (
+              typeof optionsOrCb === "function" ? optionsOrCb : maybeCb
+            ) as () => Promise<R>;
+            const prev = lockQueue;
+            let release!: () => void;
+            lockQueue = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            await prev;
+            if (lockActive) lockOverlap = true;
+            lockActive = true;
+            try {
+              return await cb();
+            } finally {
+              lockActive = false;
+              release();
+            }
+          },
+        },
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+          if (url.endsWith("/api/auth/login") && method === "POST") {
+            events.push("login:start");
+            if (stallLogin) {
+              return new Promise<Response>(() => {});
+            }
+            if (holdLogin) {
+              const res = await new Promise<Response>((resolve) => {
+                resolveLogin = resolve;
+              });
+              events.push("login:end");
+              return res;
+            }
+            events.push("login:end");
+            return jsonResponse(userA);
+          }
+          if (url.endsWith("/api/auth/logout") && method === "POST") {
+            events.push("logout:start");
+            const res = jsonResponse({ logoutUrl: logoutUrlToReturn });
+            events.push("logout:end");
+            return res;
+          }
+          return baseFetch(input, init);
+        }),
+      );
+
+      const store = createAuthStore({ mutationTimeoutMs: 500 });
+      const stop = store.start();
+      const tab2Store = createAuthStore({ mutationTimeoutMs: 500 });
+      const stopTab2 = tab2Store.start();
+      await waitFor(() => expect(store.ready()).toBe(true));
+      await waitFor(() => expect(tab2Store.ready()).toBe(true));
+
+      holdLogin = true;
+      const loginP = store.login({ email: userA.email, password: "password123" });
+      await waitFor(() => expect(resolveLogin).not.toBeNull());
+      // Second tab initiates logout while Tab 1 holds the shared Web Lock for login.
+      const logoutP = tab2Store.logout();
+      await new Promise((r) => setTimeout(r, 10));
+      // Logout must still be queued behind login under Web Locks.
+      expect(events).toEqual(["login:start"]);
+      resolveLogin!(jsonResponse(userA));
+      await Promise.all([loginP, logoutP]);
+      expect(events).toEqual(["login:start", "login:end", "logout:start", "logout:end"]);
+      expect(lockOverlap).toBe(false);
+      expect(webLockCalls).toBeGreaterThanOrEqual(2);
+      stopTab2();
+
+      // 2. Fallback chain (no navigator.locks): stalled login times out and releases lock for subsequent logout.
+      delete (navigator as unknown as Record<string, unknown>).locks;
+      const timeoutStore = createAuthStore({ mutationTimeoutMs: 40 });
+      const stopTimeout = timeoutStore.start();
+      await waitFor(() => expect(timeoutStore.ready()).toBe(true));
+      holdLogin = false;
+      stallLogin = true;
+      const stalledRes = await timeoutStore.login({
+        email: userA.email,
+        password: "password123",
+      });
+      expect(stalledRes.error).toContain("Could not reach the server");
+      stallLogin = false;
+      const afterStallLogout = await timeoutStore.logout();
+      expect(afterStallLogout).toEqual({});
+      stopTimeout();
+
+      // 3. Mid-logout 401 followed by same-user edge-auth revalidation must NOT abort logout or skip SSO redirect.
+      currentUser = userA;
+      await store.revalidate();
+      expect(store.user()?.id).toBe(userA.id);
+
+      let resolveSsoLogout: ((res: Response) => void) | null = null;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+          if (url.endsWith("/api/auth/logout") && method === "POST") {
+            return new Promise<Response>((resolve) => {
+              resolveSsoLogout = resolve;
+            });
+          }
+          if (url.endsWith("/api/auth/me")) {
+            return jsonResponse(userA);
+          }
+          return baseFetch(input, init);
+        }),
+      );
+
+      const ssoLogoutP = store.logout();
+      await waitFor(() => expect(resolveSsoLogout).not.toBeNull());
+      // Transient 401 clears currentUser mid-logout, then edge-auth revalidate restores userA.
+      store.markUnauthorized();
+      expect(store.user()).toBeNull();
+      await store.revalidate();
+      expect(store.user()?.id).toBe(userA.id);
+
+      resolveSsoLogout!(jsonResponse({ logoutUrl: "/oauth2/sign_out" }));
+      await ssoLogoutP;
+      expect(store.user()).toBeNull();
+      expect(assignMock).toHaveBeenCalledTimes(1);
+      expect(assignMock.mock.calls[0]?.[0]).toContain("/oauth2/sign_out");
+
+      // 4. Different-user switch arriving while logout is in flight MUST abort post-success teardown and SSO redirect.
+      assignMock.mockClear();
+      currentUser = userA;
+      await store.revalidate();
+      expect(store.user()?.id).toBe(userA.id);
+
+      let resolveSwitchLogout: ((res: Response) => void) | null = null;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+          if (url.endsWith("/api/auth/logout") && method === "POST") {
+            return new Promise<Response>((resolve) => {
+              resolveSwitchLogout = resolve;
+            });
+          }
+          if (url.endsWith("/api/auth/me")) {
+            return jsonResponse(userB);
+          }
+          return baseFetch(input, init);
+        }),
+      );
+
+      const switchedLogoutP = store.logout();
+      await waitFor(() => expect(resolveSwitchLogout).not.toBeNull());
+      // Account switches to userB while userA's logout POST is in flight.
+      await store.revalidate();
+      expect(store.user()?.id).toBe(userB.id);
+
+      resolveSwitchLogout!(jsonResponse({ logoutUrl: "/oauth2/sign_out" }));
+      await switchedLogoutP;
+      expect(store.user()?.id).toBe(userB.id);
+      expect(assignMock).not.toHaveBeenCalled();
+
+      // 5. Idempotent logout retries once on transport drop so explicit sign-out still completes local teardown.
+      let retryLogoutAttempts = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+          if (url.endsWith("/api/auth/logout") && method === "POST") {
+            retryLogoutAttempts += 1;
+            if (retryLogoutAttempts === 1) {
+              throw new TypeError("network drop after server commit");
+            }
+            return jsonResponse({ logoutUrl: null });
+          }
+          if (url.endsWith("/api/app")) {
+            return jsonResponse({
+              registrationOpen: false,
+              cloudflareAccessEnabled: false,
+              forwardAuthEnabled: false,
+              uploadsEnabled: false,
+            });
+          }
+          return baseFetch(input, init);
+        }),
+      );
+      const retryRes = await store.logout();
+      expect(retryRes.error).toBeUndefined();
+      expect(retryLogoutAttempts).toBe(2);
+      expect(store.user()).toBeNull();
+
+      // 6. deleteUserOfflineDatabase resolves within timeout when IndexedDB deleteDatabase never fires events.
+      const { deleteUserOfflineDatabase } = await import("./lib/offline/storage");
+      const origIdb = globalThis.indexedDB;
+      Object.defineProperty(globalThis, "indexedDB", {
+        configurable: true,
+        value: {
+          deleteDatabase: () => ({}),
+        },
+      });
+      try {
+        await deleteUserOfflineDatabase("stalled-user", 20);
+      } finally {
+        Object.defineProperty(globalThis, "indexedDB", {
+          configurable: true,
+          value: origIdb,
+        });
+      }
+
+      // 7. Same-user bootstrap refresh during awaited confirmed-logout teardown
+      //    (e.g. edge-auth /api/auth/me before SSO redirect) must NOT restore
+      //    the signing-out snapshot or skip logoutUrl; a different user MUST
+      //    still abort teardown and skip logoutUrl.
+      assignMock.mockClear();
+      let meUserDuringTeardown: User = userA;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+          if (url.endsWith("/api/auth/logout") && method === "POST") {
+            return jsonResponse({ logoutUrl: "/oauth2/sign_out" });
+          }
+          if (url.endsWith("/api/auth/me")) {
+            return jsonResponse(meUserDuringTeardown);
+          }
+          return baseFetch(input, init);
+        }),
+      );
+      await store.revalidate();
+      expect(store.user()?.id).toBe(userA.id);
+
+      let finishIdbDelete: (() => void) | null = null;
+      Object.defineProperty(globalThis, "indexedDB", {
+        configurable: true,
+        value: {
+          deleteDatabase: () => {
+            const req: { onsuccess?: () => void } = {};
+            finishIdbDelete = () => req.onsuccess?.();
+            return req;
+          },
+        },
+      });
+      try {
+        // 7a: Same-user refresh during teardown does not restore userA or skip redirect.
+        const sameUserTeardownP = store.logout();
+        await waitFor(() => expect(finishIdbDelete).not.toBeNull());
+        expect(localStorage.getItem("home-app:auth:v1")).toBeNull();
+        await store.revalidate();
+        expect(store.user()).toBeNull();
+        expect(localStorage.getItem("home-app:auth:v1")).toBeNull();
+        finishIdbDelete!();
+        finishIdbDelete = null;
+        await sameUserTeardownP;
+        expect(assignMock).toHaveBeenCalledTimes(1);
+        expect(assignMock.mock.calls[0]?.[0]).toContain("/oauth2/sign_out");
+
+        // 7b: Replacement userB arriving during teardown DOES abort teardown & redirect.
+        assignMock.mockClear();
+        meUserDuringTeardown = userA;
+        await store.revalidate();
+        expect(store.user()?.id).toBe(userA.id);
+        const diffUserTeardownP = store.logout();
+        await waitFor(() => expect(finishIdbDelete).not.toBeNull());
+        meUserDuringTeardown = userB;
+        await store.revalidate();
+        expect(store.user()?.id).toBe(userB.id);
+        finishIdbDelete!();
+        finishIdbDelete = null;
+        await diffUserTeardownP;
+        expect(store.user()?.id).toBe(userB.id);
+        expect(assignMock).not.toHaveBeenCalled();
+
+        // 7c: Cross-tab snapshot switch to userB during teardown aborts redirect even without in-tab revalidate.
+        assignMock.mockClear();
+        meUserDuringTeardown = userA;
+        await store.revalidate();
+        expect(store.user()?.id).toBe(userA.id);
+        const crossTabTeardownP = store.logout();
+        await waitFor(() => expect(finishIdbDelete).not.toBeNull());
+        localStorage.setItem(
+          "home-app:auth:v1",
+          JSON.stringify({
+            user: userB,
+            registrationOpen: false,
+            cloudflareAccessEnabled: false,
+            forwardAuthEnabled: true,
+            uploadsEnabled: false,
+          }),
+        );
+        finishIdbDelete!();
+        finishIdbDelete = null;
+        await crossTabTeardownP;
+        expect(assignMock).not.toHaveBeenCalled();
+      } finally {
+        Object.defineProperty(globalThis, "indexedDB", {
+          configurable: true,
+          value: origIdb,
+        });
+      }
+
+      stop();
+    } finally {
+      if (originalLocks) {
+        Object.defineProperty(navigator, "locks", originalLocks);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).locks;
+      }
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
     }
   });
 });

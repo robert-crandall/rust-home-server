@@ -112,6 +112,20 @@ pub struct RenewedCookieSlot(Arc<Mutex<Option<HeaderValue>>>);
 #[derive(Debug, Clone)]
 pub struct SessionUser(pub User);
 
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct SessionUserWithToken {
+    pub(crate) user: User,
+    pub(crate) session_token_hash: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EdgeLogoutIdentity {
+    NotEdgeMode,
+    Resolved(Uuid),
+    Unresolved,
+}
+
 #[derive(Debug, Clone)]
 pub struct AuthenticatedUser(pub User);
 
@@ -575,11 +589,7 @@ async fn authenticate_forward_auth(
     find_or_provision_edge_user(state, &email).await
 }
 
-async fn authenticate_cf_access(
-    state: &AppState,
-    cf: &CfAccessAuth,
-    token: &str,
-) -> Result<User, ApiError> {
+async fn verify_cf_access_email(cf: &CfAccessAuth, token: &str) -> Result<String, ApiError> {
     let header = jsonwebtoken::decode_header(token)
         .map_err(|_| ApiError::unauthorized("invalid Cloudflare Access token"))?;
     if header.alg != Algorithm::RS256 {
@@ -596,9 +606,63 @@ async fn authenticate_cf_access(
         .jwks
         .get_for_kid(&cf.http, &cf.config.team_domain, kid)
         .await?;
-    let email = verify_cf_access_jwt(token, &jwks, &cf.config.team_domain, &cf.config.aud)?;
+    verify_cf_access_jwt(token, &jwks, &cf.config.team_domain, &cf.config.aud)
+}
 
+async fn authenticate_cf_access(
+    state: &AppState,
+    cf: &CfAccessAuth,
+    token: &str,
+) -> Result<User, ApiError> {
+    let email = verify_cf_access_email(cf, token).await?;
     find_or_provision_edge_user(state, &email).await
+}
+
+async fn find_existing_user_id_by_email(
+    pool: &PgPool,
+    email: &str,
+) -> Result<Option<Uuid>, ApiError> {
+    sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = $1")
+        .bind(email)
+        .fetch_optional(pool)
+        .await
+        .map_err(|err| {
+            tracing::error!(?err, "failed to look up external auth user during logout");
+            ApiError::internal("failed to sign out")
+        })
+}
+
+/// Resolves an already-provisioned edge-auth user for logout without creating
+/// new user rows or failing logout when edge credentials are missing/expired.
+/// Database lookup failures propagate as `500` so logout never silently skips
+/// `X-Expected-User-Id` checks or `pushEndpoint` revocation during a DB outage.
+pub(crate) async fn resolve_edge_logout_identity(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<EdgeLogoutIdentity, ApiError> {
+    if let Some(fa) = &state.forward_auth {
+        let Ok(email) = fa.verify_headers(headers) else {
+            return Ok(EdgeLogoutIdentity::Unresolved);
+        };
+        return match find_existing_user_id_by_email(&state.pool, &email).await? {
+            Some(id) => Ok(EdgeLogoutIdentity::Resolved(id)),
+            None => Ok(EdgeLogoutIdentity::Unresolved),
+        };
+    }
+    if let Some(cf) = &state.cf_access
+        && let Some(token) = extract_cf_access_jwt(headers)
+    {
+        let email = match verify_cf_access_email(cf, &token).await {
+            Ok(email) => email,
+            Err(err) if err.status.is_server_error() => return Err(err),
+            Err(_) => return Ok(EdgeLogoutIdentity::Unresolved),
+        };
+        return match find_existing_user_id_by_email(&state.pool, &email).await? {
+            Some(id) => Ok(EdgeLogoutIdentity::Resolved(id)),
+            None => Ok(EdgeLogoutIdentity::Unresolved),
+        };
+    }
+    Ok(EdgeLogoutIdentity::NotEdgeMode)
 }
 
 pub async fn create_session(pool: &PgPool, user_id: Uuid) -> Result<String, ApiError> {
@@ -690,7 +754,7 @@ struct SessionLookupRow {
 async fn authenticate_session_cookie(
     state: &AppState,
     parts: &mut Parts,
-) -> Result<User, ApiError> {
+) -> Result<(User, Vec<u8>), ApiError> {
     let cookie_name = state.meta.session_cookie.as_ref();
     let Some(raw_token) = extract_session_cookie(&parts.headers, cookie_name) else {
         return Err(ApiError::unauthorized("authentication required"));
@@ -734,15 +798,18 @@ async fn authenticate_session_cookie(
         }
     }
 
-    Ok(User {
-        id: row.id,
-        email: row.email,
-        name: row.name,
-        timezone: row.timezone,
-        avatar_url: None,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
-    })
+    Ok((
+        User {
+            id: row.id,
+            email: row.email,
+            name: row.name,
+            timezone: row.timezone,
+            avatar_url: None,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        },
+        token_hash,
+    ))
 }
 
 #[derive(FromRow)]
@@ -825,19 +892,31 @@ async fn authenticate_bearer_token(
     })
 }
 
-async fn authenticate_browser_user(state: &AppState, parts: &mut Parts) -> Result<User, ApiError> {
-    let user = if let Some(fa) = &state.forward_auth {
-        authenticate_forward_auth(state, fa, &parts.headers).await?
+async fn authenticate_browser_user_with_token(
+    state: &AppState,
+    parts: &mut Parts,
+) -> Result<(User, Option<Vec<u8>>), ApiError> {
+    let (user, session_token_hash) = if let Some(fa) = &state.forward_auth {
+        (
+            authenticate_forward_auth(state, fa, &parts.headers).await?,
+            None,
+        )
     } else if let Some(cf) = &state.cf_access
         && let Some(token) = extract_cf_access_jwt(&parts.headers)
     {
-        authenticate_cf_access(state, cf, &token).await?
+        (authenticate_cf_access(state, cf, &token).await?, None)
     } else if !state.local_auth_enabled() {
         return Err(ApiError::unauthorized("authentication required"));
     } else {
-        authenticate_session_cookie(state, parts).await?
+        let (user, token_hash) = authenticate_session_cookie(state, parts).await?;
+        (user, Some(token_hash))
     };
-    Ok(state.hydrate_user(user).await)
+    Ok((state.hydrate_user(user).await, session_token_hash))
+}
+
+async fn authenticate_browser_user(state: &AppState, parts: &mut Parts) -> Result<User, ApiError> {
+    let (user, _) = authenticate_browser_user_with_token(state, parts).await?;
+    Ok(user)
 }
 
 impl<S> FromRequestParts<S> for SessionUser
@@ -856,6 +935,29 @@ where
         let app_state = AppState::from_ref(state);
         let user = authenticate_browser_user(&app_state, parts).await?;
         Ok(SessionUser(user))
+    }
+}
+
+impl<S> FromRequestParts<S> for SessionUserWithToken
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        if parts.headers.contains_key(AUTHORIZATION) {
+            return Err(ApiError::forbidden(
+                "this endpoint requires a browser session",
+            ));
+        }
+        let app_state = AppState::from_ref(state);
+        let (user, session_token_hash) =
+            authenticate_browser_user_with_token(&app_state, parts).await?;
+        Ok(SessionUserWithToken {
+            user,
+            session_token_hash,
+        })
     }
 }
 

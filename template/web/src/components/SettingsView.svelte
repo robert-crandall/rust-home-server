@@ -212,11 +212,19 @@
 
   async function handleDisablePush() {
     if (pushBusy || auth.loggingOut() || !offline.online()) return;
+    const initiatingUserId = user.id;
+    const initiatingSessionEpoch = auth.sessionEpoch();
     ++pushLoadSeq;
     pushBusy = true;
     pushError = null;
     try {
-      const result = await unsubscribeFromPush();
+      const result = await unsubscribeFromPush({
+        expectedUserId: initiatingUserId,
+        isStale: () =>
+          auth.loggingOut() ||
+          auth.sessionEpoch() !== initiatingSessionEpoch ||
+          auth.user()?.id !== initiatingUserId,
+      });
       if (!mounted) return;
       if (!result.ok) {
         pushError = result.error ?? "Could not disable notifications.";
