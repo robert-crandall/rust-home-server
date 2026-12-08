@@ -4027,6 +4027,28 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
         .await
         .unwrap();
     let cf_own_hash = rust_home_server::auth::sha256_bytes(&cf_own_cookie);
+    // Also enroll a cookie-bound push subscription under cf_own_cookie so we verify
+    // resolved edge-auth logout revokes uncaptured session-bound rows atomically.
+    let ep_cf_cookie_bound = "https://push.example.com/atomic/cf-cookie-bound";
+    assert_eq!(
+        bare.post(format!("{cf_url}/api/push/subscribe"))
+            .header(
+                reqwest::header::COOKIE,
+                format!(
+                    "{}={cf_own_cookie}",
+                    rust_home_server::AppMeta::DEFAULT.session_cookie
+                ),
+            )
+            .json(&json!({
+                "endpoint": ep_cf_cookie_bound,
+                "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
     let cf_ok = bare
         .post(format!("{cf_url}/api/auth/logout"))
         .header("Cf-Access-Jwt-Assertion", &cf_jwt_a)
@@ -4054,6 +4076,106 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
             .await
             .unwrap();
     assert_eq!(own_deleted, 0);
+    let cf_cookie_bound_left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint = $1")
+            .bind(ep_cf_cookie_bound)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        cf_cookie_bound_left, 0,
+        "resolved edge logout must revoke cookie-enrolled push subscriptions bound to the deleted local session"
+    );
+    // Unresolved edge logout (invalid CF JWT + valid local session cookie) deletes the
+    // local session and revokes its own token-bound push subscription without trusting
+    // arbitrary explicit pushEndpoint hints (even for another session of the same user).
+    let cf_unres_cookie = rust_home_server::auth::create_session(&tdb.pool, user_a_uuid)
+        .await
+        .unwrap();
+    let cf_unres_other_cookie = rust_home_server::auth::create_session(&tdb.pool, user_a_uuid)
+        .await
+        .unwrap();
+    let ep_cf_unres_bound = "https://push.example.com/atomic/cf-unresolved-bound";
+    let ep_cf_unres_explicit = "https://push.example.com/atomic/cf-unresolved-explicit";
+    for (cookie, ep) in [
+        (&cf_unres_cookie, ep_cf_unres_bound),
+        (&cf_unres_other_cookie, ep_cf_unres_explicit),
+    ] {
+        assert_eq!(
+            bare.post(format!("{cf_url}/api/push/subscribe"))
+                .header(
+                    reqwest::header::COOKIE,
+                    format!(
+                        "{}={cookie}",
+                        rust_home_server::AppMeta::DEFAULT.session_cookie
+                    ),
+                )
+                .json(&json!({
+                    "endpoint": ep,
+                    "keys": { "p256dh": valid_p256dh, "auth": valid_auth }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    let cf_unres_logout = bare
+        .post(format!("{cf_url}/api/auth/logout"))
+        .header("Cf-Access-Jwt-Assertion", "not-a-valid-jwt")
+        .header(
+            reqwest::header::COOKIE,
+            format!(
+                "{}={cf_unres_cookie}",
+                rust_home_server::AppMeta::DEFAULT.session_cookie
+            ),
+        )
+        .json(&json!({ "pushEndpoint": ep_cf_unres_explicit }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cf_unres_logout.status(), StatusCode::OK);
+    let unres_bound_left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint = $1")
+            .bind(ep_cf_unres_bound)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        unres_bound_left, 0,
+        "unresolved edge logout must revoke token-bound push subscriptions of the deleted local session"
+    );
+    let unres_bound_tombstone: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_endpoint_revocations WHERE endpoint = $1")
+            .bind(ep_cf_unres_bound)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        unres_bound_tombstone, 1,
+        "unresolved edge logout must record a revocation tombstone for the deleted session's push endpoint"
+    );
+    let unres_explicit_left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions WHERE endpoint = $1")
+            .bind(ep_cf_unres_explicit)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        unres_explicit_left, 1,
+        "unresolved edge logout must ignore explicit pushEndpoint hints even for the same user"
+    );
+    let unres_explicit_tombstone: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM push_endpoint_revocations WHERE endpoint = $1")
+            .bind(ep_cf_unres_explicit)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        unres_explicit_tombstone, 0,
+        "unresolved edge logout must not tombstone an ignored explicit pushEndpoint hint"
+    );
     let cf_ok_body: Value = cf_ok.json().await.unwrap();
     assert_eq!(cf_ok_body["logoutUrl"], "/cdn-cgi/access/logout");
     assert_eq!(

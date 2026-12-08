@@ -682,6 +682,30 @@ async fn lock_and_delete_logout_session_tx(
     Ok(LogoutSessionOutcome::Deleted(row))
 }
 
+async fn load_session_push_endpoints_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    token_hash: &[u8],
+) -> Result<Vec<(String, String)>, ApiError> {
+    let eps: Vec<String> = sqlx::query_scalar(
+        "SELECT endpoint
+         FROM push_subscriptions
+         WHERE user_id = $1 AND session_token_hash = $2",
+    )
+    .bind(user_id)
+    .bind(token_hash)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| {
+        tracing::error!(?err, "failed to load session push subscriptions on logout");
+        ApiError::internal("failed to sign out")
+    })?;
+    Ok(eps
+        .into_iter()
+        .map(|ep| normalize_cleanup_endpoint(&ep).unwrap_or_else(|_| (ep.clone(), ep)))
+        .collect())
+}
+
 #[utoipa::path(
     post,
     path = "/api/auth/logout",
@@ -769,7 +793,12 @@ async fn logout(
                                 tracing::error!(?err, "failed to delete session on edge logout");
                                 ApiError::internal("failed to sign out")
                             })?;
-                    if deleted.rows_affected() == 0 {
+                    if deleted.rows_affected() > 0 {
+                        // Revoke any push subscriptions bound to this deleted local session
+                        // (e.g. cookie-enrolled subscriptions when CF Access + local auth coexist).
+                        session_endpoints =
+                            load_session_push_endpoints_tx(&mut tx, uid, hash).await?;
+                    } else {
                         let foreign_active: bool = sqlx::query_scalar(
                             "SELECT EXISTS(
                                 SELECT 1 FROM sessions
@@ -794,15 +823,24 @@ async fn logout(
                 Some(uid)
             }
             EdgeLogoutIdentity::Unresolved => {
-                if let Some(ref hash) = token_hash
-                    && matches!(
-                        lock_and_delete_logout_session_tx(&mut tx, hash, expected_user_id).await?,
-                        LogoutSessionOutcome::Mismatch
-                    )
-                {
-                    return Ok(user_mismatch_response());
+                // Unresolved edge logout never trusts explicit pushEndpoint hints, and only
+                // revokes token-bound push rows of a deleted local session when local auth is
+                // enabled (never falling back to local cookies on forward-auth-only servers).
+                explicit_endpoints.clear();
+                if let Some(ref hash) = token_hash {
+                    match lock_and_delete_logout_session_tx(&mut tx, hash, expected_user_id).await?
+                    {
+                        LogoutSessionOutcome::Mismatch => return Ok(user_mismatch_response()),
+                        LogoutSessionOutcome::Deleted(row) if state.local_auth_enabled() => {
+                            session_endpoints =
+                                load_session_push_endpoints_tx(&mut tx, row.user_id, hash).await?;
+                            Some(row.user_id)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
                 }
-                None
             }
             EdgeLogoutIdentity::NotEdgeMode => {
                 if let Some(ref hash) = token_hash {
@@ -810,36 +848,13 @@ async fn logout(
                     {
                         LogoutSessionOutcome::Mismatch => return Ok(user_mismatch_response()),
                         LogoutSessionOutcome::Deleted(row) if state.local_auth_enabled() => {
-                            // For expired local sessions, only revoke rows still bound to that
-                            // expired session's token_hash (never arbitrary explicit endpoints),
-                            // preventing orphaned push rows even when X-Expected-User-Id differs
-                            // without letting an expired cookie revoke another session's endpoint.
+                            // For expired local sessions, only revoke rows bound to that
+                            // deleted session's token_hash (never arbitrary explicit endpoints).
                             if !row.active {
                                 explicit_endpoints.clear();
                             }
-                            // Also revoke any push subscriptions still bound to this local
-                            // session (closing uncaptured and cross-tab E1->E2 replacement races).
-                            let eps: Vec<String> = sqlx::query_scalar(
-                                "SELECT endpoint
-                                 FROM push_subscriptions
-                                 WHERE user_id = $1 AND session_token_hash = $2",
-                            )
-                            .bind(row.user_id)
-                            .bind(hash)
-                            .fetch_all(&mut *tx)
-                            .await
-                            .map_err(|err| {
-                                tracing::error!(
-                                    ?err,
-                                    "failed to load session push subscriptions on logout"
-                                );
-                                ApiError::internal("failed to sign out")
-                            })?;
-                            for ep in eps {
-                                let pair = normalize_cleanup_endpoint(&ep)
-                                    .unwrap_or_else(|_| (ep.clone(), ep));
-                                session_endpoints.push(pair);
-                            }
+                            session_endpoints =
+                                load_session_push_endpoints_tx(&mut tx, row.user_id, hash).await?;
                             Some(row.user_id)
                         }
                         _ => None,
