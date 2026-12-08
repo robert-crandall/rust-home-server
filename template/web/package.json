@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "dompurify": "^3.5.0",
-    "marked": "^18.3.0",
+    "marked": "^18.4.0",
     "openapi-fetch": "^0.17.0"
   },
   "devDependencies": {
