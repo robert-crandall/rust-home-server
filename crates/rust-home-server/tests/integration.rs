@@ -3988,9 +3988,55 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
             .unwrap();
     assert_eq!(b_session_deleted, 0);
 
+    // Resolved CF JWT carrying a foreign user's active local session cookie must preserve that
+    // foreign session row AND omit Set-Cookie, while a same-user local cookie is deleted and cleared.
+    let cf_foreign_cookie = rust_home_server::auth::create_session(&tdb.pool, user_b_uuid)
+        .await
+        .unwrap();
+    let cf_foreign_hash = rust_home_server::auth::sha256_bytes(&cf_foreign_cookie);
+    let cf_resolved_foreign = bare
+        .post(format!("{cf_url}/api/auth/logout"))
+        .header("Cf-Access-Jwt-Assertion", &cf_jwt_a)
+        .header(
+            reqwest::header::COOKIE,
+            format!(
+                "{}={cf_foreign_cookie}",
+                rust_home_server::AppMeta::DEFAULT.session_cookie
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cf_resolved_foreign.status(), StatusCode::OK);
+    assert!(
+        cf_resolved_foreign
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .is_none(),
+        "must not clear foreign user's active session cookie on resolved edge logout"
+    );
+    let foreign_kept: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+            .bind(&cf_foreign_hash)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(foreign_kept, 1);
+
+    let cf_own_cookie = rust_home_server::auth::create_session(&tdb.pool, user_a_uuid)
+        .await
+        .unwrap();
+    let cf_own_hash = rust_home_server::auth::sha256_bytes(&cf_own_cookie);
     let cf_ok = bare
         .post(format!("{cf_url}/api/auth/logout"))
         .header("Cf-Access-Jwt-Assertion", &cf_jwt_a)
+        .header(
+            reqwest::header::COOKIE,
+            format!(
+                "{}={cf_own_cookie}",
+                rust_home_server::AppMeta::DEFAULT.session_cookie
+            ),
+        )
         .header(
             rust_home_server::idempotency::EXPECTED_USER_ID_HEADER,
             &user_a_id,
@@ -4000,6 +4046,14 @@ async fn web_push_revocation_atomic_logout_and_concurrency_barriers() {
         .await
         .unwrap();
     assert_eq!(cf_ok.status(), StatusCode::OK);
+    assert!(cf_ok.headers().get(reqwest::header::SET_COOKIE).is_some());
+    let own_deleted: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE token_hash = $1")
+            .bind(&cf_own_hash)
+            .fetch_one(&tdb.pool)
+            .await
+            .unwrap();
+    assert_eq!(own_deleted, 0);
     let cf_ok_body: Value = cf_ok.json().await.unwrap();
     assert_eq!(cf_ok_body["logoutUrl"], "/cdn-cgi/access/logout");
     assert_eq!(

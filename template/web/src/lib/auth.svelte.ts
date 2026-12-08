@@ -299,7 +299,11 @@ export function createAuthStore(
     }
     if (!fromBroadcast) {
       void invalidateDevicePushSubscription({
-        isStale: () => authSessionId !== startedSessionId,
+        isStale: () => {
+          if (authSessionId !== startedSessionId) return true;
+          const snapshotId = readAuthSnapshot()?.user.id ?? null;
+          return prevId !== null && snapshotId !== null && snapshotId !== prevId;
+        },
       });
     }
     currentUser = null;
@@ -640,13 +644,19 @@ export function createAuthStore(
         if (!logoutConfirmed || authSessionId !== startedAuthSessionId) {
           return { aborted: true };
         }
-        // Invalidate in-flight bootstrap/profile responses and clear the cached
-        // auth snapshot immediately on confirmed logout so closing the tab
-        // during async teardown cannot leave stale auth state behind.
+        // Invalidate in-flight bootstrap/profile responses and clear the local
+        // auth state + snapshot immediately on confirmed logout so closing the
+        // tab or receiving a bootstrap response during async teardown cannot
+        // leave stale auth state behind.
         authGeneration += 1;
         advanceSessionEpoch();
         postLogoutEpoch = sessionEpoch;
         clearAuthSnapshot();
+        currentUser = null;
+        lastAuthenticatedUserId = null;
+        setUserSignal(null);
+        setVerified(false);
+        setCfAccessExpired(false);
         if (signingOutUserId) {
           await deleteUserOfflineDatabase(signingOutUserId);
         }
@@ -668,11 +678,6 @@ export function createAuthStore(
         if (authSessionId !== startedAuthSessionId) {
           return { aborted: true };
         }
-        currentUser = null;
-        lastAuthenticatedUserId = null;
-        setUserSignal(null);
-        setVerified(false);
-        setCfAccessExpired(false);
         broadcastAuthEvent("logout", signingOutUserId);
         if (logoutUrl) {
           if (logoutUrl === "/oauth2/sign_out") {

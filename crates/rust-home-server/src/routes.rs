@@ -744,6 +744,7 @@ async fn logout(
         );
 
     let mut wrote_tombstone = false;
+    let mut clear_session_cookie = true;
 
     if needs_db {
         let mut tx = state.pool.begin().await.map_err(|err| {
@@ -758,15 +759,37 @@ async fn logout(
         let revoke_user_id = match edge_identity {
             EdgeLogoutIdentity::Resolved(uid) => {
                 if let Some(ref hash) = token_hash {
-                    sqlx::query("DELETE FROM sessions WHERE token_hash = $1 AND user_id = $2")
+                    let deleted =
+                        sqlx::query("DELETE FROM sessions WHERE token_hash = $1 AND user_id = $2")
+                            .bind(hash)
+                            .bind(uid)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|err| {
+                                tracing::error!(?err, "failed to delete session on edge logout");
+                                ApiError::internal("failed to sign out")
+                            })?;
+                    if deleted.rows_affected() == 0 {
+                        let foreign_active: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM sessions
+                                WHERE token_hash = $1 AND expires_at > now()
+                             )",
+                        )
                         .bind(hash)
-                        .bind(uid)
-                        .execute(&mut *tx)
+                        .fetch_one(&mut *tx)
                         .await
                         .map_err(|err| {
-                            tracing::error!(?err, "failed to delete session on edge logout");
+                            tracing::error!(
+                                ?err,
+                                "failed to check session cookie owner on edge logout"
+                            );
                             ApiError::internal("failed to sign out")
                         })?;
+                        if foreign_active {
+                            clear_session_cookie = false;
+                        }
+                    }
                 }
                 Some(uid)
             }
@@ -817,10 +840,9 @@ async fn logout(
                                 ApiError::internal("failed to sign out")
                             })?;
                             for ep in eps {
-                                let canonical = url::Url::parse(&ep)
-                                    .map(|u| u.to_string())
-                                    .unwrap_or_else(|_| ep.clone());
-                                session_endpoints.push((ep, canonical));
+                                let pair = normalize_cleanup_endpoint(&ep)
+                                    .unwrap_or_else(|_| (ep.clone(), ep));
+                                session_endpoints.push(pair);
                             }
                             Some(row.user_id)
                         }
@@ -867,10 +889,12 @@ async fn logout(
     };
 
     let mut headers = HeaderMap::new();
-    headers.insert(
-        SET_COOKIE,
-        build_clear_session_cookie(state.meta.session_cookie.as_ref(), state.secure_cookies),
-    );
+    if clear_session_cookie {
+        headers.insert(
+            SET_COOKIE,
+            build_clear_session_cookie(state.meta.session_cookie.as_ref(), state.secure_cookies),
+        );
+    }
     Ok((StatusCode::OK, headers, Json(LogoutResponse { logout_url })).into_response())
 }
 

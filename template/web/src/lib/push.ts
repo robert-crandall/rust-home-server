@@ -906,6 +906,7 @@ export async function subscribeToPush(
 
       const canRotate =
         attempt === 0 &&
+        !createdLocally &&
         (saved.endpointForeign || saved.endpointRevoked) &&
         !saved.userMismatch &&
         !deps.isStale?.() &&
@@ -1042,6 +1043,13 @@ export async function unsubscribeFromPush(
 
     if (!rawSub) {
       return { ok: true };
+    }
+
+    if (deps.isStale?.()) {
+      return {
+        ok: false,
+        error: "Session changed; notifications were not disabled.",
+      };
     }
 
     const serverRes = await removeServerPushSubscription(rawSub.endpoint, {

@@ -221,7 +221,6 @@
       const result = await unsubscribeFromPush({
         expectedUserId: initiatingUserId,
         isStale: () =>
-          !mounted ||
           auth.loggingOut() ||
           auth.sessionEpoch() !== initiatingSessionEpoch ||
           auth.user()?.id !== initiatingUserId,
