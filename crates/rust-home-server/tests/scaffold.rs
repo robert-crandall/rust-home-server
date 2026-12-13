@@ -381,6 +381,34 @@ fn scaffold_renders_non_cascading_placeholders_and_compiles_against_git_tag() {
         "scaffolded docs/openapi.json must match regenerated OpenAPI output"
     );
 
+    // MCP Makefile targets install into ~/.local/bin and emit a bare binary name matching .mcp.json.
+    let makefile = fs::read_to_string(dest.join("Makefile")).unwrap();
+    assert!(
+        makefile.contains(r#"mkdir -p "$(HOME)/.local/bin""#),
+        "expected ~/.local/bin install dir in scaffolded Makefile:\n{makefile}"
+    );
+    assert!(
+        makefile.contains(r#""$(HOME)/.local/bin/chores-mcp""#),
+        "expected ~/.local/bin/chores-mcp target in scaffolded Makefile:\n{makefile}"
+    );
+    let mcp_config_out = Command::new("make")
+        .args(["--no-print-directory", "mcp-config"])
+        .current_dir(&dest)
+        .output()
+        .expect("run make mcp-config in scaffolded app");
+    assert!(
+        mcp_config_out.status.success(),
+        "make mcp-config failed:\n{}",
+        String::from_utf8_lossy(&mcp_config_out.stderr)
+    );
+    let committed_mcp_json = fs::read_to_string(dest.join(".mcp.json")).unwrap();
+    assert_eq!(
+        String::from_utf8(mcp_config_out.stdout).unwrap(),
+        committed_mcp_json,
+        "make mcp-config output must match .mcp.json"
+    );
+    assert!(committed_mcp_json.contains(r#""command": "chores-mcp""#));
+
     // MCP binary compiles cleanly against the git-pinned crate with --locked.
     let check_out = Command::new("cargo")
         .args(["check", "--locked", "--bin", "chores-mcp"])
