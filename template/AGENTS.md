@@ -81,3 +81,4 @@ Guidance for AI coding agents working in `owner/home-app`.
 - `make test` - run Rust tests and Vitest suite.
 - `make migration NAME=<snake_case>` - create a UTC-timestamped SQL migration.
 - `make icons ICON=path/to/icon.png` - regenerate `web/public/icon-192.png` and `web/public/icon-512.png`.
+- `make install-mcp` / `make mcp-token` / `make mcp-config` - install `home-app-mcp` into `~/.local/bin` (ensure `~/.local/bin` is on `PATH`) and configure it for local `stdio` MCP clients.

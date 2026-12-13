@@ -41,11 +41,11 @@ build: ## Build the template Svelte 5 SPA, then compile the release binary into 
 	cargo build --locked --release -p home-app --bin home-app
 	cp target/release/home-app bin/home-app
 
-install-mcp: ## Build and install home-app-mcp into ~/bin
-	mkdir -p "$(HOME)/bin"
+install-mcp: ## Build and install home-app-mcp into ~/.local/bin
+	mkdir -p "$(HOME)/.local/bin"
 	cargo build --locked --release -p home-app --bin home-app-mcp
-	cp target/release/home-app-mcp "$(HOME)/bin/home-app-mcp"
-	@echo "installed $(HOME)/bin/home-app-mcp"
+	cp target/release/home-app-mcp "$(HOME)/.local/bin/home-app-mcp"
+	@echo "installed $(HOME)/.local/bin/home-app-mcp"
 
 mcp-token: ## Sign in and mint an MCP token into ~/.config/home-app.json
 	cargo run --locked -p home-app --bin home-app-mcp -- token

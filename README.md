@@ -72,9 +72,9 @@ Vite serves on `http://localhost:5173` and proxies `/api` and `/healthz` to the 
 - `make test` - run workspace Rust tests (`TEST_DATABASE_URL` enables Postgres integration tests) and template frontend Vitest tests.
 - `make build` - produce the standalone template release binary at `bin/home-app`.
 
-## Local MCP Server (`rust-home-server-mcp`)
+## Local MCP Server (`home-app-mcp`)
 
-Install the binary into `~/bin`, sign in once to mint a personal access token (saved with `0600` permissions to `~/.config/rust-home-server.json`), and print the MCP client snippet:
+Install the binary into `~/.local/bin` (make sure `~/.local/bin` is on your `PATH`), sign in once to mint a personal access token (saved with `0600` permissions to `~/.config/home-app.json`), and print the MCP client snippet:
 
 ```bash
 make install-mcp

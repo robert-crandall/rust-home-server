@@ -31,7 +31,7 @@ Vite serves on `http://localhost:5173` and proxies `/api` and `/healthz` to the 
 - `make check` - run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `svelte-check`.
 - `make test` - run Rust tests (`TEST_DATABASE_URL` enables Postgres integration tests) and frontend Vitest tests.
 - `make build` - produce the standalone release binary at `bin/home-app`.
-- `make install-mcp` / `make mcp-token` / `make mcp-config` - install and configure `home-app-mcp`.
+- `make install-mcp` / `make mcp-token` / `make mcp-config` - install `home-app-mcp` into `~/.local/bin` (ensure `~/.local/bin` is on `PATH`) and configure it for local `stdio` MCP clients.
 
 ## Upgrading `rust-home-server`
 

@@ -40,19 +40,18 @@ build: ## Build the Svelte 5 SPA, then compile the release binary into bin/
 	@target_dir="$$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"; \
 	  cp "$${target_dir}/release/home-app" bin/home-app
 
-install-mcp: ## Build and install home-app-mcp into ~/bin
-	mkdir -p "$(HOME)/bin"
+install-mcp: ## Build and install home-app-mcp into ~/.local/bin
+	mkdir -p "$(HOME)/.local/bin"
 	cargo build --locked --release --bin home-app-mcp
 	@target_dir="$$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"; \
-	  cp "$${target_dir}/release/home-app-mcp" "$(HOME)/bin/home-app-mcp"
-	@echo "installed $(HOME)/bin/home-app-mcp"
+	  cp "$${target_dir}/release/home-app-mcp" "$(HOME)/.local/bin/home-app-mcp"
+	@echo "installed $(HOME)/.local/bin/home-app-mcp"
 
 mcp-token: ## Sign in and mint an MCP token into ~/.config/home-app.json
 	cargo run --locked --bin home-app-mcp -- token
 
 mcp-config: ## Print the local stdio MCP client configuration
-	@printf '{\n  "mcpServers": {\n    "home-app": { "command": "%s/bin/home-app-mcp", "args": ["serve"] }\n  }\n}\n' \
-		"$(HOME)"
+	@printf '{\n  "mcpServers": {\n    "home-app": { "command": "home-app-mcp", "args": ["serve"] }\n  }\n}\n'
 
 run: ## Run the release binary built by `make build`
 	./bin/home-app

@@ -58,4 +58,4 @@ See [`template/AGENTS.md`](template/AGENTS.md) for the full Svelte 5 (runes mode
 - `make spec` - regenerate `template/docs/openapi.json` and `template/web/src/lib/api/schema.d.ts`.
 - `make check` - run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and template `svelte-check`.
 - `make test` - run workspace Rust unit + integration tests (`TEST_DATABASE_URL` enables Postgres tests) and template frontend Vitest tests.
-- `make install-mcp` / `make mcp-token` / `make mcp-config` - install and configure `home-app-mcp` for local `stdio` MCP clients.
+- `make install-mcp` / `make mcp-token` / `make mcp-config` - install `home-app-mcp` into `~/.local/bin` (ensure `~/.local/bin` is on `PATH`) and configure it for local `stdio` MCP clients.
