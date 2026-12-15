@@ -747,6 +747,30 @@ describe("service worker core handlers", () => {
       await new Promise((r) => setTimeout(r, 20));
       expect(hasSwAutoReloadVeto()).toBe(false);
 
+      // Enqueue vetoes auto-reload immediately even while awaiting storage initialization.
+      const store2 = createOfflineStore();
+      const detach2 = store2.attachListeners();
+      store2.setAuthState(true, false);
+      store2.startForUser("veto-init-user");
+      const immediateEnqueue = store2.enqueue({
+        method: "POST",
+        path: "/api/items",
+        label: "Immediate",
+        body: { title: "During init" },
+      });
+      expect(hasSwAutoReloadVeto()).toBe(true);
+      await new Promise((r) => setTimeout(r, 20));
+      resolvePost(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await immediateEnqueue;
+      await new Promise((r) => setTimeout(r, 20));
+      expect(hasSwAutoReloadVeto()).toBe(false);
+      detach2();
+
       // Teardown unregisters the veto cleanly.
       detach();
       expect(hasSwAutoReloadVeto()).toBe(false);

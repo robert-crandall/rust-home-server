@@ -398,11 +398,16 @@ export function createOfflineStore(
     markOffline: () => setOnline(false),
     markOnline: () => setOnline(true),
     enqueue: async (input) => {
-      const outbox = await ensureOutbox();
-      if (isVerified && !isCfAccessExpired) {
-        return outbox.enqueueAndFlush(input);
+      const releaseVeto = registerSwAutoReloadVeto(() => true);
+      try {
+        const outbox = await ensureOutbox();
+        if (isVerified && !isCfAccessExpired) {
+          return await outbox.enqueueAndFlush(input);
+        }
+        return await outbox.enqueue(input);
+      } finally {
+        releaseVeto();
       }
-      return outbox.enqueue(input);
     },
     flush: async () => {
       const outbox = await ensureOutbox();
