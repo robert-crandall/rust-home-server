@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { api, type ApiToken, type CreatedApiToken, type User } from "../lib/api/client";
   import { useAuth } from "../lib/auth.svelte";
-  import { useOffline } from "../lib/offline/store.svelte";
+  import { registerSwAutoReloadVeto, useOffline } from "../lib/offline/store.svelte";
   import {
     getPushCapability,
     getVapidPublicKey,
@@ -316,6 +316,9 @@
     headingEl?.focus();
     void loadTokens();
     void refreshPushState();
+    const unregisterVeto = registerSwAutoReloadVeto(
+      () => Boolean(createdToken) || creating || tokenName.trim().length > 0,
+    );
     const onRefreshPush = () => {
       void refreshPushState();
     };
@@ -331,6 +334,7 @@
       mounted = false;
       ++tokenLoadSeq;
       ++pushLoadSeq;
+      unregisterVeto();
       window.removeEventListener("focus", onRefreshPush);
       window.removeEventListener("online", onRefreshPush);
       document.removeEventListener("visibilitychange", onVisibility);
@@ -468,7 +472,6 @@
       {#if offline.swUpdateReady()}
         <div
           class="border-t border-base-300 pt-4 flex flex-wrap items-center justify-between gap-3 text-sm"
-          role="status"
         >
           <div class="flex items-center gap-2 min-w-0">
             <span class="size-2 shrink-0 rounded-full bg-primary" aria-hidden="true"></span>

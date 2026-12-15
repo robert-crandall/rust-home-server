@@ -243,6 +243,19 @@ describe("service worker core handlers", () => {
       expect(postMessage).not.toHaveBeenCalled();
       expect(reload).not.toHaveBeenCalled();
       stopSecond();
+
+      // Once the 30s cooldown expires, boot auto-apply is allowed again.
+      clock += 20_000;
+      const stopThird = registerServiceWorker({
+        force: true,
+        onReload: reload,
+        now: () => clock,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(postMessage).toHaveBeenCalledWith({ type: "SKIP_WAITING" });
+      for (const cb of listeners.get("controllerchange") ?? []) cb();
+      expect(reload).toHaveBeenCalledTimes(1);
+      stopThird();
     } finally {
       if (originalSw) {
         Object.defineProperty(navigator, "serviceWorker", originalSw);
@@ -429,12 +442,13 @@ describe("service worker core handlers", () => {
       expect(postMessage).toHaveBeenCalledWith({ type: "SKIP_WAITING" });
 
       vetoActive = true;
-      (installingWorker as unknown as { state: string }).state = "activated";
+      (installingWorker as unknown as { state: string }).state = "activating";
+      swContainer.controller = installingWorker;
       for (const cb of listeners.get("controllerchange") ?? []) cb();
       expect(reload).not.toHaveBeenCalled();
       expect(sessionStorage.getItem("home-app:sw-auto-reload")).toBeNull();
 
-      // Manual reload still works on the already-activated worker.
+      // Manual reload still works even while the new controller is still in `activating`.
       vetoActive = false;
       expect(triggerSwUpdate()).toBe(true);
       expect(reload).toHaveBeenCalledTimes(1);
@@ -568,19 +582,18 @@ describe("service worker core handlers", () => {
       });
       await new Promise((r) => setTimeout(r, 10));
 
-      // Another tab activates a new SW -> controller changes without this tab requesting reload.
+      // Another tab activates v2 -> controller changes without this tab requesting reload.
       swContainer.controller = nextController as unknown as ServiceWorker;
       for (const cb of listeners.get("controllerchange") ?? []) cb();
       expect(reload).not.toHaveBeenCalled();
       expect(isSwUpdateReady()).toBe(true);
 
-      // Resuming after >= 5 minutes hidden reloads this tab cleanly.
+      // Resuming after >= 5 minutes hidden reloads this tab cleanly into v2.
       visState = "hidden";
       document.dispatchEvent(new Event("visibilitychange"));
       clock += 300_000;
       visState = "visible";
       document.dispatchEvent(new Event("visibilitychange"));
-      await Promise.resolve();
       expect(reload).toHaveBeenCalledTimes(1);
       stop();
     } finally {
@@ -594,6 +607,152 @@ describe("service worker core handlers", () => {
       } else {
         delete (document as unknown as Record<string, unknown>).visibilityState;
       }
+    }
+  });
+
+  it("activates a newer waiting worker (v3) even after an earlier cross-tab controller replacement (v2)", async () => {
+    const listeners = new Map<string, Array<() => void>>();
+    const updateListeners: Array<() => void> = [];
+    const stateListeners: Array<() => void> = [];
+    const postMessageV3 = vi.fn();
+    const reload = vi.fn();
+    let clock = 100_000;
+    let visState: DocumentVisibilityState = "visible";
+    const bootController = { id: "v1" } as unknown as ServiceWorker;
+    const v2Controller = { id: "v2" } as unknown as ServiceWorker;
+    const v3Worker = {
+      state: "installing",
+      postMessage: postMessageV3,
+      addEventListener(event: string, cb: () => void) {
+        if (event === "statechange") stateListeners.push(cb);
+      },
+      removeEventListener: vi.fn(),
+    } as unknown as ServiceWorker;
+    const reg = {
+      waiting: null as ServiceWorker | null,
+      installing: null as ServiceWorker | null,
+      addEventListener(event: string, cb: () => void) {
+        if (event === "updatefound") updateListeners.push(cb);
+      },
+      removeEventListener: vi.fn(),
+      update: vi.fn(async () => {}),
+    };
+    const swContainer = {
+      controller: bootController,
+      register: vi.fn(async () => reg),
+      addEventListener(event: string, cb: () => void) {
+        listeners.set(event, [...(listeners.get(event) ?? []), cb]);
+      },
+      removeEventListener(event: string, cb: () => void) {
+        listeners.set(
+          event,
+          (listeners.get(event) ?? []).filter((fn) => fn !== cb),
+        );
+      },
+    };
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+    const originalVis = Object.getOwnPropertyDescriptor(document, "visibilityState");
+
+    try {
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: swContainer,
+      });
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => visState,
+      });
+
+      const stop = registerServiceWorker({
+        force: true,
+        onReload: reload,
+        now: () => clock,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Tab B activates v2.
+      swContainer.controller = v2Controller;
+      for (const cb of listeners.get("controllerchange") ?? []) cb();
+      expect(reload).not.toHaveBeenCalled();
+
+      // Later v3 installs into waiting.
+      reg.installing = v3Worker;
+      for (const cb of updateListeners) cb();
+      (v3Worker as unknown as { state: string }).state = "installed";
+      reg.waiting = v3Worker;
+      for (const cb of stateListeners) cb();
+
+      // Resuming after >= 5 minutes must send SKIP_WAITING to v3, NOT reload straight into v2.
+      visState = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      clock += 300_000;
+      visState = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(postMessageV3).toHaveBeenCalledWith({ type: "SKIP_WAITING" });
+      expect(reload).not.toHaveBeenCalled();
+
+      swContainer.controller = v3Worker;
+      for (const cb of listeners.get("controllerchange") ?? []) cb();
+      expect(reload).toHaveBeenCalledTimes(1);
+      stop();
+    } finally {
+      if (originalSw) {
+        Object.defineProperty(navigator, "serviceWorker", originalSw);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      }
+      if (originalVis) {
+        Object.defineProperty(document, "visibilityState", originalVis);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+    }
+  });
+
+  it("blocks auto-reload via the production OfflineStore outbox veto until replay clears and releases on teardown", async () => {
+    let resolvePost!: (res: Response) => void;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvePost = resolve;
+        }),
+    );
+
+    const { createOfflineStore, hasSwAutoReloadVeto } = await import("./store.svelte");
+    const store = createOfflineStore();
+    const detach = store.attachListeners();
+    store.setAuthState(true, false);
+    store.startForUser("veto-user");
+
+    try {
+      await new Promise((r) => setTimeout(r, 20));
+      expect(hasSwAutoReloadVeto()).toBe(false);
+
+      const enqueuePromise = store.enqueue({
+        method: "POST",
+        path: "/api/items",
+        label: "Create item",
+        body: { title: "In-flight" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(hasSwAutoReloadVeto()).toBe(true);
+
+      resolvePost(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      await enqueuePromise;
+      await new Promise((r) => setTimeout(r, 20));
+      expect(hasSwAutoReloadVeto()).toBe(false);
+
+      // Teardown unregisters the veto cleanly.
+      detach();
+      expect(hasSwAutoReloadVeto()).toBe(false);
+    } finally {
+      detach();
+      fetchSpy.mockRestore();
     }
   });
 

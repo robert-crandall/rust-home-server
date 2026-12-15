@@ -5,6 +5,7 @@ import type { User } from "../lib/api/client";
 import { openOfflineStorage } from "../lib/offline/storage";
 import {
   createOfflineStore,
+  hasSwAutoReloadVeto,
   notifySwUpdateReady,
   type OfflineStore,
 } from "../lib/offline/store.svelte";
@@ -314,6 +315,87 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       footerReload!.click();
     });
     expect(applyUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("vetoes SW auto-reload while a newly minted one-time API token is displayed in Settings", async () => {
+    localStorage.setItem(
+      "home-app:auth:v1",
+      JSON.stringify({
+        user: DEMO_USER,
+        registrationOpen: false,
+        cloudflareAccessEnabled: false,
+      }),
+    );
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === "/api/app") {
+        return jsonResp({ registrationOpen: false, cloudflareAccessEnabled: false });
+      }
+      if (url.pathname === "/api/auth/me") {
+        return jsonResp(DEMO_USER);
+      }
+      if (url.pathname === "/api/push/vapid-public-key") {
+        return jsonResp({ enabled: false });
+      }
+      if (url.pathname === "/api/tokens" && req.method === "GET") {
+        return jsonResp([]);
+      }
+      if (url.pathname === "/api/tokens" && req.method === "POST") {
+        return jsonResp(
+          {
+            id: "tok-1",
+            name: "laptop-mcp",
+            last4: "abcd",
+            token: "pat_1234_secretabcd",
+            createdAt: "2026-04-20T00:00:00Z",
+          },
+          201,
+        );
+      }
+      return jsonResp({ ok: true });
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    app = mount(App, { target: host });
+
+    await waitFor(() => {
+      expect(host.querySelector('button[aria-label="Account settings for Alice"]')).not.toBeNull();
+    });
+    (
+      host.querySelector('button[aria-label="Account settings for Alice"]') as HTMLButtonElement
+    ).click();
+
+    let nameInput!: HTMLInputElement;
+    await waitFor(() => {
+      nameInput = host.querySelector("#new-token-name") as HTMLInputElement;
+      expect(nameInput).not.toBeNull();
+    });
+    expect(hasSwAutoReloadVeto()).toBe(false);
+
+    nameInput.value = "laptop-mcp";
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(hasSwAutoReloadVeto()).toBe(true);
+
+    const form = nameInput.closest("form")!;
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await waitFor(() => {
+      expect(host.textContent).toContain("pat_1234_secretabcd");
+    });
+    // Even after the input clears and focus moves away, the one-time token still vetoes auto-reload.
+    nameInput.blur();
+    expect(hasSwAutoReloadVeto()).toBe(true);
+
+    // Leaving Settings unmounts SettingsView and clears its veto.
+    const backBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Back",
+    )!;
+    backBtn.click();
+    flushSync();
+    expect(hasSwAutoReloadVeto()).toBe(false);
   });
 
   it("gates outbox replay until /api/auth/me confirms the matching user", async () => {

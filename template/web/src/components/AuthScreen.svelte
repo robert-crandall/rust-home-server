@@ -4,6 +4,7 @@
   import {
     confirmDiscardInMemoryOutbox,
     isSwUpdateReady,
+    registerSwAutoReloadVeto,
     subscribeSwUpdate,
     triggerSwUpdate,
   } from "../lib/offline/store.svelte";
@@ -23,8 +24,14 @@
     const unsub = subscribeSwUpdate(() => {
       swUpdateReady = true;
     });
+    const unregisterVeto = registerSwAutoReloadVeto(
+      () => submitting || Boolean(name || email || password),
+    );
     if (isSwUpdateReady()) swUpdateReady = true;
-    return unsub;
+    return () => {
+      unsub();
+      unregisterVeto();
+    };
   });
 
   function switchMode(next: "login" | "register") {

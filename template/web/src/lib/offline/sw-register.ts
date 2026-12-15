@@ -19,10 +19,7 @@ const NON_EDITING_INPUT_TYPES = new Set([
 export interface RegisterServiceWorkerOptions {
   force?: boolean;
   onReload?: () => void;
-  resumeThresholdMs?: number;
-  cooldownMs?: number;
   now?: () => number;
-  canAutoReload?: () => boolean;
 }
 
 type AttachFn = (
@@ -124,14 +121,12 @@ export function registerServiceWorker(
   }
 
   const now = options?.now ?? (() => Date.now());
-  const resumeThresholdMs =
-    options?.resumeThresholdMs ?? DEFAULT_RESUME_THRESHOLD_MS;
-  const cooldownMs = options?.cooldownMs ?? DEFAULT_COOLDOWN_MS;
   const triggerReload = options?.onReload ?? (() => window.location.reload());
   const bootController = navigator.serviceWorker.controller;
 
   let disposed = false;
   let reloadMode: "none" | "manual" | "auto" = "none";
+  let requestedWorker: ServiceWorker | null = null;
   let reloading = false;
   let controllerReplaced = false;
   let waitingWorker: ServiceWorker | null = null;
@@ -143,9 +138,8 @@ export function registerServiceWorker(
   const isSafeToAutoReload = (): boolean => {
     if (getMemoryOutboxCount() > 0) return false;
     if (hasSwAutoReloadVeto()) return false;
-    if (options?.canAutoReload && !options.canAutoReload()) return false;
     if (isEditingOrModalOpen()) return false;
-    return isOutsideAutoReloadCooldown(now(), cooldownMs);
+    return isOutsideAutoReloadCooldown(now(), DEFAULT_COOLDOWN_MS);
   };
 
   const commitReload = (mode: "manual" | "auto") => {
@@ -153,16 +147,28 @@ export function registerServiceWorker(
     if (mode === "auto") {
       if (!isSafeToAutoReload()) {
         reloadMode = "none";
+        requestedWorker = null;
         return;
       }
       if (!recordAutoReloadCooldown(now())) {
         reloadMode = "none";
+        requestedWorker = null;
         return;
       }
     }
     reloading = true;
     triggerReload();
   };
+
+  const isLiveWaitingWorker = (
+    worker: ServiceWorker | null | undefined,
+  ): boolean =>
+    Boolean(
+      worker &&
+        worker.state !== "activated" &&
+        worker.state !== "redundant" &&
+        worker !== navigator.serviceWorker.controller,
+    );
 
   const applyWorker = (
     worker: ServiceWorker | null,
@@ -171,15 +177,42 @@ export function registerServiceWorker(
     if (disposed || reloading) return;
     if (mode === "auto" && !isSafeToAutoReload()) return;
 
-    if (controllerReplaced || worker?.state === "activated") {
+    // Always prefer activating a newer waiting worker over reloading into an
+    // earlier cross-tab controller replacement.
+    if (worker && isLiveWaitingWorker(worker)) {
       reloadMode = mode;
-      commitReload(mode);
+      requestedWorker = worker;
+      worker.postMessage({ type: "SKIP_WAITING" });
       return;
     }
 
-    if (!worker || worker.state === "redundant") return;
-    reloadMode = mode;
-    worker.postMessage({ type: "SKIP_WAITING" });
+    if (
+      controllerReplaced ||
+      worker?.state === "activated" ||
+      (worker && worker === navigator.serviceWorker.controller)
+    ) {
+      reloadMode = mode;
+      requestedWorker = null;
+      commitReload(mode);
+    }
+  };
+
+  const trackWaitingRedundancy = (worker: ServiceWorker) => {
+    if (typeof worker.addEventListener !== "function") return;
+    const onStateChange = () => {
+      if (worker.state !== "redundant") return;
+      if (waitingWorker === worker) {
+        waitingWorker = null;
+      }
+      if (requestedWorker === worker) {
+        requestedWorker = null;
+        reloadMode = "none";
+      }
+    };
+    worker.addEventListener("statechange", onStateChange);
+    if (typeof worker.removeEventListener === "function") {
+      cleanups.push(() => worker.removeEventListener("statechange", onStateChange));
+    }
   };
 
   const announceWaiting = (
@@ -194,7 +227,10 @@ export function registerServiceWorker(
     ) {
       return;
     }
-    waitingWorker = worker;
+    if (waitingWorker !== worker) {
+      waitingWorker = worker;
+      trackWaitingRedundancy(worker);
+    }
     notifySwUpdateReady(() => {
       applyWorker(waitingWorker, "manual");
     });
@@ -205,19 +241,32 @@ export function registerServiceWorker(
 
   const onControllerChange = () => {
     if (disposed) return;
-    if (reloadMode !== "none") {
+    const currentController = navigator.serviceWorker.controller;
+    const matchesRequested =
+      requestedWorker === null ||
+      !currentController ||
+      currentController === requestedWorker ||
+      currentController === bootController;
+
+    if (
+      bootController &&
+      currentController &&
+      currentController !== bootController
+    ) {
+      controllerReplaced = true;
+      if (waitingWorker === currentController) {
+        waitingWorker = null;
+      }
+    }
+
+    if (reloadMode !== "none" && matchesRequested) {
       commitReload(reloadMode);
       return;
     }
-    if (
-      bootController &&
-      navigator.serviceWorker.controller &&
-      navigator.serviceWorker.controller !== bootController
-    ) {
-      controllerReplaced = true;
-      waitingWorker = null;
+
+    if (controllerReplaced) {
       notifySwUpdateReady(() => {
-        applyWorker(null, "manual");
+        applyWorker(waitingWorker, "manual");
       });
     }
   };
@@ -234,18 +283,12 @@ export function registerServiceWorker(
     const awayMs = hiddenAt !== null ? now() - hiddenAt : 0;
     hiddenAt = null;
     void activeRegistration?.update().catch(() => {});
-    if (awayMs < resumeThresholdMs) return;
-    // Defer one microtask so OfflineProvider's visibility listener can start
-    // any pending flush before we evaluate auto-reload vetoes.
-    queueMicrotask(() => {
-      if (disposed) return;
-      const hasReadyUpdate =
-        controllerReplaced ||
-        Boolean(waitingWorker && waitingWorker.state !== "redundant");
-      if (hasReadyUpdate) {
-        applyWorker(waitingWorker, "auto");
-      }
-    });
+    if (awayMs < DEFAULT_RESUME_THRESHOLD_MS) return;
+    const hasReadyUpdate =
+      controllerReplaced || isLiveWaitingWorker(waitingWorker);
+    if (hasReadyUpdate) {
+      applyWorker(waitingWorker, "auto");
+    }
   };
 
   const onVisibilityChange = () => {
