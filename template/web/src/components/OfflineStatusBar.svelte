@@ -22,8 +22,7 @@
       offline.attentionCount() > 0 ||
       offline.pendingCount() > 0 ||
       offline.showSyncing() ||
-      offline.degradedStorage() ||
-      offline.swUpdateReady(),
+      offline.degradedStorage(),
   );
 
   const summaryText = $derived.by(() => {
@@ -53,9 +52,6 @@
     }
     if (pending > 0) {
       return `${pending} ${pending === 1 ? "change" : "changes"} waiting to sync.`;
-    }
-    if (offline.swUpdateReady()) {
-      return "A newer version of the app is ready.";
     }
     return "Offline storage is unavailable - changes stay in memory only while this tab is open.";
   });
@@ -105,16 +101,6 @@
             onclick={() => void offline.flush()}
           >
             Sync now
-          </button>
-        {/if}
-
-        {#if offline.swUpdateReady()}
-          <button
-            type="button"
-            class="btn btn-primary btn-xs"
-            onclick={() => offline.applySwUpdate()}
-          >
-            Reload
           </button>
         {/if}
       </div>

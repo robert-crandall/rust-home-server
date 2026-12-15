@@ -177,15 +177,17 @@ describe("service worker core handlers", () => {
     expect(skip).toHaveBeenCalledTimes(1);
   });
 
-  it("registers /sw.js with updateViaCache none and reloads once only after user confirms waiting update", async () => {
+  it("registers /sw.js with updateViaCache none, auto-applies an already-waiting worker at boot once, and enforces cooldown", async () => {
     const listeners = new Map<string, Array<() => void>>();
     const postMessage = vi.fn();
     const reload = vi.fn();
-    const waitingWorker = { postMessage } as unknown as ServiceWorker;
+    let clock = 1_000_000;
+    const waitingWorker = { state: "installed", postMessage } as unknown as ServiceWorker;
     const registerMock = vi.fn(async () => ({
       waiting: waitingWorker,
       installing: null,
       addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
       update: vi.fn(async () => {}),
     }));
 
@@ -194,6 +196,95 @@ describe("service worker core handlers", () => {
       register: registerMock,
       addEventListener(event: string, cb: () => void) {
         listeners.set(event, [...(listeners.get(event) ?? []), cb]);
+      },
+      removeEventListener(event: string, cb: () => void) {
+        listeners.set(
+          event,
+          (listeners.get(event) ?? []).filter((fn) => fn !== cb),
+        );
+      },
+    };
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+
+    try {
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: swContainer,
+      });
+
+      const stopFirst = registerServiceWorker({
+        force: true,
+        onReload: reload,
+        now: () => clock,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(registerMock).toHaveBeenCalledWith("/sw.js", { updateViaCache: "none" });
+      expect(postMessage).toHaveBeenCalledWith({ type: "SKIP_WAITING" });
+      // Cooldown is written only when the reload actually commits on controllerchange.
+      expect(sessionStorage.getItem("home-app:sw-auto-reload")).toBeNull();
+
+      for (const cb of listeners.get("controllerchange") ?? []) cb();
+      for (const cb of listeners.get("controllerchange") ?? []) cb();
+      expect(reload).toHaveBeenCalledTimes(1);
+      expect(sessionStorage.getItem("home-app:sw-auto-reload")).toBe(String(clock));
+      stopFirst();
+
+      // Re-registering inside the 30s cooldown suppresses boot auto-apply to prevent reload loops.
+      postMessage.mockClear();
+      reload.mockClear();
+      clock += 10_000;
+      const stopSecond = registerServiceWorker({
+        force: true,
+        onReload: reload,
+        now: () => clock,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(postMessage).not.toHaveBeenCalled();
+      expect(reload).not.toHaveBeenCalled();
+      stopSecond();
+    } finally {
+      if (originalSw) {
+        Object.defineProperty(navigator, "serviceWorker", originalSw);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      }
+    }
+  });
+
+  it("does not auto-reload when an update finishes installing mid-session, but reloads after manual confirmation", async () => {
+    const listeners = new Map<string, Array<() => void>>();
+    const updateListeners: Array<() => void> = [];
+    const stateListeners: Array<() => void> = [];
+    const postMessage = vi.fn();
+    const reload = vi.fn();
+    const installingWorker = {
+      state: "installing",
+      postMessage,
+      addEventListener(event: string, cb: () => void) {
+        if (event === "statechange") stateListeners.push(cb);
+      },
+    } as unknown as ServiceWorker;
+    const reg = {
+      waiting: null as ServiceWorker | null,
+      installing: null as ServiceWorker | null,
+      addEventListener(event: string, cb: () => void) {
+        if (event === "updatefound") updateListeners.push(cb);
+      },
+      removeEventListener: vi.fn(),
+      update: vi.fn(async () => {}),
+    };
+    const swContainer = {
+      controller: {},
+      register: vi.fn(async () => reg),
+      addEventListener(event: string, cb: () => void) {
+        listeners.set(event, [...(listeners.get(event) ?? []), cb]);
+      },
+      removeEventListener(event: string, cb: () => void) {
+        listeners.set(
+          event,
+          (listeners.get(event) ?? []).filter((fn) => fn !== cb),
+        );
       },
     };
     const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
@@ -205,16 +296,20 @@ describe("service worker core handlers", () => {
         value: swContainer,
       });
 
-      registerServiceWorker({ force: true, onReload: reload });
+      const stop = registerServiceWorker({ force: true, onReload: reload });
       await new Promise((r) => setTimeout(r, 10));
 
-      expect(registerMock).toHaveBeenCalledWith("/sw.js", { updateViaCache: "none" });
-      // Unexpected controllerchange before user confirmation does NOT auto-reload.
-      for (const cb of listeners.get("controllerchange") ?? []) cb();
+      reg.installing = installingWorker;
+      for (const cb of updateListeners) cb();
+      (installingWorker as unknown as { state: string }).state = "installed";
+      reg.waiting = installingWorker;
+      for (const cb of stateListeners) cb();
+
+      // Update found during active session must not auto-apply.
+      expect(postMessage).not.toHaveBeenCalled();
       expect(reload).not.toHaveBeenCalled();
 
-      // Simulate user clicking Reload via store applySwUpdate hook -> posts SKIP_WAITING.
-      // Read the registered callback by invoking the exported store helper via a minimal mount.
+      // Manual reload via OfflineStore applies the update once.
       const { mount, unmount } = await import("svelte");
       const { default: ProviderHarness } = await import("../../test/ProviderHarness.svelte");
       const host = document.createElement("div");
@@ -238,6 +333,7 @@ describe("service worker core handlers", () => {
       for (const cb of listeners.get("controllerchange") ?? []) cb();
       expect(reload).toHaveBeenCalledTimes(1);
       unmount(app);
+      stop();
     } finally {
       if (originalSw) {
         Object.defineProperty(navigator, "serviceWorker", originalSw);
@@ -247,19 +343,275 @@ describe("service worker core handlers", () => {
     }
   });
 
-  it("blocks SW update reload while MemoryOfflineStorage holds unsynced mutations unless explicitly confirmed", async () => {
+  it("auto-applies a waiting worker only after >= 5 minutes hidden, and re-checks vetoes before reloading on controllerchange", async () => {
+    const listeners = new Map<string, Array<() => void>>();
+    const stateListeners: Array<() => void> = [];
     const postMessage = vi.fn();
     const reload = vi.fn();
-    const waitingWorker = { postMessage } as unknown as ServiceWorker;
+    let clock = 10_000;
+    let visState: DocumentVisibilityState = "visible";
+
+    const installingWorker = {
+      state: "installing",
+      postMessage,
+      addEventListener(event: string, cb: () => void) {
+        if (event === "statechange") stateListeners.push(cb);
+      },
+    } as unknown as ServiceWorker;
+
+    const reg = {
+      waiting: null as ServiceWorker | null,
+      installing: installingWorker,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      update: vi.fn(async () => {}),
+    };
+    const swContainer = {
+      controller: {},
+      register: vi.fn(async () => reg),
+      addEventListener(event: string, cb: () => void) {
+        listeners.set(event, [...(listeners.get(event) ?? []), cb]);
+      },
+      removeEventListener(event: string, cb: () => void) {
+        listeners.set(
+          event,
+          (listeners.get(event) ?? []).filter((fn) => fn !== cb),
+        );
+      },
+    };
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+    const originalVis = Object.getOwnPropertyDescriptor(document, "visibilityState");
+
+    try {
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: swContainer,
+      });
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => visState,
+      });
+
+      const { registerSwAutoReloadVeto, triggerSwUpdate } = await import("./store.svelte");
+      let vetoActive = false;
+      const unregisterVeto = registerSwAutoReloadVeto(() => vetoActive);
+
+      const stop = registerServiceWorker({
+        force: true,
+        onReload: reload,
+        now: () => clock,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Move installing worker to waiting mid-session.
+      (installingWorker as unknown as { state: string }).state = "installed";
+      reg.waiting = installingWorker;
+      for (const cb of stateListeners) cb();
+      expect(postMessage).not.toHaveBeenCalled();
+
+      // Hidden for 299s (< 5 min): resuming must NOT auto-apply.
+      visState = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      clock += 299_000;
+      visState = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve();
+      expect(postMessage).not.toHaveBeenCalled();
+
+      // Hidden for 300s (>= 5 min): resuming posts SKIP_WAITING, but if a veto activates
+      // before controllerchange fires, the reload is cancelled and cooldown is not written.
+      visState = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      clock += 300_000;
+      visState = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve();
+      expect(postMessage).toHaveBeenCalledWith({ type: "SKIP_WAITING" });
+
+      vetoActive = true;
+      (installingWorker as unknown as { state: string }).state = "activated";
+      for (const cb of listeners.get("controllerchange") ?? []) cb();
+      expect(reload).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem("home-app:sw-auto-reload")).toBeNull();
+
+      // Manual reload still works on the already-activated worker.
+      vetoActive = false;
+      expect(triggerSwUpdate()).toBe(true);
+      expect(reload).toHaveBeenCalledTimes(1);
+
+      unregisterVeto();
+      stop();
+    } finally {
+      if (originalSw) {
+        Object.defineProperty(navigator, "serviceWorker", originalSw);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      }
+      if (originalVis) {
+        Object.defineProperty(document, "visibilityState", originalVis);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+    }
+  });
+
+  it("blocks auto-reload during focused editing, open modals, or sessionStorage errors", async () => {
+    const postMessage = vi.fn();
+    const reload = vi.fn();
+    const waitingWorker = { state: "installed", postMessage } as unknown as ServiceWorker;
     const swContainer = {
       controller: {},
       register: vi.fn(async () => ({
         waiting: waitingWorker,
         installing: null,
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         update: vi.fn(async () => {}),
       })),
       addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+
+    try {
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: swContainer,
+      });
+
+      // Focused text input blocks boot auto-apply.
+      const input = document.createElement("input");
+      input.type = "text";
+      document.body.appendChild(input);
+      input.focus();
+      const stop1 = registerServiceWorker({ force: true, onReload: reload });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(postMessage).not.toHaveBeenCalled();
+      stop1();
+      input.remove();
+
+      // Open modal dialog blocks boot auto-apply.
+      const modal = document.createElement("div");
+      modal.setAttribute("role", "dialog");
+      modal.setAttribute("aria-modal", "true");
+      document.body.appendChild(modal);
+      const stop2 = registerServiceWorker({ force: true, onReload: reload });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(postMessage).not.toHaveBeenCalled();
+      stop2();
+      modal.remove();
+
+      // Inaccessible sessionStorage fails closed.
+      const storageSpy = vi
+        .spyOn(Storage.prototype, "getItem")
+        .mockImplementation(() => {
+          throw new Error("storage blocked");
+        });
+      const stop3 = registerServiceWorker({ force: true, onReload: reload });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(postMessage).not.toHaveBeenCalled();
+      storageSpy.mockRestore();
+      stop3();
+    } finally {
+      if (originalSw) {
+        Object.defineProperty(navigator, "serviceWorker", originalSw);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      }
+    }
+  });
+
+  it("defers cross-tab controllerchange until this tab resumes after >= 5 minutes hidden", async () => {
+    const listeners = new Map<string, Array<() => void>>();
+    const reload = vi.fn();
+    let clock = 50_000;
+    let visState: DocumentVisibilityState = "visible";
+    const bootController = { id: "v1" };
+    const nextController = { id: "v2" };
+    const swContainer = {
+      controller: bootController as unknown as ServiceWorker,
+      register: vi.fn(async () => ({
+        waiting: null,
+        installing: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        update: vi.fn(async () => {}),
+      })),
+      addEventListener(event: string, cb: () => void) {
+        listeners.set(event, [...(listeners.get(event) ?? []), cb]);
+      },
+      removeEventListener(event: string, cb: () => void) {
+        listeners.set(
+          event,
+          (listeners.get(event) ?? []).filter((fn) => fn !== cb),
+        );
+      },
+    };
+    const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+    const originalVis = Object.getOwnPropertyDescriptor(document, "visibilityState");
+
+    try {
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: swContainer,
+      });
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => visState,
+      });
+
+      const { isSwUpdateReady } = await import("./store.svelte");
+      const stop = registerServiceWorker({
+        force: true,
+        onReload: reload,
+        now: () => clock,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Another tab activates a new SW -> controller changes without this tab requesting reload.
+      swContainer.controller = nextController as unknown as ServiceWorker;
+      for (const cb of listeners.get("controllerchange") ?? []) cb();
+      expect(reload).not.toHaveBeenCalled();
+      expect(isSwUpdateReady()).toBe(true);
+
+      // Resuming after >= 5 minutes hidden reloads this tab cleanly.
+      visState = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+      clock += 300_000;
+      visState = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve();
+      expect(reload).toHaveBeenCalledTimes(1);
+      stop();
+    } finally {
+      if (originalSw) {
+        Object.defineProperty(navigator, "serviceWorker", originalSw);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).serviceWorker;
+      }
+      if (originalVis) {
+        Object.defineProperty(document, "visibilityState", originalVis);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+    }
+  });
+
+  it("blocks SW update auto-reload and prompts on manual reload while MemoryOfflineStorage holds unsynced mutations", async () => {
+    const postMessage = vi.fn();
+    const reload = vi.fn();
+    const waitingWorker = { state: "installed", postMessage } as unknown as ServiceWorker;
+    const swContainer = {
+      controller: {},
+      register: vi.fn(async () => ({
+        waiting: waitingWorker,
+        installing: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        update: vi.fn(async () => {}),
+      })),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
     };
     const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
 
@@ -286,8 +638,10 @@ describe("service worker core handlers", () => {
         updatedAt: Date.now(),
       });
 
-      registerServiceWorker({ force: true, onReload: reload });
+      const stop = registerServiceWorker({ force: true, onReload: reload });
       await new Promise((r) => setTimeout(r, 10));
+      // Boot auto-apply must not run when unsynced in-memory mutations exist.
+      expect(postMessage).not.toHaveBeenCalled();
 
       const confirmSpy = vi.spyOn(window, "confirm").mockReturnValueOnce(false);
       expect(triggerSwUpdate()).toBe(false);
@@ -299,6 +653,7 @@ describe("service worker core handlers", () => {
       expect(confirmSpy).toHaveBeenCalledTimes(2);
       expect(postMessage).toHaveBeenCalledWith({ type: "SKIP_WAITING" });
       confirmSpy.mockRestore();
+      stop();
     } finally {
       if (originalSw) {
         Object.defineProperty(navigator, "serviceWorker", originalSw);
@@ -308,11 +663,12 @@ describe("service worker core handlers", () => {
     }
   });
 
-  it("observes an already-installing worker when register() resolves", async () => {
+  it("observes an already-installing worker when register() resolves without auto-reloading", async () => {
     const stateListeners: Array<() => void> = [];
+    const postMessage = vi.fn();
     const installingWorker = {
       state: "installing",
-      postMessage: vi.fn(),
+      postMessage,
       addEventListener(event: string, cb: () => void) {
         if (event === "statechange") stateListeners.push(cb);
       },
@@ -323,9 +679,11 @@ describe("service worker core handlers", () => {
         waiting: null,
         installing: installingWorker,
         addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
         update: vi.fn(async () => {}),
       })),
       addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
     };
     const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
 
@@ -336,13 +694,15 @@ describe("service worker core handlers", () => {
       });
 
       const { isSwUpdateReady } = await import("./store.svelte");
-      registerServiceWorker({ force: true, onReload: vi.fn() });
+      const stop = registerServiceWorker({ force: true, onReload: vi.fn() });
       await new Promise((r) => setTimeout(r, 10));
       expect(isSwUpdateReady()).toBe(false);
 
       (installingWorker as unknown as { state: string }).state = "installed";
       for (const cb of stateListeners) cb();
       expect(isSwUpdateReady()).toBe(true);
+      expect(postMessage).not.toHaveBeenCalled();
+      stop();
     } finally {
       if (originalSw) {
         Object.defineProperty(navigator, "serviceWorker", originalSw);
@@ -352,10 +712,14 @@ describe("service worker core handlers", () => {
     }
   });
 
-  it("attaches update tracking once when recovery registration succeeds after boot failure", async () => {
+  it("attaches update tracking once when recovery registration succeeds after boot failure without boot auto-apply", async () => {
     const updateListeners: Array<() => void> = [];
     const stateListeners: Array<() => void> = [];
     const postMessage = vi.fn();
+    const waitingWorker = {
+      state: "installed",
+      postMessage,
+    } as unknown as ServiceWorker;
     const installingWorker = {
       state: "installing",
       postMessage,
@@ -365,12 +729,13 @@ describe("service worker core handlers", () => {
     } as unknown as ServiceWorker;
     const recoveredReg = {
       active: {},
-      waiting: null,
+      waiting: waitingWorker,
       installing: null as ServiceWorker | null,
       update: vi.fn(async () => {}),
       addEventListener(event: string, cb: () => void) {
         if (event === "updatefound") updateListeners.push(cb);
       },
+      removeEventListener: vi.fn(),
     } as unknown as ServiceWorkerRegistration;
 
     let attempts = 0;
@@ -383,6 +748,7 @@ describe("service worker core handlers", () => {
       controller: {},
       register: registerMock,
       addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
     };
     const originalSw = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
 
@@ -392,8 +758,8 @@ describe("service worker core handlers", () => {
         value: swContainer,
       });
 
-      const { triggerSwUpdate } = await import("./store.svelte");
-      registerServiceWorker({ force: true, onReload: vi.fn() });
+      const { isSwUpdateReady, triggerSwUpdate } = await import("./store.svelte");
+      const stop = registerServiceWorker({ force: true, onReload: vi.fn() });
       await new Promise((r) => setTimeout(r, 10));
 
       const first = await registerAppServiceWorker({ force: true });
@@ -401,13 +767,18 @@ describe("service worker core handlers", () => {
       expect(first).toBe(recoveredReg);
       expect(second).toBe(recoveredReg);
       expect(updateListeners).toHaveLength(1);
+      // Push recovery must announce the waiting worker quietly without auto-applying.
+      expect(isSwUpdateReady()).toBe(true);
+      expect(postMessage).not.toHaveBeenCalled();
 
+      (recoveredReg as unknown as { waiting: ServiceWorker | null }).waiting = null;
       (recoveredReg as unknown as { installing: ServiceWorker }).installing = installingWorker;
       updateListeners[0]!();
       (installingWorker as unknown as { state: string }).state = "installed";
       stateListeners[0]!();
       expect(triggerSwUpdate()).toBe(true);
       expect(postMessage).toHaveBeenCalledWith({ type: "SKIP_WAITING" });
+      stop();
     } finally {
       if (originalSw) {
         Object.defineProperty(navigator, "serviceWorker", originalSw);

@@ -170,7 +170,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
     expect(host.querySelector("h1")?.textContent).toBe("Ready for Home App");
   });
 
-  it("renders conflict disclosure with Retry/Discard, confirms logout with unsynced items, and shows SW update button", async () => {
+  it("renders conflict disclosure with Retry/Discard, confirms logout with unsynced items, and shows quiet avatar dot + Settings reload for SW updates", async () => {
     localStorage.setItem(
       "home-app:auth:v1",
       JSON.stringify({
@@ -209,6 +209,12 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       }
       if (url.pathname === "/api/auth/me") {
         return jsonResp(DEMO_USER);
+      }
+      if (url.pathname === "/api/tokens") {
+        return jsonResp([]);
+      }
+      if (url.pathname === "/api/push/vapid-public-key") {
+        return jsonResp({ enabled: false });
       }
       if (url.pathname === "/api/auth/logout") {
         logoutCalled = true;
@@ -254,14 +260,58 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       expect(host.querySelector('section[aria-label="Sync status"]')).toBeNull();
     });
 
-    // SW update notification surfaces Reload button.
+    // SW update notification stays out of OfflineStatusBar and surfaces a discreet avatar dot + Settings Reload row.
     notifySwUpdateReady(applyUpdate);
+    await waitFor(() => {
+      expect(host.querySelector('section[aria-label="Sync status"]')).toBeNull();
+      const profileBtn = host.querySelector(
+        'button[aria-label="Account settings for Alice (update ready)"]',
+      ) as HTMLButtonElement | null;
+      expect(profileBtn).not.toBeNull();
+      expect(profileBtn?.querySelector(".sw-update-dot")).not.toBeNull();
+    });
+
+    (
+      host.querySelector(
+        'button[aria-label="Account settings for Alice (update ready)"]',
+      ) as HTMLButtonElement
+    ).click();
     await waitFor(() => {
       const reloadBtn = Array.from(host.querySelectorAll("button")).find(
         (b) => b.textContent?.trim() === "Reload",
       );
       expect(reloadBtn).toBeDefined();
       reloadBtn!.click();
+    });
+    expect(applyUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a discreet footer reload button on AuthScreen without an alert banner", async () => {
+    const applyUpdate = vi.fn();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/api/app") {
+        return jsonResp({ registrationOpen: false, cloudflareAccessEnabled: false });
+      }
+      return jsonResp({ error: "authentication required" }, 401);
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    app = mount(App, { target: host });
+
+    await waitFor(() => {
+      expect(host.querySelector("h1")?.textContent).toBe("Sign in");
+    });
+
+    notifySwUpdateReady(applyUpdate);
+    await waitFor(() => {
+      expect(host.querySelector(".alert-info")).toBeNull();
+      const footerReload = Array.from(
+        host.querySelectorAll<HTMLButtonElement>("footer button"),
+      ).find((b) => b.textContent?.includes("Update ready - reload"));
+      expect(footerReload).toBeDefined();
+      footerReload!.click();
     });
     expect(applyUpdate).toHaveBeenCalledTimes(1);
   });

@@ -91,30 +91,42 @@
               ? "bg-primary/10 border-primary/40 font-medium"
               : "bg-base-200 border-base-300 hover:bg-base-300/60",
           ]}
-          title={`Settings (${user.email})`}
-          aria-label={`Account settings for ${displayName}`}
+          title={offline.swUpdateReady()
+            ? `Settings (${user.email}) - update ready`
+            : `Settings (${user.email})`}
+          aria-label={offline.swUpdateReady()
+            ? `Account settings for ${displayName} (update ready)`
+            : `Account settings for ${displayName}`}
           aria-current={view === "settings" ? "page" : undefined}
           onclick={() => {
             view = "settings";
           }}
         >
-          {#if avatarUrl}
-            <img
-              class="user-avatar block size-6 shrink-0 rounded-full object-cover"
-              src={avatarUrl}
-              alt=""
-              onerror={() => {
-                failedAvatarUrl = avatarUrl;
-              }}
-            />
-          {:else}
-            <span
-              class="user-avatar-fallback inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-primary text-primary-content text-[11px] font-bold tracking-wide"
-              aria-hidden="true"
-            >
-              {initials}
-            </span>
-          {/if}
+          <span class="relative inline-flex shrink-0">
+            {#if avatarUrl}
+              <img
+                class="user-avatar block size-6 shrink-0 rounded-full object-cover"
+                src={avatarUrl}
+                alt=""
+                onerror={() => {
+                  failedAvatarUrl = avatarUrl;
+                }}
+              />
+            {:else}
+              <span
+                class="user-avatar-fallback inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-primary text-primary-content text-[11px] font-bold tracking-wide"
+                aria-hidden="true"
+              >
+                {initials}
+              </span>
+            {/if}
+            {#if offline.swUpdateReady()}
+              <span
+                class="sw-update-dot absolute -top-0.5 -end-0.5 size-2 rounded-full bg-primary ring-2 ring-base-200"
+                aria-hidden="true"
+              ></span>
+            {/if}
+          </span>
           <span>{displayName}</span>
         </button>
         <ThemePicker />
