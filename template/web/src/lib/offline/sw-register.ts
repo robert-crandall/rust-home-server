@@ -122,7 +122,7 @@ export function registerServiceWorker(
 
   const now = options?.now ?? (() => Date.now());
   const triggerReload = options?.onReload ?? (() => window.location.reload());
-  const bootController = navigator.serviceWorker.controller;
+  let baselineController = navigator.serviceWorker.controller;
 
   let disposed = false;
   let reloadMode: "none" | "manual" | "auto" = "none";
@@ -175,6 +175,7 @@ export function registerServiceWorker(
     mode: "manual" | "auto",
   ) => {
     if (disposed || reloading) return;
+    if (mode === "auto" && reloadMode === "manual") return;
     if (mode === "auto" && !isSafeToAutoReload()) return;
 
     // Always prefer activating a newer waiting worker over reloading into an
@@ -242,16 +243,21 @@ export function registerServiceWorker(
   const onControllerChange = () => {
     if (disposed) return;
     const currentController = navigator.serviceWorker.controller;
+    if (!baselineController && currentController) {
+      baselineController = currentController;
+      return;
+    }
+
     const matchesRequested =
       requestedWorker === null ||
       !currentController ||
       currentController === requestedWorker ||
-      currentController === bootController;
+      currentController === baselineController;
 
     if (
-      bootController &&
+      baselineController &&
       currentController &&
-      currentController !== bootController
+      currentController !== baselineController
     ) {
       controllerReplaced = true;
       if (waitingWorker === currentController) {

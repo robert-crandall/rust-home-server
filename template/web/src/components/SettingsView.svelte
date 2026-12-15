@@ -317,7 +317,11 @@
     void loadTokens();
     void refreshPushState();
     const unregisterVeto = registerSwAutoReloadVeto(
-      () => Boolean(createdToken) || creating || tokenName.trim().length > 0,
+      () =>
+        Boolean(createdToken) ||
+        creating ||
+        pushBusy ||
+        tokenName.trim().length > 0,
     );
     const onRefreshPush = () => {
       void refreshPushState();

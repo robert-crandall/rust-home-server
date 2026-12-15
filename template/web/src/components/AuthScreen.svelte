@@ -25,7 +25,10 @@
       swUpdateReady = true;
     });
     const unregisterVeto = registerSwAutoReloadVeto(
-      () => submitting || Boolean(name || email || password),
+      () =>
+        auth.loggingOut() ||
+        submitting ||
+        Boolean(name || email || password),
     );
     if (isSwUpdateReady()) swUpdateReady = true;
     return () => {

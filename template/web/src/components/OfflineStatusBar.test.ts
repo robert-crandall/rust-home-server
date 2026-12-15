@@ -315,6 +315,19 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       footerReload!.click();
     });
     expect(applyUpdate).toHaveBeenCalledTimes(1);
+
+    // Populated auth fields veto auto-reload even after blur, and unmounting clears the veto.
+    expect(hasSwAutoReloadVeto()).toBe(false);
+    const emailInput = host.querySelector("#auth-email") as HTMLInputElement;
+    emailInput.value = "alice@example.com";
+    emailInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    emailInput.blur();
+    expect(hasSwAutoReloadVeto()).toBe(true);
+
+    unmount(app);
+    app = undefined;
+    expect(hasSwAutoReloadVeto()).toBe(false);
   });
 
   it("vetoes SW auto-reload while a newly minted one-time API token is displayed in Settings", async () => {
