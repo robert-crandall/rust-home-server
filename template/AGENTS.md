@@ -68,7 +68,7 @@ Guidance for AI coding agents working in `owner/home-app`.
 
 ## Offline Capabilities & Sync Architecture
 
-- **Build-time Service Worker (`web/vite.config.ts` -> `web/build/sw.js`)**: `web/src/lib/offline/sw-core.ts` is import-free, unit-tested in Vitest, and emitted as a classic script IIFE with a SHA-256 `BUILD_HASH`. `/api/*`, `/healthz`, `/sw.js`, `/cdn-cgi/*`, and `/oauth2/*` bypass the Service Worker.
+- **Build-time Service Worker (`web/vite.config.ts` -> `web/build/sw.js`)**: `web/src/lib/offline/sw-core.ts` is import-free, unit-tested in Vitest, and emitted as a classic script IIFE with a SHA-256 `BUILD_HASH`. `/api/*`, `/healthz`, `/sw.js`, `/cdn-cgi/*`, and `/oauth2/*` bypass the Service Worker. New deploys stage in `waiting`, surface a discreet indicator dot on the profile avatar + a manual **Reload** row in `SettingsView` (never an `OfflineStatusBar` alert), and auto-apply on cold boot or after resuming from >= 5 minutes hidden when safe (guarded by `home-app:sw-auto-reload` cooldown, zero in-memory outbox items, no active input/modal, and `registerSwAutoReloadVeto` hooks for active sync or dirty forms).
 - **Offline-aware Auth (`web/src/lib/auth.svelte.ts` + `web/src/components/AuthProvider.svelte`)**: Hydrates synchronously from `localStorage` (`home-app:auth:v1`), keeps cached identity on network errors/`5xx`, clears auth + `read_cache` (preserving `outbox`) on `401` or user switch, and deletes the IndexedDB database on explicit sign-out.
 - **IndexedDB Read Cache & Ordered Lane Outbox (`web/src/lib/offline/`)**: Use `useOffline().cache()` for user-scoped SWR reads and `useOffline().enqueue(...)` for offline-capable mutations (replayed FIFO per `lane` with UUIDv4 `Idempotency-Key` headers backed by `rust_home_server::idempotency`).
 

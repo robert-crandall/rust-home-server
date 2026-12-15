@@ -5,6 +5,7 @@ import type { User } from "../lib/api/client";
 import { openOfflineStorage } from "../lib/offline/storage";
 import {
   createOfflineStore,
+  hasSwAutoReloadVeto,
   notifySwUpdateReady,
   type OfflineStore,
 } from "../lib/offline/store.svelte";
@@ -170,7 +171,7 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
     expect(host.querySelector("h1")?.textContent).toBe("Ready for Home App");
   });
 
-  it("renders conflict disclosure with Retry/Discard, confirms logout with unsynced items, and shows SW update button", async () => {
+  it("renders conflict disclosure with Retry/Discard, confirms logout with unsynced items, and shows quiet avatar dot + Settings reload for SW updates", async () => {
     localStorage.setItem(
       "home-app:auth:v1",
       JSON.stringify({
@@ -209,6 +210,12 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       }
       if (url.pathname === "/api/auth/me") {
         return jsonResp(DEMO_USER);
+      }
+      if (url.pathname === "/api/tokens") {
+        return jsonResp([]);
+      }
+      if (url.pathname === "/api/push/vapid-public-key") {
+        return jsonResp({ enabled: false });
       }
       if (url.pathname === "/api/auth/logout") {
         logoutCalled = true;
@@ -254,8 +261,22 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       expect(host.querySelector('section[aria-label="Sync status"]')).toBeNull();
     });
 
-    // SW update notification surfaces Reload button.
+    // SW update notification stays out of OfflineStatusBar and surfaces a discreet avatar dot + Settings Reload row.
     notifySwUpdateReady(applyUpdate);
+    await waitFor(() => {
+      expect(host.querySelector('section[aria-label="Sync status"]')).toBeNull();
+      const profileBtn = host.querySelector(
+        'button[aria-label="Account settings for Alice (update ready)"]',
+      ) as HTMLButtonElement | null;
+      expect(profileBtn).not.toBeNull();
+      expect(profileBtn?.querySelector(".sw-update-dot")).not.toBeNull();
+    });
+
+    (
+      host.querySelector(
+        'button[aria-label="Account settings for Alice (update ready)"]',
+      ) as HTMLButtonElement
+    ).click();
     await waitFor(() => {
       const reloadBtn = Array.from(host.querySelectorAll("button")).find(
         (b) => b.textContent?.trim() === "Reload",
@@ -264,6 +285,130 @@ describe("Offline AuthProvider & OfflineStatusBar", () => {
       reloadBtn!.click();
     });
     expect(applyUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a discreet footer reload button on AuthScreen without an alert banner", async () => {
+    const applyUpdate = vi.fn();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/api/app") {
+        return jsonResp({ registrationOpen: false, cloudflareAccessEnabled: false });
+      }
+      return jsonResp({ error: "authentication required" }, 401);
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    app = mount(App, { target: host });
+
+    await waitFor(() => {
+      expect(host.querySelector("h1")?.textContent).toBe("Sign in");
+    });
+
+    notifySwUpdateReady(applyUpdate);
+    await waitFor(() => {
+      expect(host.querySelector(".alert-info")).toBeNull();
+      const footerReload = Array.from(
+        host.querySelectorAll<HTMLButtonElement>("footer button"),
+      ).find((b) => b.textContent?.includes("Update ready - reload"));
+      expect(footerReload).toBeDefined();
+      footerReload!.click();
+    });
+    expect(applyUpdate).toHaveBeenCalledTimes(1);
+
+    // Populated auth fields veto auto-reload even after blur, and unmounting clears the veto.
+    expect(hasSwAutoReloadVeto()).toBe(false);
+    const emailInput = host.querySelector("#auth-email") as HTMLInputElement;
+    emailInput.value = "alice@example.com";
+    emailInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    emailInput.blur();
+    expect(hasSwAutoReloadVeto()).toBe(true);
+
+    unmount(app);
+    app = undefined;
+    expect(hasSwAutoReloadVeto()).toBe(false);
+  });
+
+  it("vetoes SW auto-reload while a newly minted one-time API token is displayed in Settings", async () => {
+    localStorage.setItem(
+      "home-app:auth:v1",
+      JSON.stringify({
+        user: DEMO_USER,
+        registrationOpen: false,
+        cloudflareAccessEnabled: false,
+      }),
+    );
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === "/api/app") {
+        return jsonResp({ registrationOpen: false, cloudflareAccessEnabled: false });
+      }
+      if (url.pathname === "/api/auth/me") {
+        return jsonResp(DEMO_USER);
+      }
+      if (url.pathname === "/api/push/vapid-public-key") {
+        return jsonResp({ enabled: false });
+      }
+      if (url.pathname === "/api/tokens" && req.method === "GET") {
+        return jsonResp([]);
+      }
+      if (url.pathname === "/api/tokens" && req.method === "POST") {
+        return jsonResp(
+          {
+            id: "tok-1",
+            name: "laptop-mcp",
+            last4: "abcd",
+            token: "pat_1234_secretabcd",
+            createdAt: "2026-04-20T00:00:00Z",
+          },
+          201,
+        );
+      }
+      return jsonResp({ ok: true });
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    app = mount(App, { target: host });
+
+    await waitFor(() => {
+      expect(host.querySelector('button[aria-label="Account settings for Alice"]')).not.toBeNull();
+    });
+    (
+      host.querySelector('button[aria-label="Account settings for Alice"]') as HTMLButtonElement
+    ).click();
+
+    let nameInput!: HTMLInputElement;
+    await waitFor(() => {
+      nameInput = host.querySelector("#new-token-name") as HTMLInputElement;
+      expect(nameInput).not.toBeNull();
+    });
+    expect(hasSwAutoReloadVeto()).toBe(false);
+
+    nameInput.value = "laptop-mcp";
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(hasSwAutoReloadVeto()).toBe(true);
+
+    const form = nameInput.closest("form")!;
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await waitFor(() => {
+      expect(host.textContent).toContain("pat_1234_secretabcd");
+    });
+    // Even after the input clears and focus moves away, the one-time token still vetoes auto-reload.
+    nameInput.blur();
+    expect(hasSwAutoReloadVeto()).toBe(true);
+
+    // Leaving Settings unmounts SettingsView and clears its veto.
+    const backBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Back",
+    )!;
+    backBtn.click();
+    flushSync();
+    expect(hasSwAutoReloadVeto()).toBe(false);
   });
 
   it("gates outbox replay until /api/auth/me confirms the matching user", async () => {

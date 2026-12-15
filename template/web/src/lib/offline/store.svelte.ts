@@ -61,6 +61,7 @@ const OFFLINE_CONTEXT_KEY = Symbol("home-app:offline-context");
 
 // Optional module-level SW update hook wired by sw-register in production.
 const swUpdateListeners = new Set<() => void>();
+const swAutoReloadVetoes = new Set<() => boolean>();
 let swApplyUpdateFn: (() => void) | null = null;
 let swUpdatePending = false;
 
@@ -79,6 +80,22 @@ export function subscribeSwUpdate(listener: () => void): () => void {
 
 export function isSwUpdateReady(): boolean {
   return swUpdatePending;
+}
+
+export function registerSwAutoReloadVeto(isBlocked: () => boolean): () => void {
+  swAutoReloadVetoes.add(isBlocked);
+  return () => swAutoReloadVetoes.delete(isBlocked);
+}
+
+export function hasSwAutoReloadVeto(): boolean {
+  for (const veto of swAutoReloadVetoes) {
+    try {
+      if (veto()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function confirmDiscardInMemoryOutbox(action = "Continuing"): boolean {
@@ -102,6 +119,7 @@ export function triggerSwUpdate(): boolean {
 
 export function resetSwUpdateStateForTests(): void {
   swUpdateListeners.clear();
+  swAutoReloadVetoes.clear();
   swApplyUpdateFn = null;
   swUpdatePending = false;
 }
@@ -303,6 +321,11 @@ export function createOfflineStore(
 
   function attachListeners(): () => void {
     const unsubscribeSw = subscribeSwUpdate(() => setSwUpdateReady(true));
+    const unregisterVeto = registerSwAutoReloadVeto(
+      () =>
+        syncing() ||
+        (online() && isVerified && !isCfAccessExpired && pendingCount() > 0),
+    );
     if (swUpdatePending) {
       setSwUpdateReady(true);
     }
@@ -340,6 +363,7 @@ export function createOfflineStore(
     return () => {
       activeGeneration += 1;
       unsubscribeSw();
+      unregisterVeto();
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
       document.removeEventListener("visibilitychange", onVisibility);
@@ -374,11 +398,16 @@ export function createOfflineStore(
     markOffline: () => setOnline(false),
     markOnline: () => setOnline(true),
     enqueue: async (input) => {
-      const outbox = await ensureOutbox();
-      if (isVerified && !isCfAccessExpired) {
-        return outbox.enqueueAndFlush(input);
+      const releaseVeto = registerSwAutoReloadVeto(() => true);
+      try {
+        const outbox = await ensureOutbox();
+        if (isVerified && !isCfAccessExpired) {
+          return await outbox.enqueueAndFlush(input);
+        }
+        return await outbox.enqueue(input);
+      } finally {
+        releaseVeto();
       }
-      return outbox.enqueue(input);
     },
     flush: async () => {
       const outbox = await ensureOutbox();

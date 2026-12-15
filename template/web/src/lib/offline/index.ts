@@ -28,7 +28,9 @@ export {
 } from "./storage";
 export {
   createOfflineStore,
+  hasSwAutoReloadVeto,
   notifySwUpdateReady,
+  registerSwAutoReloadVeto,
   resetSwUpdateStateForTests,
   setOfflineContext,
   useOffline,

@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { api, type ApiToken, type CreatedApiToken, type User } from "../lib/api/client";
   import { useAuth } from "../lib/auth.svelte";
-  import { useOffline } from "../lib/offline/store.svelte";
+  import { registerSwAutoReloadVeto, useOffline } from "../lib/offline/store.svelte";
   import {
     getPushCapability,
     getVapidPublicKey,
@@ -316,6 +316,13 @@
     headingEl?.focus();
     void loadTokens();
     void refreshPushState();
+    const unregisterVeto = registerSwAutoReloadVeto(
+      () =>
+        Boolean(createdToken) ||
+        creating ||
+        pushBusy ||
+        tokenName.trim().length > 0,
+    );
     const onRefreshPush = () => {
       void refreshPushState();
     };
@@ -331,6 +338,7 @@
       mounted = false;
       ++tokenLoadSeq;
       ++pushLoadSeq;
+      unregisterVeto();
       window.removeEventListener("focus", onRefreshPush);
       window.removeEventListener("online", onRefreshPush);
       document.removeEventListener("visibilitychange", onVisibility);
@@ -464,6 +472,24 @@
           <span class="text-sm text-muted truncate">{user.email}</span>
         </div>
       </div>
+
+      {#if offline.swUpdateReady()}
+        <div
+          class="border-t border-base-300 pt-4 flex flex-wrap items-center justify-between gap-3 text-sm"
+        >
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="size-2 shrink-0 rounded-full bg-primary" aria-hidden="true"></span>
+            <span>Update ready - loads automatically on next launch.</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-primary btn-xs"
+            onclick={() => offline.applySwUpdate()}
+          >
+            Reload
+          </button>
+        </div>
+      {/if}
 
       <div class="border-t border-base-300 pt-4 flex flex-col gap-2">
         <div class="flex flex-col gap-0.5">

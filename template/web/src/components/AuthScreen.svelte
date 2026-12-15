@@ -4,6 +4,7 @@
   import {
     confirmDiscardInMemoryOutbox,
     isSwUpdateReady,
+    registerSwAutoReloadVeto,
     subscribeSwUpdate,
     triggerSwUpdate,
   } from "../lib/offline/store.svelte";
@@ -23,8 +24,17 @@
     const unsub = subscribeSwUpdate(() => {
       swUpdateReady = true;
     });
+    const unregisterVeto = registerSwAutoReloadVeto(
+      () =>
+        auth.loggingOut() ||
+        submitting ||
+        Boolean(name || email || password),
+    );
     if (isSwUpdateReady()) swUpdateReady = true;
-    return unsub;
+    return () => {
+      unsub();
+      unregisterVeto();
+    };
   });
 
   function switchMode(next: "login" | "register") {
@@ -104,19 +114,6 @@
       {#if error}
         <div class="alert alert-error alert-soft text-sm" role="alert">
           {error}
-        </div>
-      {/if}
-
-      {#if swUpdateReady}
-        <div class="alert alert-info alert-soft text-sm flex items-center justify-between gap-2 py-2">
-          <span>A newer version is ready.</span>
-          <button
-            type="button"
-            class="btn btn-primary btn-xs"
-            onclick={() => triggerSwUpdate()}
-          >
-            Reload
-          </button>
         </div>
       {/if}
 
@@ -233,7 +230,18 @@
   </section>
 
   <footer class="mt-4 flex items-center justify-between gap-3 w-full max-w-sm text-sm text-muted">
-    <span>Self-hosted homelab portal</span>
+    {#if swUpdateReady}
+      <button
+        type="button"
+        class="inline-flex items-center gap-1.5 text-sm text-muted hover:text-base-content cursor-pointer bg-transparent border-0 p-0"
+        onclick={() => triggerSwUpdate()}
+      >
+        <span class="size-2 shrink-0 rounded-full bg-primary" aria-hidden="true"></span>
+        <span>Update ready - reload</span>
+      </button>
+    {:else}
+      <span>Self-hosted homelab portal</span>
+    {/if}
     <ThemePicker />
   </footer>
 </main>

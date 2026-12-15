@@ -11,6 +11,7 @@ afterEach(() => {
   document.body.innerHTML = "";
   document.documentElement.removeAttribute("data-theme");
   localStorage.clear();
+  sessionStorage.clear();
   resetMemoryOfflineStorage();
   resetFakeIndexedDb();
   resetSwUpdateStateForTests();
