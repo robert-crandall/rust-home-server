@@ -18,7 +18,7 @@ RUN bun run build
 # Dependabot's docker updater keeps bumping Rust minor versions cleanly and
 # cold builds avoid compiling cargo-chef from source.
 # Note: cargo-chef is pinned manually (Cargo Dependabot does not scan Dockerfiles).
-FROM rust:1.99-bookworm AS chef
+FROM rust:1.100-bookworm AS chef
 ARG CARGO_CHEF_VERSION=0.1.78
 RUN case "$(uname -m)" in \
       x86_64) target="x86_64-unknown-linux-musl"; sha256="aca691abfbfbbe00d482e0ed2249eec3091b65e96a0ce92947fb5b254d48b16d" ;; \
